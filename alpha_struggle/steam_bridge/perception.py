@@ -168,8 +168,18 @@ def parse_die_rolls_from_text(lines: list[str], needs_two_dice: bool = False) ->
             needs_human_assist=True,
         )
 
-    # Single die roll (Coup / Space / War / Trap)
-    rolls = [int(m) for m in re.findall(r"(?:roll(?:s|ed)?\s*(?:a\s*)?|die\s*[:=]?\s*|result\s*[:=]?\s*)([1-6])\b", low)]
+    # Single die roll (Coup / Space / War / Trap) — also handles Playdek Game Log "SUCCESS:1[+4-2x2=1]"
+    m_gl = re.search(r"(?:success|fail(?:ed|ure)?)\s*:\s*([1-6])(?:\s*\[|\b)", low)
+    if m_gl:
+        return DieRollReading(
+            roller_die=int(m_gl.group(1)),
+            opp_die=0,
+            confidence=0.95,
+            raw_text=joined,
+            needs_human_assist=False,
+        )
+    # Negative lookahead (?!\s*-) prevents matching rules like "Roll 1-3"
+    rolls = [int(m) for m in re.findall(r"(?:roll(?:s|ed)?\s*(?:a\s*)?|die\s*[:=]?\s*|result\s*[:=]?\s*)([1-6])(?!\s*[-–])\b", low)]
     if rolls:
         return DieRollReading(
             roller_die=rolls[-1],
@@ -211,7 +221,10 @@ class ScreenPerceptor:
         if self._ocr is None:
             from rapidocr_onnxruntime import RapidOCR
 
-            self._ocr = RapidOCR()
+            try:
+                self._ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+            except TypeError:
+                self._ocr = RapidOCR()
         return self._ocr
 
     def ocr_roi(self, frame_bgr: np.ndarray, roi: list[float] | tuple[float, float, float, float]) -> list[OCRBox]:

@@ -168,6 +168,8 @@ python scripts/steam_passplay.py \
 3. Run **Start 4-Corner Wizard** (`Canada → Japan → Argentina → Australia`) to affine-project all 84 countries, then click **Save Profile**.
 4. Preview clicks in safe **DRY RUN** mode before switching to **ARMED (LIVE CLICK)**. (On macOS, grant Screen Recording and Accessibility permissions in System Settings; on Windows, works directly with DPI-aware window lookup.)
 
+> **Windows + WSL2 Steam 实机控制进度与完整运行手册**：详见 [README_STEAM_STATUS.md](README_STEAM_STATUS.md)（包含 WSL2 `:8771` 引擎 RPC + Windows `:8770` `PrintWindow` 视觉驱动架构、1024×768 全欧校准配置、Pass & Play 与 US vs Steam 内置 AI 启动命令及后续待办）。
+
 ---
 
 ## Cloning & Building on a Fresh Machine

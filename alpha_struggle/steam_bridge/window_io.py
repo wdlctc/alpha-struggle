@@ -27,6 +27,7 @@ class WindowRect:
     title: str = ""
     owner: str = ""
     scale: float = 1.0
+    hwnd: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -160,6 +161,7 @@ def find_twilight_window(title_keywords: tuple[str, ...] = ("twilight struggle",
                                     height=h_px,
                                     title=title,
                                     owner="TwilightStruggle.exe",
+                                    hwnd=int(hwnd),
                                 )
                             )
                 return True
@@ -189,8 +191,125 @@ def get_primary_monitor_rect() -> WindowRect:
         )
 
 
+def focus_window(rect: WindowRect) -> bool:
+    """Bring the target window to the foreground on Windows so clicks & fallback captures hit the game."""
+    if platform.system() != "Windows" or not rect.hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = int(rect.hwnd)
+        if user32.GetForegroundWindow() == hwnd and not user32.IsIconic(hwnd):
+            return True
+        SW_RESTORE = 9
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.BringWindowToTop(hwnd)
+        # Sending a harmless Alt press/release allows SetForegroundWindow from a background helper
+        user32.keybd_event(0x12, 0, 0, 0)
+        user32.keybd_event(0x12, 0, 2, 0)
+        ok = bool(user32.SetForegroundWindow(hwnd))
+        time.sleep(0.06)
+        return ok
+    except Exception:
+        return False
+
+
+def _capture_windows_printwindow(rect: WindowRect) -> np.ndarray | None:
+    """Capture a Windows client area directly via PrintWindow(PW_RENDERFULLCONTENT), even when occluded."""
+    if platform.system() != "Windows" or not rect.hwnd:
+        return None
+    try:
+        import ctypes.wintypes as wt
+
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        hwnd = int(rect.hwnd)
+
+        wrect = wt.RECT()
+        crect = wt.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(wrect)):
+            return None
+        if not user32.GetClientRect(hwnd, ctypes.byref(crect)):
+            return None
+        pt = wt.POINT(0, 0)
+        user32.ClientToScreen(hwnd, ctypes.byref(pt))
+
+        win_w = int(wrect.right - wrect.left)
+        win_h = int(wrect.bottom - wrect.top)
+        cli_w = int(crect.right - crect.left)
+        cli_h = int(crect.bottom - crect.top)
+        if win_w <= 0 or win_h <= 0 or cli_w <= 0 or cli_h <= 0:
+            return None
+
+        hwnd_dc = user32.GetWindowDC(hwnd)
+        if not hwnd_dc:
+            return None
+        mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+        bmp = gdi32.CreateCompatibleBitmap(hwnd_dc, win_w, win_h)
+        old_bmp = gdi32.SelectObject(mem_dc, bmp)
+        try:
+            PW_RENDERFULLCONTENT = 2
+            res = user32.PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT)
+            if not res:
+                return None
+
+            class BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [
+                    ("biSize", wt.DWORD),
+                    ("biWidth", wt.LONG),
+                    ("biHeight", wt.LONG),
+                    ("biPlanes", wt.WORD),
+                    ("biBitCount", wt.WORD),
+                    ("biCompression", wt.DWORD),
+                    ("biSizeImage", wt.DWORD),
+                    ("biXPelsPerMeter", wt.LONG),
+                    ("biYPelsPerMeter", wt.LONG),
+                    ("biClrUsed", wt.DWORD),
+                    ("biClrImportant", wt.DWORD),
+                ]
+
+            bmi = BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.biWidth = win_w
+            bmi.biHeight = -win_h  # top-down DIB
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            bmi.biCompression = 0  # BI_RGB
+
+            buf = (ctypes.c_ubyte * (win_w * win_h * 4))()
+            lines = gdi32.GetDIBits(mem_dc, bmp, 0, win_h, buf, ctypes.byref(bmi), 0)
+            if lines != win_h:
+                return None
+
+            arr = np.frombuffer(buf, dtype=np.uint8).reshape((win_h, win_w, 4))
+            dx = max(0, int(pt.x - wrect.left))
+            dy = max(0, int(pt.y - wrect.top))
+            cropped = arr[dy : dy + cli_h, dx : dx + cli_w, :3]
+            if cropped.size == 0 or float(cropped.mean()) < 2.0:
+                return None
+            return np.ascontiguousarray(cropped)
+        finally:
+            gdi32.SelectObject(mem_dc, old_bmp)
+            gdi32.DeleteObject(bmp)
+            gdi32.DeleteDC(mem_dc)
+            user32.ReleaseDC(hwnd, hwnd_dc)
+    except Exception:
+        return None
+
+
 def capture_rect_bgr(rect: WindowRect) -> np.ndarray:
-    """Capture a screen rectangle as a contiguous BGR uint8 image (H, W, 3)."""
+    """Capture a screen rectangle as a contiguous BGR uint8 image (H, W, 3).
+
+    On Windows, prefers PrintWindow(PW_RENDERFULLCONTENT) so occluded Twilight Struggle windows
+    are captured cleanly without showing the browser HUD on top. Falls back to bringing the
+    window forward and capturing via mss if needed.
+    """
+    if platform.system() == "Windows" and rect.hwnd:
+        pw = _capture_windows_printwindow(rect)
+        if pw is not None:
+            return pw
+        focus_window(rect)
+
     import mss
 
     region = {
@@ -228,7 +347,7 @@ class SafeActuator:
         ny: float,
         label: str = "",
         clicks: int = 1,
-        move_duration: float = 0.14,
+        move_duration: float = 0.03,
     ) -> dict[str, Any]:
         sx, sy = rect.norm_to_screen(nx, ny)
         self.last_click_norm = (float(nx), float(ny))
@@ -243,6 +362,7 @@ class SafeActuator:
         if not self.dry_run:
             import pyautogui
 
+            focus_window(rect)
             pyautogui.moveTo(sx, sy, duration=move_duration)
             pyautogui.click(x=sx, y=sy, clicks=clicks, interval=0.08)
             if self.click_delay > 0:
@@ -274,6 +394,7 @@ class SafeActuator:
         if not self.dry_run:
             import pyautogui
 
+            focus_window(rect)
             pyautogui.moveTo(sx0, sy0, duration=0.12)
             pyautogui.dragTo(sx1, sy1, duration=duration, button="left")
             if self.click_delay > 0:

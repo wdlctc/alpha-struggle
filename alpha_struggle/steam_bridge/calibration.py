@@ -14,9 +14,9 @@ from alpha_struggle.engine_loader import DEEPSTRUGGLE_ROOT
 # 4 geographically extreme anchor countries for rapid affine calibration on Playdek's map
 DEFAULT_ANCHOR_COUNTRY_IDS = [
     0,   # Canada (top-left)
-    48,  # Japan (top-right / far east)
-    73,  # Argentina (bottom-left)
-    52,  # Australia (bottom-right)
+    45,  # Japan (top-right / far east)
+    82,  # Argentina (bottom-left)
+    41,  # Australia (bottom-right)
 ]
 
 

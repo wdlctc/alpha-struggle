@@ -40,13 +40,20 @@ from alpha_struggle.steam_bridge.calibration import (
     SteamLayoutProfile,
 )
 from alpha_struggle.steam_bridge.perception import ScreenPerceptor, match_card_title
-from alpha_struggle.steam_bridge.shadow_sync import CARDS_BY_ID, COUNTRIES_BY_ID, ProposedAction, ShadowEngineBridge
+from alpha_struggle.steam_bridge.shadow_sync import (
+    CARDS_BY_ID,
+    COUNTRIES_BY_ID,
+    ProposedAction,
+    RemoteShadowEngineBridge,
+    ShadowEngineBridge,
+)
 from alpha_struggle.steam_bridge.window_io import (
     SafeActuator,
     WindowRect,
     capture_rect_bgr,
     check_os_permissions,
     find_twilight_window,
+    focus_window,
     get_primary_monitor_rect,
 )
 
@@ -61,23 +68,29 @@ class PassPlayController:
 
     def __init__(
         self,
-        checkpoint_path: str,
+        checkpoint_path: str | None,
         profile_path: Path,
         obs_features: int = 4,
         device: str = "auto",
         use_mcts: bool = False,
+        engine_url: str | None = None,
     ):
         self.lock = threading.Lock()
         self.profile_path = profile_path
         self.profile = SteamLayoutProfile.load(profile_path)
         self.perceptor = ScreenPerceptor()
-        self.actuator = SafeActuator(dry_run=True, click_delay=0.30)
-        self.bridge = ShadowEngineBridge(
-            checkpoint_path=checkpoint_path,
-            obs_features=obs_features,
-            device=device,
-            use_mcts=use_mcts,
-        )
+        self.actuator = SafeActuator(dry_run=True, click_delay=0.06)
+        if engine_url:
+            self.bridge: Any = RemoteShadowEngineBridge(engine_url)
+        else:
+            if not checkpoint_path:
+                raise ValueError("Either --checkpoint or --engine-url must be provided")
+            self.bridge = ShadowEngineBridge(
+                checkpoint_path=checkpoint_path,
+                obs_features=obs_features,
+                device=device,
+                use_mcts=use_mcts,
+            )
 
         self.permissions = check_os_permissions()
         self.window_rect: WindowRect | None = find_twilight_window()
@@ -399,6 +412,34 @@ class PassPlayController:
                 time.sleep(max(0.35, self.step_interval))
             else:
                 time.sleep(0.15)
+
+    def render_raw_jpeg(self) -> bytes | None:
+        with self.lock:
+            if self.last_frame_bgr is None:
+                return None
+            img = self.last_frame_bgr.copy()
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        buf = io.BytesIO()
+        Image.fromarray(rgb).save(buf, format="JPEG", quality=90)
+        return buf.getvalue()
+
+    def ocr_full_frame(self) -> dict[str, Any]:
+        with self.lock:
+            if self.last_frame_bgr is None:
+                return {"ok": False, "error": "No captured frame yet", "items": []}
+            frame = self.last_frame_bgr.copy()
+        h, w = frame.shape[:2]
+        boxes = self.perceptor.ocr_roi(frame, [0.0, 0.0, 1.0, 1.0])
+        items = [
+            {
+                "text": b.text,
+                "conf": round(float(b.score), 3),
+                "center_norm": [round(float(b.center_norm[0]), 4), round(float(b.center_norm[1]), 4)],
+                "bbox_norm": [round(float(v), 4) for v in b.bbox_norm],
+            }
+            for b in boxes
+        ]
+        return {"ok": True, "size": [w, h], "items": items}
 
     def render_annotated_jpeg(self, show_map_dots: bool = True, show_rois: bool = True) -> bytes:
         with self.lock:
@@ -863,6 +904,17 @@ def make_handler(ctrl: PassPlayController):
                 self.send_header("Content-Length", str(len(jpg)))
                 self.end_headers()
                 self.wfile.write(jpg)
+            elif parsed.path == "/api/raw_frame.jpg":
+                jpg = ctrl.render_raw_jpeg()
+                if jpg is None:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                else:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(jpg)))
+                    self.end_headers()
+                    self.wfile.write(jpg)
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -944,6 +996,41 @@ def make_handler(ctrl: PassPlayController):
                 raw = self.rfile.read(n) if n > 0 else b""
                 ok = ctrl.load_frame_bytes(raw)
                 self._send_json({"ok": ok})
+            elif parsed.path == "/api/ocr_full":
+                self._send_json(ctrl.ocr_full_frame())
+            elif parsed.path == "/api/focus":
+                with ctrl.lock:
+                    if ctrl.window_rect is None:
+                        ctrl.window_rect = find_twilight_window()
+                    ok = focus_window(ctrl.window_rect) if ctrl.window_rect else False
+                self._send_json({"ok": ok})
+            elif parsed.path == "/api/click_norm":
+                data = self._read_json()
+                nx = float(data["nx"])
+                ny = float(data["ny"])
+                label = str(data.get("label", "api_click"))
+                clicks = int(data.get("clicks", 1))
+                with ctrl.lock:
+                    if ctrl.window_rect is None:
+                        ctrl.window_rect = find_twilight_window()
+                    if ctrl.window_rect is None:
+                        self._send_json({"ok": False, "error": "No Twilight Struggle window found"})
+                        return
+                    ev = ctrl.actuator.click_norm(ctrl.window_rect, nx, ny, label=label, clicks=clicks)
+                    ctrl._log(f"API click {label}: ({nx:.3f}, {ny:.3f}) dry_run={ctrl.actuator.dry_run}")
+                self._send_json({"ok": True, "event": ev})
+            elif parsed.path == "/api/update_profile":
+                data = self._read_json()
+                with ctrl.lock:
+                    if "rois" in data:
+                        ctrl.profile.rois.update(data["rois"])
+                    if "buttons" in data:
+                        ctrl.profile.buttons.update(data["buttons"])
+                    if "countries" in data:
+                        ctrl.profile.countries.update(data["countries"])
+                    ctrl.profile.save(ctrl.profile_path)
+                    ctrl._log(f"Updated & saved layout profile to {ctrl.profile_path}")
+                self._send_json({"ok": True})
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -952,7 +1039,8 @@ def make_handler(ctrl: PassPlayController):
 
 def main() -> None:
     p = argparse.ArgumentParser(description="AlphaStruggle Steam Pass & Play Vision Driver")
-    p.add_argument("--checkpoint", type=str, required=True)
+    p.add_argument("--checkpoint", type=str, default=None, help="Local .pt checkpoint or hf:<rung_id>")
+    p.add_argument("--engine-url", type=str, default=None, help="Remote ShadowEngineBridge RPC URL (e.g. http://127.0.0.1:8771)")
     p.add_argument("--profile", type=str, default=str(_default_profile_path()))
     p.add_argument("--obs-features", type=int, default=4)
     p.add_argument("--host", type=str, default="127.0.0.1")
@@ -960,6 +1048,8 @@ def main() -> None:
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--mcts", action="store_true", help="Enable IS-MCTS 16 sims instead of Greedy")
     args = p.parse_args()
+    if not args.checkpoint and not args.engine_url:
+        p.error("Provide either --checkpoint or --engine-url")
 
     ctrl = PassPlayController(
         checkpoint_path=args.checkpoint,
@@ -967,6 +1057,7 @@ def main() -> None:
         obs_features=args.obs_features,
         device=args.device,
         use_mcts=args.mcts,
+        engine_url=args.engine_url,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(ctrl))
     print(f"[steam_passplay] Serving Steam Pass & Play Driver at http://{args.host}:{args.port} (device={ctrl.bridge.device})", flush=True)

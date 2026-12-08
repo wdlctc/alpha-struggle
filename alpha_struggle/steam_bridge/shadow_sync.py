@@ -14,23 +14,33 @@ so AlphaStruggle v2 receives a noise-free 3,824-dim observation at every single 
 from __future__ import annotations
 
 import json
+import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
-import torch.nn.functional as F
 
-from alpha_struggle.ema import ModelEMA
 from alpha_struggle.engine_loader import DEEPSTRUGGLE_ROOT, ensure_deepstruggle_on_path, load_ts_engine
-from alpha_struggle.features import BASE_ACTION_SIZE, BASE_OBS_SIZE
-from alpha_struggle.model import AlphaStruggleNet, ModelConfig
-from alpha_struggle.search import InformationSetTreeSearch, SearchConfig
 
-ts = load_ts_engine()
-ensure_deepstruggle_on_path()
-from bindings.action_encoder import ActionEncoder  # type: ignore[import-not-found]
+_TS_MOD: Any | None = None
+_ACTION_ENCODER: Any | None = None
+
+
+def _get_ts() -> Any:
+    global _TS_MOD, _ACTION_ENCODER
+    if _TS_MOD is None:
+        _TS_MOD = load_ts_engine()
+        ensure_deepstruggle_on_path()
+        from bindings.action_encoder import ActionEncoder  # type: ignore[import-not-found]
+
+        _ACTION_ENCODER = ActionEncoder
+    return _TS_MOD
+
+
+def _get_action_encoder() -> Any:
+    _get_ts()
+    return _ACTION_ENCODER
 
 
 def load_card_catalog() -> dict[int, dict[str, Any]]:
@@ -66,6 +76,12 @@ class ProposedAction:
     semantic_button: str = ""
     us_win_prob: float = 0.5
     top_candidates: list[dict[str, Any]] = field(default_factory=list)
+    resolving_card_id: int = 0
+    resolving_card_name: str = ""
+    pending_op_card_id: int = 0
+    pending_op_card_name: str = ""
+    allow_early_stop: bool = False
+    click_count: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -73,12 +89,54 @@ class ProposedAction:
 
 def _decode_ui_intent(state: Any, flat_id: int) -> dict[str, Any]:
     """Decode a flat action index into an explicit UI click intent for the Steam client."""
-    ma = ts.decode_flat_action(state, int(flat_id))
+    ts = _get_ts()
+    ctx = state.ctx()
+    fid = int(flat_id)
+
+    # P42 macro influence ("place in country C until control"): compute exact number of 1-point clicks needed!
+    macro_off = int(getattr(ts, "FLAT_MACRO_NODE", 220))
+    if fid >= macro_off and fid < macro_off + 84:
+        nid = fid - macro_off
+        nname = COUNTRIES_BY_ID.get(nid, {}).get("name", f"Country #{nid}")
+        c_before = state.get_country(nid)
+        clicks = 1
+        try:
+            probe = state.clone()
+            ts.Engine.step_flat(probe, fid, auto_advance=False, macro_influence=True)
+            c_after = probe.get_country(nid)
+            delta = abs(int(c_after.us_influence) - int(c_before.us_influence)) + abs(
+                int(c_after.ussr_influence) - int(c_before.ussr_influence)
+            )
+            clicks = max(1, delta)
+        except Exception:
+            clicks = 1
+        return {
+            "ui_intent": "country",
+            "target_country_id": nid,
+            "target_country_name": nname,
+            "click_count": clicks,
+        }
+
+    # Check first-class DEFCON and REGION flat slots BEFORE generic CHOOSE_BRANCH!
+    defcon_off = int(ts.FLAT_DEFCON_VALUE)
+    if defcon_off <= fid < defcon_off + 5:
+        dval = (fid - defcon_off) + 1
+        return {"ui_intent": "defcon", "semantic_button": f"defcon_{dval}"}
+
+    region_off = int(ts.FLAT_REGION)
+    if region_off <= fid < region_off + 6:
+        # Must match ts::Region order: Europe, Asia, Middle East, Africa, Central America, South America
+        r_names = ["europe", "asia", "middle_east", "africa", "central_america", "south_america"]
+        ridx = fid - region_off
+        rname = r_names[ridx] if 0 <= ridx < len(r_names) else f"region_{ridx}"
+        return {"ui_intent": "region", "semantic_button": f"region_{rname}"}
+
+    ma = ts.decode_flat_action(state, fid)
     dt = ma.decision_type
     dt_name = str(dt).split(".")[-1]
 
     is_done = bool(ma.is_confirm_done()) if callable(ma.is_confirm_done) else bool(ma.is_confirm_done)
-    if is_done or flat_id == int(ts.FLAT_CONFIRM_DONE):
+    if is_done or fid == int(ts.FLAT_CONFIRM_DONE):
         return {"ui_intent": "confirm_done", "semantic_button": "confirm_done"}
 
     if dt == ts.DecisionType.SELECT_CARD:
@@ -134,27 +192,26 @@ def _decode_ui_intent(state: Any, flat_id: int) -> dict[str, Any]:
             "ui_intent": "country",
             "target_country_id": nid,
             "target_country_name": nname,
+            "click_count": 1,
         }
 
     if dt == ts.DecisionType.CHOOSE_BRANCH:
+        bid = int(ma.primary_id)
+        rcard = int(ctx.resolving_card)
+        sem = f"branch_{bid}"
+        if rcard == 20:  # Olympic Games
+            sem = "olympic_participate" if bid == 0 else "olympic_boycott"
+        elif rcard == 16:  # Warsaw Pact Formed
+            sem = "warsaw_remove" if bid == 0 else "warsaw_add"
+        elif rcard == 100:  # Wargames
+            sem = "wargames_end" if bid == 0 else "wargames_continue"
         return {
             "ui_intent": "branch",
-            "semantic_button": f"branch_{int(ma.primary_id)}",
+            "semantic_button": sem,
         }
 
     if dt == ts.DecisionType.ROLL_DIE:
         return {"ui_intent": "roll_die", "semantic_button": "roll_die"}
-
-    # Fallback: check flat slot ranges for region / defcon
-    if flat_id >= int(ts.FLAT_DEFCON_VALUE) and flat_id < int(ts.FLAT_DEFCON_VALUE) + 5:
-        dval = int(flat_id - int(ts.FLAT_DEFCON_VALUE)) + 1
-        return {"ui_intent": "defcon", "semantic_button": f"defcon_{dval}"}
-
-    if flat_id >= int(ts.FLAT_REGION) and flat_id < int(ts.FLAT_REGION) + 7:
-        r_names = ["europe", "asia", "middle_east", "central_america", "south_america", "africa", "southeast_asia"]
-        ridx = int(flat_id - int(ts.FLAT_REGION))
-        rname = r_names[ridx] if 0 <= ridx < len(r_names) else f"region_{ridx}"
-        return {"ui_intent": "region", "semantic_button": f"region_{rname}"}
 
     return {"ui_intent": dt_name.lower(), "semantic_button": dt_name.lower()}
 
@@ -169,11 +226,19 @@ class ShadowEngineBridge:
         device: str = "auto",
         use_mcts: bool = False,
         mcts_sims: int = 16,
+        autosave_path: str | Path | None = None,
     ):
+        import torch
+
+        ts = _get_ts()
         self.checkpoint_path = str(checkpoint_path)
+        self.autosave_path: Path | None = Path(autosave_path) if autosave_path is not None else None
         self.obs_features = int(obs_features)
         self.use_mcts = bool(use_mcts)
         self.mcts_sims = int(mcts_sims)
+        self.backend_kind = "alpha_struggle"
+        self.model_label = str(checkpoint_path)
+        self.macro_influence = False
 
         if device == "auto":
             if torch.cuda.is_available():
@@ -185,26 +250,202 @@ class ShadowEngineBridge:
         else:
             self.device = torch.device(device)
 
-        payload = torch.load(self.checkpoint_path, map_location=self.device, weights_only=False)
-        mcfg = ModelConfig(**payload["model_cfg"])
-        self.model = AlphaStruggleNet(mcfg).to(self.device)
-        self.model.load_state_dict(payload["model"], strict=True)
-        if "ema" in payload:
-            ema = ModelEMA(self.model)
-            ema.load_state_dict(payload["ema"])
-            ema.copy_to(self.model)
-        self.model.eval()
-        self.model_update = int(payload.get("update_count", 0))
+        self._ladder_opp: Any | None = None
+        self.model: Any | None = None
+        self.model_update = 0
 
-        self._searcher: InformationSetTreeSearch | None = None
+        if self.checkpoint_path.startswith("hf:"):
+            from alpha_struggle.ladder import LADDER_CATALOG, DeepStruggleLadderOpponent, download_hf_checkpoint
+
+            rid = self.checkpoint_path.split(":", 1)[1]
+            if rid not in LADDER_CATALOG or LADDER_CATALOG[rid].hf_path is None:
+                raise ValueError(f"Unknown HF ladder checkpoint id: {rid}")
+            rung = LADDER_CATALOG[rid]
+            assert rung.hf_path is not None
+            local_ckpt = download_hf_checkpoint(rung.hf_path)
+            opp = DeepStruggleLadderOpponent(local_ckpt, rung.label, self.device)
+            self._ladder_opp = opp
+            self.obs_features = int(opp.obs_features)
+            self.macro_influence = bool(opp.macro_influence)
+            self.backend_kind = "deepstruggle_ladder"
+            self.model_label = rung.label
+        else:
+            payload = torch.load(self.checkpoint_path, map_location=self.device, weights_only=False)
+            if isinstance(payload, dict) and "model_cfg" in payload and "model" in payload:
+                from alpha_struggle.ema import ModelEMA
+                from alpha_struggle.model import AlphaStruggleNet, ModelConfig
+
+                mcfg = ModelConfig(**payload["model_cfg"])
+                self.model = AlphaStruggleNet(mcfg).to(self.device)
+                self.model.load_state_dict(payload["model"], strict=True)
+                if "ema" in payload:
+                    ema = ModelEMA(self.model)
+                    ema.load_state_dict(payload["ema"])
+                    ema.copy_to(self.model)
+                self.model.eval()
+                self.model_update = int(payload.get("update_count", 0))
+                self.model_label = f"AlphaStruggle (u={self.model_update})"
+            else:
+                from alpha_struggle.ladder import DeepStruggleLadderOpponent
+
+                opp = DeepStruggleLadderOpponent(Path(self.checkpoint_path), Path(self.checkpoint_path).name, self.device)
+                self._ladder_opp = opp
+                self.obs_features = int(opp.obs_features)
+                self.macro_influence = bool(opp.macro_influence)
+                self.backend_kind = "deepstruggle_ladder"
+                self.model_label = Path(self.checkpoint_path).name
+
+        self._searcher: Any | None = None
         self.state = ts.GameState()
         self.step_count = 0
         self.history: list[dict[str, Any]] = []
         self.synced_turns: dict[str, int] = {"US": 0, "USSR": 0}
-        self.reset(seed=2026)
+        if self.autosave_path is not None and self.autosave_path.exists():
+            try:
+                self.load_checkpoint(self.autosave_path)
+            except Exception:
+                self.reset(seed=2026)
+        else:
+            self.reset(seed=2026)
 
-    def _get_searcher(self) -> InformationSetTreeSearch:
+    def _autosave(self) -> None:
+        if self.autosave_path is not None:
+            try:
+                self.save_checkpoint(self.autosave_path)
+            except Exception:
+                pass
+
+    def save_checkpoint(self, path: str | Path) -> dict[str, Any]:
+        """Persist exact mid-game ts_engine GameState (including ctx_stack) to disk for crash-resume."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "state": self.state.to_save_dict(),
+            "step_count": int(self.step_count),
+            "synced_turns": dict(self.synced_turns),
+            "history": self.history[-60:],
+        }
+        tmp = out.with_suffix(out.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(out)
+        return {"ok": True, "path": str(out), "turn": int(self.state.turn), "ar": int(self.state.action_round), "step": self.step_count}
+
+    def load_checkpoint(self, path: str | Path) -> dict[str, Any]:
+        """Restore exact mid-game ts_engine GameState from a previously saved checkpoint JSON."""
+        ts = _get_ts()
+        inp = Path(path)
+        payload = json.loads(inp.read_text(encoding="utf-8"))
+        self.state = ts.state_from_save_dict(payload["state"])
+        self.step_count = int(payload.get("step_count", 0))
+        self.synced_turns = dict(payload.get("synced_turns", {"US": 0, "USSR": 0}))
+        self.history = list(payload.get("history", []))
+        return {"ok": True, "path": str(inp), "summary": self.summary()}
+
+    def import_board_state(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Construct a live mid-game ts_engine.GameState directly from observed Steam board state.
+
+        Enables instant crash-recovery or mid-game takeover from any Steam screenshot without
+        needing to replay prior turns from Turn 1 Setup.
+        """
+        ts = _get_ts()
+        st = ts.GameState()
+        ts.Engine.init_game(st, int(data.get("seed", 2026)))
+
+        turn = max(1, min(10, int(data.get("turn", 1))))
+        ar = max(0, min(8, int(data.get("ar", 1))))
+        phase_str = str(data.get("phase", "ACTION_ROUND")).upper()
+        player_str = str(data.get("decision_player", "US")).upper()
+        phase_enum = getattr(ts.Phase, phase_str, ts.Phase.ACTION_ROUND)
+        player_enum = ts.Player.US if player_str == "US" else ts.Player.USSR
+
+        # Make Mid/Late War deck cards available in DRAW_DECK when importing Turn 4+ / Turn 8+
+        for cid, meta in CARDS_BY_ID.items():
+            if cid == 6:
+                continue
+            era = str(meta.get("era", "")).upper()
+            if (turn >= 4 and era == "MID") or (turn >= 8 and era == "LATE"):
+                if st.get_card_location(cid) == ts.CardLocation.UNAVAILABLE:
+                    st.set_card_location(cid, ts.CardLocation.DRAW_DECK)
+
+        # Apply all observed country influence values {cid: [us_inf, ussr_inf]}
+        countries_map = data.get("countries") or {}
+        for cid_k, pair in countries_map.items():
+            cid = int(cid_k)
+            if 0 <= cid < 84 and isinstance(pair, (list, tuple)) and len(pair) == 2:
+                st.set_country(cid, max(0, int(pair[0])), max(0, int(pair[1])))
+
+        # Apply scalars
+        st.turn = turn
+        st.action_round = ar
+        st.current_phase = phase_enum
+        st.phasing_player = player_enum
+        st.victory_points = max(-19, min(19, int(data.get("vp", 0))))
+        st.defcon = max(2, min(5, int(data.get("defcon", 5))))
+        st.us_mil_ops = max(0, min(5, int(data.get("us_mil_ops", 0))))
+        st.ussr_mil_ops = max(0, min(5, int(data.get("ussr_mil_ops", 0))))
+        st.us_space_track = max(0, min(8, int(data.get("us_space", 0))))
+        st.ussr_space_track = max(0, min(8, int(data.get("ussr_space", 0))))
+
+        cc_holder = str(data.get("china_card_holder", "USSR")).upper()
+        st.china_card_holder = ts.Player.US if cc_holder == "US" else ts.Player.USSR
+        st.china_card_playable = 1 if bool(data.get("china_card_playable", True)) else 0
+
+        # Apply persistent effect flags (e.g. MARSHALL_PLAN_PLAYED, NATO_CANCELED_FRANCE, PURGE_US_ACTIVE)
+        st.persistent_effects = 0
+        for fname in data.get("flags", []):
+            bit = getattr(ts.EffectBits, str(fname), None)
+            if bit is not None:
+                st.set_flag(int(bit))
+
+        # Apply discard & removed piles
+        for cid in data.get("discard_pile", []):
+            if 1 <= int(cid) <= 110 and int(cid) != 6:
+                st.set_card_location(int(cid), ts.CardLocation.DISCARD_PILE)
+        for cid in data.get("removed_pile", []):
+            if 1 <= int(cid) <= 110 and int(cid) != 6:
+                st.set_card_location(int(cid), ts.CardLocation.REMOVED_FROM_GAME)
+
+        # Position decision context cleanly at SELECT_CARD for `decision_player`
+        ctx = st.ctx()
+        ctx.decision_player = player_enum
+        ctx.decision_type = ts.DecisionType.SELECT_CARD
+        ctx.resolving_card = 0
+        ctx.pending_op_card = 0
+        ctx.pending_ops_value = 0
+        ctx.remaining_steps = 0
+        ctx.allow_early_stop = 0
+        ctx.event_stage = 0
+
+        self.state = st
+        self.step_count = int(data.get("step_count", 0))
+        self.history = [{"step": 0, "turn": turn, "ar": ar, "side": "IMPORT", "action_name": f"Imported Steam T{turn} AR{ar}", "vp": int(st.victory_points), "defcon": int(st.defcon)}]
+        self.synced_turns = {"US": 0, "USSR": 0}
+
+        if data.get("us_hand"):
+            self.sync_observed_hand("US", [int(c) for c in data["us_hand"] if int(c) != 6])
+        if data.get("ussr_hand"):
+            self.sync_observed_hand("USSR", [int(c) for c in data["ussr_hand"] if int(c) != 6], mark_known=bool(data.get("ussr_hand_known", False)))
+        elif data.get("ussr_hand_count") is not None:
+            want_n = max(0, min(9, int(data["ussr_hand_count"])))
+            cur_u = self.get_hand_ids("USSR")
+            while len(cur_u) > want_n:
+                st.set_card_location(cur_u.pop(), ts.CardLocation.DRAW_DECK)
+            if len(cur_u) < want_n:
+                for c in range(1, 111):
+                    if c != 6 and st.get_card_location(c) == ts.CardLocation.DRAW_DECK:
+                        st.set_card_location(c, ts.CardLocation.HAND_USSR_UNKNOWN)
+                        cur_u.append(c)
+                        if len(cur_u) >= want_n:
+                            break
+
+        self._autosave()
+        return {"ok": True, "summary": self.summary(), "legal_count": len(self.legal_actions())}
+
+    def _get_searcher(self) -> Any:
         if self._searcher is None:
+            from alpha_struggle.search import InformationSetTreeSearch, SearchConfig
+
             scfg = SearchConfig(
                 num_simulations=self.mcts_sims,
                 max_root_candidates=4,
@@ -216,15 +457,18 @@ class ShadowEngineBridge:
         return self._searcher
 
     def reset(self, seed: int = 2026) -> None:
+        ts = _get_ts()
         self.state = ts.GameState()
         ts.Engine.init_game(self.state, int(seed))
         self.advance_deterministic()
         self.step_count = 0
         self.history = []
         self.synced_turns = {"US": 0, "USSR": 0}
+        self._autosave()
 
     def advance_deterministic(self) -> None:
         """Advance engine through deterministic automatic phases, STOPPING at any ROLL_DIE or player decision."""
+        ts = _get_ts()
         guard = 0
         while not ts.Engine.is_terminal(self.state) and guard < 128:
             ctx = self.state.ctx()
@@ -239,6 +483,7 @@ class ShadowEngineBridge:
 
     def waiting_for_die_roll(self) -> dict[str, Any] | None:
         """Return die-roll prompt info if the shadow engine is paused waiting for an external Steam die roll."""
+        ts = _get_ts()
         if ts.Engine.is_terminal(self.state):
             return None
         ctx = self.state.ctx()
@@ -261,6 +506,7 @@ class ShadowEngineBridge:
         return None
 
     def get_hand_ids(self, side: str) -> list[int]:
+        ts = _get_ts()
         locs = (
             (ts.CardLocation.HAND_US_UNKNOWN, ts.CardLocation.HAND_US_KNOWN)
             if side == "US"
@@ -268,14 +514,16 @@ class ShadowEngineBridge:
         )
         return [cid for cid in range(1, 111) if self.state.get_card_location(cid) in locs]
 
-    def sync_observed_hand(self, side: str, observed_card_ids: list[int]) -> dict[str, Any]:
+    def sync_observed_hand(self, side: str, observed_card_ids: list[int], mark_known: bool = False) -> dict[str, Any]:
         """Reconcile the shadow engine's hand for `side` to match the exact cards observed on Steam's screen.
 
         Any card currently in `side`'s shadow hand that is NOT in `observed_card_ids` is returned to
         DRAW_DECK; any card in `observed_card_ids` not yet in `side`'s shadow hand is moved from
         DRAW_DECK (or opponent's unknown hand during Turn 1 setup before opponent's hand is synced)
-        into `side`'s hand.
+        into `side`'s hand. When `mark_known=True` (e.g. CIA Created* / Lone Gunman reveal), marks
+        `side`'s hand public via `ts.reveal_hand` so the neural policy explicitly observes the known cards.
         """
+        ts = _get_ts()
         side = side.upper()
         if side not in ("US", "USSR"):
             raise ValueError(f"Invalid side: {side}")
@@ -300,7 +548,7 @@ class ShadowEngineBridge:
             if prev_loc == opp_unknown:
                 swapped_from_opp.append(cid)
             if prev_loc != known_loc:
-                self.state.set_card_location(cid, target_loc)
+                self.state.set_card_location(cid, known_loc if mark_known else target_loc)
 
         # If we took cards from opponent's unknown hand (e.g., Turn 1 initial deal before syncing opponent),
         # replenish opponent's unknown hand count from draw deck so hand counts remain legal.
@@ -314,24 +562,85 @@ class ShadowEngineBridge:
                 if idx < len(deck_candidates):
                     self.state.set_card_location(deck_candidates[idx], opp_unknown)
 
+        if mark_known:
+            player_enum = ts.Player.US if side == "US" else ts.Player.USSR
+            ts.reveal_hand(self.state, player_enum)
+
         self.synced_turns[side] = int(self.state.turn)
+        self._autosave()
         return {
             "side": side,
             "turn": int(self.state.turn),
             "hand_size": len(self.get_hand_ids(side)),
+            "mark_known": bool(mark_known),
             "added": [CARDS_BY_ID[c]["name"] for c in added_to_hand],
             "removed": [CARDS_BY_ID[c]["name"] for c in removed_from_hand],
             "swapped_from_opp": [CARDS_BY_ID[c]["name"] for c in swapped_from_opp],
         }
 
+    def ensure_card_in_hand(self, side: str, card_id: int) -> dict[str, Any]:
+        """Ensure `card_id` is in `side`'s hand (used when replaying an external AI opponent's card play).
+
+        Never steals a card that is currently in the opponent's known/observed hand (every TS card is unique!).
+        """
+        ts = _get_ts()
+        side = side.upper()
+        opp_side = "USSR" if side == "US" else "US"
+        cid = int(card_id)
+        if cid == 6:
+            # The China Card is tracked separately via china_card_holder / face-up state
+            return {"ok": True, "card_id": 6, "note": "china_card"}
+        cur_hand = self.get_hand_ids(side)
+        if cid in cur_hand:
+            return {"ok": True, "card_id": cid, "already_in_hand": True}
+        if cid in self.get_hand_ids(opp_side):
+            return {"ok": False, "card_id": cid, "error": f"card_in_{opp_side.lower()}_hand"}
+        target_loc = ts.CardLocation.HAND_US_UNKNOWN if side == "US" else ts.CardLocation.HAND_USSR_UNKNOWN
+        # Swap out one unknown card from `side`'s hand back to DRAW_DECK so hand count stays exact
+        swapped_out = None
+        for existing in cur_hand:
+            if existing != cid and self.state.get_card_location(existing) == target_loc:
+                self.state.set_card_location(existing, ts.CardLocation.DRAW_DECK)
+                swapped_out = existing
+                break
+        self.state.set_card_location(cid, target_loc)
+        return {"ok": True, "card_id": cid, "swapped_out": swapped_out}
+
+    def legal_actions(self) -> list[dict[str, Any]]:
+        """Return all currently legal flat actions with decoded UI intent and human-readable names."""
+        ts = _get_ts()
+        ActionEncoder = _get_action_encoder()
+        self.advance_deterministic()
+        if ts.Engine.is_terminal(self.state) or self.waiting_for_die_roll() is not None:
+            return []
+        mask_np = np.asarray(
+            ts.Engine.get_flat_action_mask(self.state, False, self.macro_influence),
+            dtype=np.uint8,
+        )
+        legal = np.flatnonzero(mask_np > 0)
+        out: list[dict[str, Any]] = []
+        for a in legal:
+            aid = int(a)
+            dec = _decode_ui_intent(self.state, aid)
+            dec["flat_action_id"] = aid
+            dec["action_name"] = ActionEncoder.get_action_name(self.state, aid)
+            out.append(dec)
+        return out
+
     def queue_forced_deal(self, side: str, next_cards: list[int]) -> None:
         """Queue exact cards for the next deal refill using ts_engine's native `set_forced_deal`."""
+        ts = _get_ts()
         player = ts.Player.US if side.upper() == "US" else ts.Player.USSR
         self.state.set_forced_deal(player, [int(c) for c in next_cards])
 
-    @torch.no_grad()
     def propose_action(self) -> ProposedAction | None:
-        """Query AlphaStruggle v2 for the next decision in the synchronized shadow state."""
+        """Query the configured model for the next decision in the synchronized shadow state."""
+        import torch
+        import torch.nn.functional as F
+        from alpha_struggle.features import BASE_ACTION_SIZE, BASE_OBS_SIZE
+
+        ts = _get_ts()
+        ActionEncoder = _get_action_encoder()
         self.advance_deterministic()
         if ts.Engine.is_terminal(self.state):
             return None
@@ -346,20 +655,38 @@ class ShadowEngineBridge:
         is_us = dec_p == ts.Player.US
         side_str = "US" if is_us else "USSR"
 
-        obs_np = np.asarray(
-            ts.extract_observation_features(self.state, dec_p, self.obs_features),
-            dtype=np.float32,
-        )[:BASE_OBS_SIZE]
-        mask_np = np.asarray(
-            ts.Engine.get_flat_action_mask(self.state, False, False),
-            dtype=np.uint8,
-        )[:BASE_ACTION_SIZE]
+        with torch.no_grad():
+            if self._ladder_opp is not None:
+                opp = self._ladder_opp
+                obs_np = np.asarray(
+                    ts.extract_observation_features(self.state, dec_p, opp.obs_features),
+                    dtype=np.float32,
+                )[: opp.obs_width]
+                mask_np = np.asarray(
+                    ts.Engine.get_flat_action_mask(self.state, False, opp.macro_influence),
+                    dtype=np.uint8,
+                )
+                obs_t = torch.from_numpy(np.ascontiguousarray(obs_np)).unsqueeze(0).to(self.device)
+                mask_t = torch.from_numpy(np.ascontiguousarray(mask_np)).unsqueeze(0).to(self.device)
+                masked_logits, v_win, _v_vp = opp.model(obs_t, mask_t)
+                probs = F.softmax(masked_logits.float(), dim=-1).squeeze(0).cpu().numpy()
+                val = float(v_win.float().item())
+            else:
+                assert self.model is not None
+                obs_np = np.asarray(
+                    ts.extract_observation_features(self.state, dec_p, self.obs_features),
+                    dtype=np.float32,
+                )[:BASE_OBS_SIZE]
+                mask_np = np.asarray(
+                    ts.Engine.get_flat_action_mask(self.state, False, False),
+                    dtype=np.uint8,
+                )[:BASE_ACTION_SIZE]
+                obs_t = torch.from_numpy(obs_np).unsqueeze(0).to(self.device)
+                mask_t = torch.from_numpy(mask_np).unsqueeze(0).to(self.device)
+                out = self.model(obs_t, action_mask=mask_t, opp_true_hand=None)
+                probs = F.softmax(out["logits"].float(), dim=-1).squeeze(0).cpu().numpy()
+                val = float(out["value"].float().item())
 
-        obs_t = torch.from_numpy(obs_np).unsqueeze(0).to(self.device)
-        mask_t = torch.from_numpy(mask_np).unsqueeze(0).to(self.device)
-        out = self.model(obs_t, action_mask=mask_t, opp_true_hand=None)
-        probs = F.softmax(out["logits"].float(), dim=-1).squeeze(0).cpu().numpy()
-        val = float(out["value"].float().item())
         us_val = val if is_us else -val
         us_win_prob = float(np.clip(0.5 * (us_val + 1.0), 0.01, 0.99))
 
@@ -367,7 +694,7 @@ class ShadowEngineBridge:
         if len(legal) == 0:
             return None
 
-        if self.use_mcts and len(legal) > 1:
+        if self.use_mcts and self.model is not None and len(legal) > 1:
             chosen_flat = int(self._get_searcher().select_action(self.state))
         else:
             chosen_flat = int(legal[np.argmax(probs[legal])])
@@ -385,6 +712,8 @@ class ShadowEngineBridge:
         ]
 
         decoded = _decode_ui_intent(self.state, chosen_flat)
+        rcid = int(ctx.resolving_card)
+        pcid = int(ctx.pending_op_card)
         return ProposedAction(
             flat_action_id=chosen_flat,
             action_name=act_name,
@@ -401,14 +730,22 @@ class ShadowEngineBridge:
             semantic_button=decoded.get("semantic_button", ""),
             us_win_prob=round(us_win_prob, 4),
             top_candidates=top_cands,
+            resolving_card_id=rcid,
+            resolving_card_name=CARDS_BY_ID.get(rcid, {}).get("name", "") if rcid else "",
+            pending_op_card_id=pcid,
+            pending_op_card_name=CARDS_BY_ID.get(pcid, {}).get("name", "") if pcid else "",
+            allow_early_stop=bool(ctx.allow_early_stop),
+            click_count=int(decoded.get("click_count", 1)),
         )
 
     def commit_action(self, flat_action_id: int) -> dict[str, Any]:
         """Commit an executed action into the shadow engine, stopping before any die roll."""
+        ts = _get_ts()
+        ActionEncoder = _get_action_encoder()
         ctx = self.state.ctx()
         side = "US" if ctx.decision_player == ts.Player.US else "USSR"
         act_name = ActionEncoder.get_action_name(self.state, int(flat_action_id))
-        ts.Engine.step_flat(self.state, int(flat_action_id), auto_advance=False)
+        ts.Engine.step_flat(self.state, int(flat_action_id), auto_advance=False, macro_influence=self.macro_influence)
         self.advance_deterministic()
         self.step_count += 1
         rec = {
@@ -422,10 +759,12 @@ class ShadowEngineBridge:
             "defcon": int(self.state.defcon),
         }
         self.history.append(rec)
+        self._autosave()
         return rec
 
     def commit_die_roll(self, roller_die: int, opp_die: int = 0) -> dict[str, Any]:
         """Inject an observed Steam die roll (1..6, plus optional opponent die 1..6) into the shadow engine."""
+        ts = _get_ts()
         roll_info = self.waiting_for_die_roll()
         if roll_info is None:
             raise RuntimeError("Shadow engine is not currently waiting for a die roll")
@@ -449,14 +788,77 @@ class ShadowEngineBridge:
             "defcon": int(self.state.defcon),
         }
         self.history.append(rec)
+        self._autosave()
         return rec
 
+    def sync_scalars(
+        self,
+        vp: int | None = None,
+        defcon: int | None = None,
+        us_mil_ops: int | None = None,
+        ussr_mil_ops: int | None = None,
+        us_space: int | None = None,
+        ussr_space: int | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile live board scalars (VP, DEFCON, MilOps, Space) from Steam's top HUD.
+
+        Prevents small Game-Log replay drifts from accumulating into false early VP>=20 / DEFCON=1 endings.
+        """
+        st = self.state
+        before = {
+            "vp": int(st.victory_points),
+            "defcon": int(st.defcon),
+            "us_mil_ops": int(st.us_mil_ops),
+            "ussr_mil_ops": int(st.ussr_mil_ops),
+            "us_space": int(st.us_space_track),
+            "ussr_space": int(st.ussr_space_track),
+        }
+        changed: dict[str, Any] = {}
+        if vp is not None:
+            v = max(-20, min(20, int(vp)))
+            if int(st.victory_points) != v:
+                st.victory_points = v
+                changed["vp"] = (before["vp"], v)
+        if defcon is not None:
+            d = max(1, min(5, int(defcon)))
+            if int(st.defcon) != d:
+                st.defcon = d
+                changed["defcon"] = (before["defcon"], d)
+        if us_mil_ops is not None:
+            m = max(0, min(5, int(us_mil_ops)))
+            if int(st.us_mil_ops) != m:
+                st.us_mil_ops = m
+                changed["us_mil_ops"] = (before["us_mil_ops"], m)
+        if ussr_mil_ops is not None:
+            m = max(0, min(5, int(ussr_mil_ops)))
+            if int(st.ussr_mil_ops) != m:
+                st.ussr_mil_ops = m
+                changed["ussr_mil_ops"] = (before["ussr_mil_ops"], m)
+        if us_space is not None:
+            sp = max(0, min(8, int(us_space)))
+            if int(st.us_space_track) != sp:
+                st.us_space_track = sp
+                changed["us_space"] = (before["us_space"], sp)
+        if ussr_space is not None:
+            sp = max(0, min(8, int(ussr_space)))
+            if int(st.ussr_space_track) != sp:
+                st.ussr_space_track = sp
+                changed["ussr_space"] = (before["ussr_space"], sp)
+        if changed:
+            self._autosave()
+        return {"ok": True, "changed": changed, "vp": int(st.victory_points), "defcon": int(st.defcon)}
+
     def summary(self) -> dict[str, Any]:
+        ts = _get_ts()
         st = self.state
         ctx = st.ctx()
         is_term = bool(ts.Engine.is_terminal(st))
+        rcid = int(ctx.resolving_card)
+        pcid = int(ctx.pending_op_card)
         return {
             "model_update": self.model_update,
+            "model_label": self.model_label,
+            "backend_kind": self.backend_kind,
             "device": str(self.device),
             "use_mcts": self.use_mcts,
             "step": self.step_count,
@@ -465,6 +867,13 @@ class ShadowEngineBridge:
             "phase": str(st.current_phase).split(".")[-1],
             "decision_player": "US" if ctx.decision_player == ts.Player.US else ("USSR" if ctx.decision_player == ts.Player.USSR else "NONE"),
             "decision_type": str(ctx.decision_type).split(".")[-1],
+            "resolving_card_id": rcid,
+            "resolving_card_name": CARDS_BY_ID.get(rcid, {}).get("name", "") if rcid else "",
+            "pending_op_card_id": pcid,
+            "pending_op_card_name": CARDS_BY_ID.get(pcid, {}).get("name", "") if pcid else "",
+            "remaining_steps": int(ctx.remaining_steps),
+            "allow_early_stop": bool(ctx.allow_early_stop),
+            "event_stage": int(ctx.event_stage),
             "vp": int(st.victory_points),
             "defcon": int(st.defcon),
             "us_mil_ops": int(st.us_mil_ops),
@@ -479,3 +888,58 @@ class ShadowEngineBridge:
             "ending_reason": str(ts.game_ending_reason(st)) if is_term else "",
             "history": self.history[-20:],
         }
+
+
+class RemoteShadowEngineBridge:
+    """HTTP client proxy to a `ShadowEngineBridge` running in WSL2 or another local process."""
+
+    def __init__(self, base_url: str):
+        self.base_url = base_url.rstrip("/")
+        info = self.summary()
+        self.device = f"remote({info.get('device', 'cpu')})"
+        self.synced_turns: dict[str, int] = dict(info.get("synced_turns", {"US": 0, "USSR": 0}))
+
+    def _post(self, path: str, payload: dict[str, Any] | None = None) -> Any:
+        data = json.dumps(payload or {}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def reset(self, seed: int = 2026) -> None:
+        res = self._post("/reset", {"seed": int(seed)})
+        self.synced_turns = dict(res.get("synced_turns", {"US": 0, "USSR": 0}))
+
+    def waiting_for_die_roll(self) -> dict[str, Any] | None:
+        return self._post("/waiting_for_die_roll").get("roll_info")
+
+    def sync_observed_hand(self, side: str, observed_card_ids: list[int]) -> dict[str, Any]:
+        res = self._post("/sync_observed_hand", {"side": side, "card_ids": [int(c) for c in observed_card_ids]})
+        if "synced_turns" in res:
+            self.synced_turns = dict(res["synced_turns"])
+        return res["result"]
+
+    def propose_action(self) -> ProposedAction | None:
+        data = self._post("/propose_action").get("proposal")
+        if data is None:
+            return None
+        return ProposedAction(**data)
+
+    def commit_action(self, flat_action_id: int) -> dict[str, Any]:
+        return self._post("/commit_action", {"flat_action_id": int(flat_action_id)})["record"]
+
+    def commit_die_roll(self, roller_die: int, opp_die: int = 0) -> dict[str, Any]:
+        return self._post("/commit_die_roll", {"roller_die": int(roller_die), "opp_die": int(opp_die)})["record"]
+
+    def sync_scalars(self, **kwargs: Any) -> dict[str, Any]:
+        return self._post("/sync_scalars", kwargs)
+
+    def summary(self) -> dict[str, Any]:
+        res = self._post("/summary")
+        if "synced_turns" in res:
+            self.synced_turns = dict(res["synced_turns"])
+        return res

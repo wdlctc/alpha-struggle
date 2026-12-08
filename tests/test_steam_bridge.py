@@ -15,6 +15,15 @@ from alpha_struggle.steam_bridge.calibration import (
     fit_affine_map_points,
 )
 from alpha_struggle.steam_bridge.perception import ScreenPerceptor, match_card_title, parse_die_rolls_from_text
+from alpha_struggle.steam_bridge.playdek_ui import (
+    classify_playdek_modal,
+    detect_defcon_from_top_bar,
+    extract_prompt_count,
+    find_floating_event_card_xy,
+    get_event_candidate_countries,
+    is_map_influence_prompt,
+    match_event_choice_button,
+)
 from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
 
 
@@ -151,3 +160,67 @@ def test_shadow_engine_hand_sync_and_forced_die() -> None:
         bridge.commit_action(prop.flat_action_id)
 
     assert bridge.step_count >= 15
+
+
+def test_playdek_ui_modal_classification_and_event_choices() -> None:
+    assert classify_playdek_modal(["DEFCON CHANGE", "Warning: The current DEFCON level is now at:"]) == "defcon_change"
+    assert classify_playdek_modal(["OPPONENT'S HAND", "COMECON*", "Nasser*"]) == "view_hand"
+    assert classify_playdek_modal(["MILITARY COUP", "RESULT SUMMARY", "Success!"]) == "coup_result"
+    assert classify_playdek_modal(["KOREAN WAR", "Result Summary", "Victory!"]) == "war_result"
+    assert classify_playdek_modal(["SPACE RACE", "Failure!"]) == "space_result"
+    assert classify_playdek_modal(["SCORING REGION", "Middle East Scoring", "Total Points"]) == "scoring_result"
+    assert classify_playdek_modal(["REALIGNMENT", "Result Summary", "No Change"]) == "realign_result"
+    assert classify_playdek_modal(["OLYMPIC GAMES", "USSR Wins!"]) == "olympic_result"
+    assert classify_playdek_modal(["QUAGMIRE", "Escaped!"]) == "trap_result"
+    assert classify_playdek_modal(["Play Your Action Round"]) is None
+
+    # Event branch / DEFCON / Region matching
+    olympic_btns = [("Participate", 0.99, [0.42, 0.50]), ("Boycott", 0.99, [0.58, 0.50])]
+    assert match_event_choice_button(olympic_btns, "olympic_participate")[0] == "Participate"
+    assert match_event_choice_button(olympic_btns, "olympic_boycott")[0] == "Boycott"
+
+    summit_btns = [("Improve DEFCON", 0.98, [0.40, 0.40]), ("No Change", 0.98, [0.50, 0.50]), ("Degrade DEFCON", 0.98, [0.60, 0.60])]
+    assert match_event_choice_button(summit_btns, "defcon_4", current_defcon=3)[0] == "Improve DEFCON"
+    assert match_event_choice_button(summit_btns, "defcon_2", current_defcon=3)[0] == "Degrade DEFCON"
+    assert match_event_choice_button(summit_btns, "defcon_3", current_defcon=3)[0] == "No Change"
+
+    region_btns = [("Europe", 0.99, [0.3, 0.4]), ("Asia", 0.99, [0.4, 0.4]), ("Middle East", 0.99, [0.5, 0.4])]
+    assert match_event_choice_button(region_btns, "region_middle_east")[0] == "Middle East"
+
+
+def test_playdek_top_bar_defcon_and_floating_card_detection() -> None:
+    # Synthetic 1024x768 frame testing DEFCON 1..5 highlight boxes
+    for target_level in range(1, 6):
+        frame = np.full((768, 1024, 3), (40, 40, 60), dtype=np.uint8)
+        for i in range(5):
+            x0 = int((0.605 + i * 0.029) * 1024)
+            x1 = int((0.605 + i * 0.029 + 0.026) * 1024)
+            if i + 1 == target_level:
+                frame[int(0.006 * 768) : int(0.052 * 768), x0:x1] = (20, 20, 220)  # bright red BGR
+                frame[int(0.015 * 768) : int(0.042 * 768), x0 + 6 : x1 - 6] = (250, 250, 250)  # white glyph
+            else:
+                frame[int(0.006 * 768) : int(0.052 * 768), x0:x1] = (40, 40, 95)  # dim maroon
+        assert detect_defcon_from_top_bar(frame) == target_level
+
+    # Single floating card -> (0.790, 0.750); second floating card at right -> (0.842, 0.750)
+    dark = np.zeros((768, 1024, 3), dtype=np.uint8)
+    assert find_floating_event_card_xy(dark) == (0.790, 0.750)
+    dark[int(0.70 * 768) : int(0.79 * 768), int(0.835 * 1024) : int(0.875 * 1024)] = (230, 230, 230)
+    assert find_floating_event_card_xy(dark) == (0.842, 0.750)
+
+    # Opponent-triggered event prompt OCR typos & Game Log Coup die format
+    assert is_map_influence_prompt("us ar5:ussr place7lnfluence") is True
+    assert extract_prompt_count("us ar5:ussr place7lnfluence") == 7
+    assert is_map_influence_prompt("Remove 1 Influence from 3 countries") is True
+    assert is_map_influence_prompt("Play Your Action Round") is False
+
+    gl_die = parse_die_rolls_from_text(["Coup(4Ops):", "Target:Iran", "SUCCESS:1[+4-2x2=1]"], needs_two_dice=False)
+    assert gl_die.roller_die == 1 and not gl_die.needs_human_assist
+
+    # Marshall Plan (#23) candidates must all be Western Europe with battlegrounds first
+    dummy_coords = {str(cid): [0.4, 0.3] for cid in range(84)}
+    mp_cands = get_event_candidate_countries(23, dummy_coords)
+    assert 7 in mp_cands[:4] and 8 in mp_cands[:4] and 10 in mp_cands[:4]  # W. Germany, France, Italy
+    assert 25 not in mp_cands and 14 not in mp_cands  # Iran, East Germany excluded
+
+
