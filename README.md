@@ -12,18 +12,19 @@ All evaluations below use **paired seeds** (playing both US and USSR on every se
 
 Trained **100% from pure self-play (zero human data, zero external teacher/sparring)** on 8× NVIDIA H100 80GB (`~12,700 decisions/s`, 7.68M-parameter 6-layer Entity Transformer):
 
-| External Opponent (`mihaild/deepstruggle`) | `v1 u=400`<br>(26.5M, baseline PPO) | `v2 u=200`<br>(46.5M cum., Phase 2) | `v2 u=400`<br>(59.7M cum., Phase 2) | Key Trend |
-| :--- | :---: | :---: | :---: | :--- |
-| `HeuristicBot` (Rule) | **100.0%** (50/50) | — | — | Saturated by `u=100` (98%) |
-| `StrategicBot` (Rule) | **98.0%** (49/50) | — | — | Saturated by `u=100` (100%) |
-| **`E8-R102 @ 50M`** | 22.0% (US 36 / USSR 8) | **67.0%** (US 76 / USSR 58) | **62.0%** (US 64 / USSR 60) | +40–45 pts; USSR 8% → **60%** |
-| **`E8-R102 @ 100M`** | 2.0% (US 4 / USSR 0) | **56.0%** (US 48 / USSR 64) | 44.0% (US 40 / USSR 48) | Beats 100M LadderNet at **<0.5× steps** |
-| **`E8-R102 @ 300M`** | 7.0% (US 10 / USSR 4) | 24.0% (US 28 / USSR 20) | **33.0%** (US 36 / USSR 30) | Monotonic climb vs **5×-step** model |
-| **`E8-R102 @ 1.0B`** | 4.0% (US 8 / USSR 0) | 16.0% (US 20 / USSR 12) | **22.0%** (US 20 / USSR 24) | Monotonic climb vs **17×-step** model |
-| **`E8-R102 SWA @ 13.6B` (1539 Elo)** | 2.0% (US 4 / USSR 0) | — | — | Stole 1 game at 26.5M steps |
-| **`E8.1 B6 Soup @ 11.6B` (1573 Elo)** | 0.0% (0/50) | — | — | 0 self-DEFCON blunders in 50 games |
+| External Opponent (`mihaild/deepstruggle`) | `v1 u=400`<br>(26.5M, baseline PPO) | `v2 u=400`<br>(59.7M cum., Phase 2) | `v2 u=2000`<br>(165.9M cum.) | `v2 u=2200`<br>(179.1M cum.) | Key Trend |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `HeuristicBot` (Rule) | **100.0%** (50/50) | — | — | — | Saturated by `u=100` (98%) |
+| `StrategicBot` (Rule) | **98.0%** (49/50) | — | — | — | Saturated by `u=100` (100%) |
+| **`E8-R102 @ 50M`** | 22.0% (US 36 / USSR 8) | 62.0% | **92.0%** (US 92 / USSR 92) | 86.0% (US 80 / USSR 92) | Crushed (22% → **92%**) |
+| **`E8-R102 @ 100M`** | 2.0% (US 4 / USSR 0) | 44.0% | 82.0% (US 76 / USSR 88) | **92.0%** (US 88 / USSR 96) | Crushed (2% → **92%**) |
+| **`E8-R102 @ 300M`** | 7.0% (US 10 / USSR 4) | 33.0% | **68.0%** (US 56 / USSR 80) | 51.0% (US 40 / USSR 62) | Decisive win on both sides |
+| **`E8-R102 @ 1.0B`** | 4.0% (US 8 / USSR 0) | 22.0% | **51.5%** (`n=100`, 56% @ `n=50`) | **50.0%** (US 40 / USSR 60) | **Beats 1B baseline at ~6× fewer steps** |
+| **`E8-R102 SWA @ 13.6B` (Harding, 1539 Elo)** | 2.0% (US 4 / USSR 0) | — | 25.5% (`n=100`, 1353 Elo) | **29.5%** (`n=100`, US 30 / USSR 29, **1388 Elo**) | +400 Elo climb vs 13.6B SWA |
+| **`E8.1 B6 Soup @ 11.6B` (Allende, 1573 Elo)** | 0.0% (0/50) | — | **20.5%** (`n=100`, 1338 Elo) | 17.5% (`n=100`, 1304 Elo) | ~1340 Elo pure Greedy |
+| **`E9-R185 SWA @ 20B` (Ames, ~1636 Elo)** | — | — | — | **16.0%** (`n=100`, US 14 / USSR 18, **1348 Elo**) | Latest HF #1 champion (`2026-11-28`), <0.9% of its steps |
 
-> **Key takeaway (`v1` → `v2` Phase 2 upgrade):** Enabling **Two-Timescale SMDP GAE + Saved-State Mid/Late-War & DEFCON-2 Practice (`[p(1-p)]^3`) + Sliding PFSP (no random anchor) + `HEADLINE_REVEAL`** eliminated the USSR credit-assignment bottleneck (`USSR vs 50M: 8% → 60%`, `USSR vs 1B: 0% → 24%`), drove self-play game length to **9.2–9.9 turns**, and achieved **>2× sample efficiency** over DeepStruggle's default `LadderNet + NashPG` baseline.
+> **Key takeaway (`v1` → `v2` Phase 2 upgrade):** Enabling **Two-Timescale SMDP GAE + Saved-State Mid/Late-War & DEFCON-2 Practice (`[p(1-p)]^3`) + Sliding PFSP (no random anchor) + `HEADLINE_REVEAL`** eliminated the USSR credit-assignment bottleneck, drove pure-Greedy strength to **~1347 Elo** across all 3 top Hugging Face champions (`Harding 1539` / `Allende 1573` / `Ames 20B ~1636`), and beat the **1.0B-step** DeepStruggle baseline (`51.5%`, `n=100`) using **~6× fewer decisions** (`166M` vs `1,000M`). Training continues on 8× H100 toward saturation.
 
 ### 2. Generational Self-Play & Test-Time IS-MCTS Search Gain
 

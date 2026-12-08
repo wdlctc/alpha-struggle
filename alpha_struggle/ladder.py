@@ -96,11 +96,19 @@ LADDER_CATALOG: dict[str, LadderRung] = {
     ),
     "e81_b6_1573": LadderRung(
         rung_id="e81_b6_1573",
-        label="DeepStruggle E8.1 B6 Soup @ 11.6B (1573 Elo)",
+        label="DeepStruggle E8.1 B6 Soup @ 11.6B (Allende, 1573 Elo)",
         kind="hf_ladder",
         hf_path="_models/E8.1-A8-R132-S45@11160M+(S45,46,47)@11520..11600M.pt",
         ref_elo=1573.0,
         steps_label="11.6B",
+    ),
+    "e9_20b_1636": LadderRung(
+        rung_id="e9_20b_1636",
+        label="DeepStruggle E9-R185 SWA @ 20B (Ames, ~1636 Elo)",
+        kind="hf_ladder",
+        hf_path="E9-A39-R169-S45@1600M+R170@10420M+R180@12700M+A40-R181@13540M+R185_20261127_005026/swa_19920-20000M.pt",
+        ref_elo=1636.0,
+        steps_label="20.0B",
     ),
 }
 
@@ -111,6 +119,7 @@ DEFAULT_LADDER_ORDER = (
     "e8_1b",
     "e8_13b_1539",
     "e81_b6_1573",
+    "e9_20b_1636",
 )
 
 
@@ -154,6 +163,9 @@ class DeepStruggleLadderOpponent:
 
     def __init__(self, checkpoint_path: Path, label: str, device: torch.device):
         ensure_deepstruggle_on_path()
+        # PyTorch <=2.5 compatibility shim for DeepStruggle E9 `side_heads` static_routing()
+        if hasattr(torch, "compiler") and not hasattr(torch.compiler, "is_exporting"):
+            torch.compiler.is_exporting = lambda: False  # type: ignore[attr-defined]
         from ai.models.ladder_net import (  # type: ignore[import-not-found]
             create_ladder_net,
             ladder_config_from_state_dict,

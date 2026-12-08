@@ -128,7 +128,7 @@ class ArenaController:
             {"id": "strategic", "label": "StrategicBot (Rule)"},
         ]
         # Add locally cached DeepStruggle HF ladder champions
-        for rid in ("e8_50m", "e8_100m", "e8_300m", "e8_1b", "e8_13b_1539", "e81_b6_1573"):
+        for rid in ("e8_50m", "e8_100m", "e8_300m", "e8_1b", "e8_13b_1539", "e81_b6_1573", "e9_20b_1636"):
             rung = LADDER_CATALOG[rid]
             assert rung.hf_path is not None
             local_f = DEFAULT_CACHE_DIR / rung.hf_path.replace("/", "__")
