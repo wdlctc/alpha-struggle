@@ -1,0 +1,331 @@
+"""Playdek Steam Twilight Struggle Menu Navigation & Automated Game Lifecycle Controller.
+
+Supports fully autonomous menu state detection & transitions on macOS & Windows:
+- Detect current screen: `in_game`, `paused`, `forfeit_confirm`, `offline_game_list`,
+  `create_game`, `main_menu`, `game_over`, or `unknown`.
+- Exit current game cleanly via top-right Home button (0.980, 0.042) -> PAUSED -> FORFEIT GAME -> CONFIRM.
+- Create & start a new Offline game via OFFLINE GAME LIST -> CREATE GAME -> START GAME.
+- Wait for USSR AI Setup completion (`Place 7 Influence` + 8 US hand cards visible).
+- Read USSR AI's 6 Eastern Europe Setup placements from the live Setup frame and sync `:8771` shadow engine.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from alpha_struggle.steam_bridge.perception import ScreenPerceptor
+from alpha_struggle.steam_bridge.playdek_ui import is_map_influence_prompt, ocr_roi
+from alpha_struggle.steam_bridge.shadow_sync import COUNTRIES_BY_ID
+
+
+# Canonical Eastern Europe Setup country IDs & USSR starting baseline before Setup
+# Deluxe TS starts USSR with 3 East Germany (+ 1 Syria, 1 Iraq, 3 North Korea outside EE).
+EE_SETUP_IDS: tuple[int, ...] = (5, 13, 14, 15, 16, 17, 18, 19, 20)
+USSR_EE_BASELINE: dict[int, int] = {14: 3}  # East Germany starts at 3 USSR
+
+
+def _http_json(url: str, body: dict[str, Any] | None = None, method: str = "POST") -> Any:
+    data = json.dumps(body).encode("utf-8") if body is not None else (b"" if method == "POST" else None)
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _capture_raw(hud_url: str) -> np.ndarray | None:
+    res = _http_json(f"{hud_url}/api/capture")
+    if not res.get("ok"):
+        return None
+    with urllib.request.urlopen(f"{hud_url}/api/raw_frame.jpg", timeout=15) as resp:
+        raw = resp.read()
+    return cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+
+def _click(hud_url: str, nx: float, ny: float, label: str) -> dict[str, Any]:
+    return _http_json(f"{hud_url}/api/click_norm", {"nx": float(nx), "ny": float(ny), "label": label})
+
+
+def _find_text_xy(
+    items: list[tuple[str, float, list[float]]],
+    keywords: tuple[str, ...],
+) -> tuple[float, float] | None:
+    for kw in keywords:
+        kw_flat = re.sub(r"[^a-z0-9]", "", kw.lower())
+        for text, _sc, cxy in items:
+            tl = text.lower()
+            tflat = re.sub(r"[^a-z0-9]", "", tl)
+            if kw.lower() in tl or (kw_flat and kw_flat in tflat):
+                return float(cxy[0]), float(cxy[1])
+    return None
+
+
+def classify_playdek_screen(lines: list[str]) -> str:
+    """Classify the current Playdek screen from full-frame OCR lines."""
+    joined = " ".join(t.lower() for t in lines)
+    flat = re.sub(r"[^a-z0-9]", "", joined)
+    if not flat:
+        return "unknown"
+
+    if "areyousure" in flat and "forfeit" in flat:
+        return "forfeit_confirm"
+    if "forfeitgame" in flat or ("paused" in flat and ("exitgame" in flat or "resumegame" in flat)):
+        return "paused"
+    if "startgame" in flat and ("standardgame" in flat or "influencehandicap" in flat or "offlinecreate" in flat):
+        return "create_game"
+    if "creategame" in flat and ("gamelist" in flat or "offlinegamelist" in flat or "tutorial" in flat):
+        return "offline_game_list"
+    if "playoffline" in flat and ("playonline" in flat or "options" in flat or "credits" in flat):
+        return "main_menu"
+    if any(k in flat for k in ("usvictory", "ussrvictory", "victory!", "defeat!", "winsby", "gameover", "finalscoring")):
+        if "playerhand" not in flat:
+            return "game_over"
+    if any(k in flat for k in ("playerhand", "nextproject", "gamelog", "place7influence", "place7lnfluence", "playyouraction")):
+        return "in_game"
+    return "unknown"
+
+
+def detect_playdek_screen(
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+) -> tuple[str, list[tuple[str, float, list[float]]]]:
+    """Run full-frame OCR and classify the current Playdek screen."""
+    items = ocr_roi(perceptor, frame, [0.0, 0.0, 1.0, 1.0])
+    screen = classify_playdek_screen([t for t, _, _ in items])
+    return screen, items
+
+
+def exit_current_game(
+    hud_url: str,
+    perceptor: ScreenPerceptor,
+    forfeit: bool = True,
+    max_steps: int = 12,
+    log_fn: Any = print,
+) -> bool:
+    """Exit from an active Playdek game back to `offline_game_list` via the top-right Home button.
+
+    When `forfeit=True`, uses FORFEIT GAME -> CONFIRM so the Offline Game List stays clean.
+    When `forfeit=False`, uses EXIT GAME (saves the game in the list).
+    """
+    _http_json(f"{hud_url}/api/dry_run", {"dry_run": False})
+    for step in range(max_steps):
+        frame = _capture_raw(hud_url)
+        if frame is None:
+            time.sleep(0.5)
+            continue
+        screen, items = detect_playdek_screen(perceptor, frame)
+        log_fn(f"[menu:exit {step+1}/{max_steps}] screen={screen}")
+
+        if screen in ("offline_game_list", "create_game", "main_menu"):
+            return True
+
+        if screen == "forfeit_confirm":
+            xy = _find_text_xy(items, ("confirm",)) or (0.500, 0.690)
+            _click(hud_url, xy[0], xy[1], "Forfeit CONFIRM")
+            time.sleep(1.5)
+            continue
+
+        if screen == "paused":
+            if forfeit:
+                xy = _find_text_xy(items, ("forfeit game", "forfeit")) or (0.500, 0.520)
+                _click(hud_url, xy[0], xy[1], "PAUSED -> FORFEIT GAME")
+                time.sleep(0.75)
+            else:
+                xy = _find_text_xy(items, ("exit game", "exit")) or (0.500, 0.608)
+                _click(hud_url, xy[0], xy[1], "PAUSED -> EXIT GAME")
+                time.sleep(1.2)
+            continue
+
+        if screen == "game_over":
+            xy = _find_text_xy(items, ("main menu", "continue", "ok", "exit")) or (0.500, 0.850)
+            _click(hud_url, xy[0], xy[1], "Game Over -> Continue")
+            time.sleep(1.2)
+            continue
+
+        # In-game (or overlay modal): click top-right Home icon (0.980, 0.042)
+        _click(hud_url, 0.980, 0.042, "Top-Right Home Button")
+        time.sleep(0.9)
+
+    return False
+
+
+def create_new_offline_game(
+    hud_url: str,
+    perceptor: ScreenPerceptor,
+    wait_for_us_setup: bool = True,
+    max_steps: int = 16,
+    log_fn: Any = print,
+) -> bool:
+    """Navigate from main_menu / offline_game_list / create_game into a newly dealt Offline game."""
+    _http_json(f"{hud_url}/api/dry_run", {"dry_run": False})
+    started = False
+    for step in range(max_steps):
+        frame = _capture_raw(hud_url)
+        if frame is None:
+            time.sleep(0.6)
+            continue
+        screen, items = detect_playdek_screen(perceptor, frame)
+        log_fn(f"[menu:create {step+1}/{max_steps}] screen={screen}")
+
+        if screen == "main_menu":
+            xy = _find_text_xy(items, ("play offline",)) or (0.180, 0.620)
+            _click(hud_url, xy[0], xy[1], "Main Menu -> PLAY OFFLINE")
+            time.sleep(1.0)
+            continue
+
+        if screen == "offline_game_list":
+            xy = _find_text_xy(items, ("create game",)) or (0.180, 0.710)
+            _click(hud_url, xy[0], xy[1], "Offline List -> CREATE GAME")
+            time.sleep(1.0)
+            continue
+
+        if screen == "create_game":
+            xy = _find_text_xy(items, ("start game",)) or (0.820, 0.930)
+            _click(hud_url, xy[0], xy[1], "Create Game -> START GAME")
+            started = True
+            time.sleep(3.0)
+            continue
+
+        if screen == "in_game":
+            if not wait_for_us_setup:
+                return True
+            top_items = ocr_roi(perceptor, frame, [0.24, 0.06, 0.76, 0.13])
+            top_txt = " ".join(t.lower() for t, _, _ in top_items)
+            cards = perceptor.detect_hand_cards(frame, [0.06, 0.81, 0.94, 0.95])
+            log_fn(f"[menu:create] In game! top='{top_txt}', visible_cards={len(cards)}")
+            if is_map_influence_prompt(top_txt) and len(cards) >= 7:
+                return True
+            time.sleep(1.0)
+            continue
+
+        if started:
+            # Transition animation / card dealing in progress
+            time.sleep(1.2)
+            continue
+
+        # Unexpected state (e.g. still paused) -> try exiting first
+        if screen in ("paused", "forfeit_confirm", "game_over"):
+            exit_current_game(hud_url, perceptor, forfeit=True, max_steps=6, log_fn=log_fn)
+        else:
+            time.sleep(0.8)
+
+    return False
+
+
+def _ocr_single_ussr_slot(perceptor: ScreenPerceptor, frame: np.ndarray, nx: float, ny: float) -> int:
+    """Read USSR (right-half) influence digit inside a calibrated country box."""
+    h, w = frame.shape[:2]
+    # Playdek country box: US is left half [nx-0.018..nx], USSR is right half [nx..nx+0.022], y=[ny-0.022..ny+0.024]
+    x0 = max(0, int((nx - 0.002) * w))
+    x1 = min(w, int((nx + 0.024) * w))
+    y0 = max(0, int((ny - 0.020) * h))
+    y1 = min(h, int((ny + 0.024) * h))
+    crop = frame[y0:y1, x0:x1]
+    if crop.size == 0:
+        return 0
+    # Quick color check: USSR influence tile is either solid red/orange (controlled) or white box with red digit
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    red_px = float((((hsv[:, :, 0] < 16) | (hsv[:, :, 0] > 164)) & (hsv[:, :, 1] > 110) & (hsv[:, :, 2] > 90)).mean())
+    if red_px < 0.04:
+        return 0
+    up = cv2.resize(crop, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+    boxes = perceptor.ocr_roi(up, [0.0, 0.0, 1.0, 1.0])
+    for b in boxes:
+        m = re.search(r"(\d)", b.text.strip())
+        if m:
+            val = int(m.group(1))
+            if 1 <= val <= 9:
+                return val
+    # Fallback: solid controlled tile with OCR miss -> likely 4 (EG/Pol) or 1 (non-controlled)
+    return 1
+
+
+def read_ussr_setup_from_frame(
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+    countries_xy: dict[str, list[float]],
+) -> list[int]:
+    """Read USSR AI's 6 Eastern Europe Setup placements from a fresh US Setup frame.
+
+    Returns a list of 6 country IDs (with multiplicity) to commit into the shadow engine.
+    Falls back to the standard Playdek AI opening `[14, 15, 15, 15, 15, 18]` (4 EG / 4 Pol / 1 Yugo)
+    if OCR sum != 6.
+    """
+    placements: list[int] = []
+    observed: dict[str, int] = {}
+    for cid in EE_SETUP_IDS:
+        xy = countries_xy.get(str(cid))
+        if not xy:
+            continue
+        val = _ocr_single_ussr_slot(perceptor, frame, float(xy[0]), float(xy[1]))
+        base = USSR_EE_BASELINE.get(cid, 0)
+        added = max(0, val - base)
+        if val > 0:
+            observed[COUNTRIES_BY_ID[cid]["name"]] = val
+        placements.extend([cid] * added)
+    if len(placements) == 6:
+        return placements
+    # Standard Playdek USSR AI default (+1 East Germany, +4 Poland, +1 Yugoslavia)
+    return [14, 15, 15, 15, 15, 18]
+
+
+def sync_fresh_setup_to_shadow(
+    hud_url: str,
+    engine_url: str,
+    perceptor: ScreenPerceptor,
+    seed: int = 2026,
+    log_fn: Any = print,
+) -> dict[str, Any]:
+    """Reset `:8771` shadow engine and commit USSR AI's observed 6 Setup placements so shadow is at SETUP US rem=7."""
+    frame = _capture_raw(hud_url)
+    st = _http_json(f"{hud_url}/api/state", method="GET")
+    prof_p = st.get("profile_path")
+    countries_xy: dict[str, list[float]] = {}
+    if prof_p and Path(prof_p).exists():
+        with Path(prof_p).open("r", encoding="utf-8") as f:
+            countries_xy = json.load(f).get("countries", {})
+
+    placements = (
+        read_ussr_setup_from_frame(perceptor, frame, countries_xy)
+        if (frame is not None and countries_xy)
+        else [14, 15, 15, 15, 15, 18]
+    )
+    _http_json(f"{engine_url}/reset", {"seed": int(seed)})
+    for cid in placements:
+        legal = _http_json(f"{engine_url}/legal_actions")["actions"]
+        hit = next((a for a in legal if a.get("target_country_id") == cid), None)
+        if hit is not None:
+            _http_json(f"{engine_url}/commit_action", {"flat_action_id": hit["flat_action_id"]})
+    summary = _http_json(f"{engine_url}/summary")
+    names = [COUNTRIES_BY_ID[c]["name"] for c in placements]
+    log_fn(
+        f"[menu:sync] Reset shadow & committed USSR Setup {names} -> "
+        f"{summary['phase']} {summary['decision_player']} (rem={summary['remaining_steps']})"
+    )
+    return summary
+
+
+def restart_fresh_game(
+    hud_url: str,
+    engine_url: str,
+    perceptor: ScreenPerceptor | None = None,
+    forfeit: bool = True,
+    seed: int = 2026,
+    log_fn: Any = print,
+) -> dict[str, Any]:
+    """Full one-shot cycle: Exit/Forfeit current game -> Create & Start new Offline game -> Sync Shadow Setup."""
+    perc = perceptor or ScreenPerceptor()
+    ok_exit = exit_current_game(hud_url, perc, forfeit=forfeit, log_fn=log_fn)
+    if not ok_exit:
+        raise RuntimeError("Failed to exit current game to Offline Game List")
+    ok_create = create_new_offline_game(hud_url, perc, wait_for_us_setup=True, log_fn=log_fn)
+    if not ok_create:
+        raise RuntimeError("Failed to create and enter new Offline game")
+    return sync_fresh_setup_to_shadow(hud_url, engine_url, perc, seed=seed, log_fn=log_fn)

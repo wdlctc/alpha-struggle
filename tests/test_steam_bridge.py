@@ -267,4 +267,16 @@ def test_macos_window_rect_and_cgimage_conversion():
         assert int(bgr[5, 5, 0]) == 210 and int(bgr[5, 5, 1]) == 40 and int(bgr[5, 5, 2]) == 10
 
 
+def test_playdek_menu_screen_classification():
+    from alpha_struggle.steam_bridge.playdek_menu import classify_playdek_screen
+
+    assert classify_playdek_screen([": OFFLINE GAME LIST", "CREATE GAME", "TUTORIAL", "BACK"]) == "offline_game_list"
+    assert classify_playdek_screen([": OFFLINE CREATE GA", "Standard Game", "Influence Handicap", "START GAME"]) == "create_game"
+    assert classify_playdek_screen(["PAUSED", "TWILIGHT STRUGGLE", "FORFEIT GAME", "EXIT GAME", "RESUME GAME"]) == "paused"
+    assert classify_playdek_screen(["PAUSED", "Are you sure you wish to FORFEIT this game?", "CANCEL", "CONFIRM"]) == "forfeit_confirm"
+    assert classify_playdek_screen(["PLAY OFFLINE", "PLAY ONLINE", "OPTIONS", "CREDITS"]) == "main_menu"
+    assert classify_playdek_screen(["NEXT PROJECT:", "Place 7 Influence", "PLAYER HAND", "Game Log"]) == "in_game"
+
+
+
 
