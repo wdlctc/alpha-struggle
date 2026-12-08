@@ -171,13 +171,18 @@ def test_playdek_ui_modal_classification_and_event_choices() -> None:
     assert classify_playdek_modal(["SCORING REGION", "Middle East Scoring", "Total Points"]) == "scoring_result"
     assert classify_playdek_modal(["REALIGNMENT", "Result Summary", "No Change"]) == "realign_result"
     assert classify_playdek_modal(["OLYMPIC GAMES", "USSR Wins!"]) == "olympic_result"
+    assert classify_playdek_modal(["OLYMPIC GAMES", "Participate in Olympic Games?", "OPTIONS", "Participate", "Boycott"]) is None
     assert classify_playdek_modal(["QUAGMIRE", "Escaped!"]) == "trap_result"
     assert classify_playdek_modal(["Play Your Action Round"]) is None
 
-    # Event branch / DEFCON / Region matching
-    olympic_btns = [("Participate", 0.99, [0.42, 0.50]), ("Boycott", 0.99, [0.58, 0.50])]
-    assert match_event_choice_button(olympic_btns, "olympic_participate")[0] == "Participate"
-    assert match_event_choice_button(olympic_btns, "olympic_boycott")[0] == "Boycott"
+    # Event branch / DEFCON / Region matching (must skip header question line)
+    olympic_btns = [
+        ("Participate in Olympic Games?", 0.99, [0.50, 0.24]),
+        ("Participate", 0.99, [0.63, 0.42]),
+        ("Boycott", 0.99, [0.63, 0.55]),
+    ]
+    assert match_event_choice_button(olympic_btns, "olympic_participate") == ("Participate", [0.63, 0.42])
+    assert match_event_choice_button(olympic_btns, "olympic_boycott") == ("Boycott", [0.63, 0.55])
 
     summit_btns = [("Improve DEFCON", 0.98, [0.40, 0.40]), ("No Change", 0.98, [0.50, 0.50]), ("Degrade DEFCON", 0.98, [0.60, 0.60])]
     assert match_event_choice_button(summit_btns, "defcon_4", current_defcon=3)[0] == "Improve DEFCON"
@@ -202,15 +207,19 @@ def test_playdek_top_bar_defcon_and_floating_card_detection() -> None:
                 frame[int(0.006 * 768) : int(0.052 * 768), x0:x1] = (40, 40, 95)  # dim maroon
         assert detect_defcon_from_top_bar(frame) == target_level
 
-    # Single floating card -> (0.790, 0.750); second floating card at right -> (0.842, 0.750)
+    # Single floating card -> (0.790, 0.750) at 4:3, (0.7417, 0.750) at 16:10
     dark = np.zeros((768, 1024, 3), dtype=np.uint8)
     assert find_floating_event_card_xy(dark) == (0.790, 0.750)
     dark[int(0.70 * 768) : int(0.79 * 768), int(0.835 * 1024) : int(0.875 * 1024)] = (230, 230, 230)
     assert find_floating_event_card_xy(dark) == (0.842, 0.750)
+    dark_16_10 = np.zeros((640, 1024, 3), dtype=np.uint8)
+    assert find_floating_event_card_xy(dark_16_10) == (0.7417, 0.750)
 
     # Opponent-triggered event prompt OCR typos & Game Log Coup die format
     assert is_map_influence_prompt("us ar5:ussr place7lnfluence") is True
     assert extract_prompt_count("us ar5:ussr place7lnfluence") == 7
+    assert is_map_influence_prompt("even headline place6moreinfluence") is True
+    assert extract_prompt_count("even headline place6moreinfluence") == 6
     assert is_map_influence_prompt("Remove 1 Influence from 3 countries") is True
     assert is_map_influence_prompt("Play Your Action Round") is False
 
@@ -222,5 +231,40 @@ def test_playdek_top_bar_defcon_and_floating_card_detection() -> None:
     mp_cands = get_event_candidate_countries(23, dummy_coords)
     assert 7 in mp_cands[:4] and 8 in mp_cands[:4] and 10 in mp_cands[:4]  # W. Germany, France, Italy
     assert 25 not in mp_cands and 14 not in mp_cands  # Iran, East Germany excluded
+
+
+def test_macos_window_rect_and_cgimage_conversion():
+    import platform
+
+    from alpha_struggle.steam_bridge.window_io import WindowRect, _cgimage_to_bgr
+
+    r = WindowRect(x=100, y=128, width=1024, height=640, title="TwilightStruggle", pid=1234, hwnd=5678, title_bar_height=28)
+    assert r.norm_to_screen(0.0, 0.0) == (100, 128)
+    assert r.norm_to_screen(0.5, 0.5) == (612, 448)
+
+    if platform.system() == "Darwin":
+        import Quartz
+
+        # Build a synthetic 64x40 BGRA CGImage with red top 10 rows (title bar) and blue bottom 30 rows (canvas)
+        w, h = 64, 40
+        buf = bytearray(w * h * 4)
+        for y in range(h):
+            for x in range(w):
+                idx = (y * w + x) * 4
+                if y < 10:
+                    # BGRA: red = (0, 0, 220, 255)
+                    buf[idx : idx + 4] = bytes([0, 0, 220, 255])
+                else:
+                    # BGRA: blue = (210, 40, 10, 255)
+                    buf[idx : idx + 4] = bytes([210, 40, 10, 255])
+        cs = Quartz.CGColorSpaceCreateDeviceRGB()
+        bitmap_info = Quartz.kCGBitmapByteOrder32Little | Quartz.kCGImageAlphaPremultipliedFirst
+        ctx = Quartz.CGBitmapContextCreate(buf, w, h, 8, w * 4, cs, bitmap_info)
+        cg_img = Quartz.CGBitmapContextCreateImage(ctx)
+        bgr = _cgimage_to_bgr(cg_img, crop_top_frac=10.0 / 40.0)
+        assert bgr is not None
+        assert bgr.shape == (30, 64, 3)
+        assert int(bgr[5, 5, 0]) == 210 and int(bgr[5, 5, 1]) == 40 and int(bgr[5, 5, 2]) == 10
+
 
 

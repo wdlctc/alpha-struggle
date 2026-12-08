@@ -133,8 +133,9 @@ class PassPlayController:
     def capture_frame(self, allow_monitor_fallback: bool = False) -> bool:
         with self.lock:
             self.permissions = check_os_permissions()
-            if self.window_rect is None:
-                self.window_rect = find_twilight_window()
+            fresh_rect = find_twilight_window()
+            if fresh_rect is not None:
+                self.window_rect = fresh_rect
             rect = self.window_rect
             if rect is None and allow_monitor_fallback:
                 rect = get_primary_monitor_rect()
@@ -1011,10 +1012,18 @@ def make_handler(ctrl: PassPlayController):
                 label = str(data.get("label", "api_click"))
                 clicks = int(data.get("clicks", 1))
                 with ctrl.lock:
-                    if ctrl.window_rect is None:
-                        ctrl.window_rect = find_twilight_window()
+                    ctrl.permissions = check_os_permissions()
+                    fresh_rect = find_twilight_window()
+                    if fresh_rect is not None:
+                        ctrl.window_rect = fresh_rect
                     if ctrl.window_rect is None:
                         self._send_json({"ok": False, "error": "No Twilight Struggle window found"})
+                        return
+                    if not ctrl.actuator.dry_run and not ctrl.permissions.get("accessibility_ok", True):
+                        msg = "macOS Accessibility permission not granted. Enable it in System Settings -> Privacy & Security -> Accessibility."
+                        ctrl.status_message = msg
+                        ctrl._log(msg)
+                        self._send_json({"ok": False, "error": msg})
                         return
                     ev = ctrl.actuator.click_norm(ctrl.window_rect, nx, ny, label=label, clicks=clicks)
                     ctrl._log(f"API click {label}: ({nx:.3f}, {ny:.3f}) dry_run={ctrl.actuator.dry_run}")

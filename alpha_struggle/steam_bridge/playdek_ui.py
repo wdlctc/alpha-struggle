@@ -25,10 +25,21 @@ def ocr_roi(perceptor: ScreenPerceptor, frame: np.ndarray, roi: list[float]) -> 
     ]
 
 
+def _scale_center_x(x_43: float, w: int, h: int) -> float:
+    """Map a centered-HUD normalized x coordinate calibrated at 4:3 (1024x768) to any aspect ratio w/h.
+
+    Playdek's Unity Canvas scales by screen height anchored to horizontal center (0.5), so
+    `x(A) = 0.5 + (x_43 - 0.5) * (4/3) / A`. At 4:3 (A = 4/3) this is exact identity.
+    """
+    aspect = float(w) / max(float(h), 1.0)
+    return 0.5 + (float(x_43) - 0.5) * ((4.0 / 3.0) / aspect)
+
+
 def detect_defcon_from_top_bar(frame: np.ndarray) -> int | None:
     """Detect active DEFCON (1..5) from Playdek's top HUD bar in <0.1ms via bright-red/white box highlight.
 
-    Playdek renders the 5 DEFCON boxes across x=[0.605..0.750], y=[0.006..0.052] (1024x768).
+    Playdek renders the 5 DEFCON boxes across x=[0.605..0.750], y=[0.006..0.052] at 4:3 (1024x768)
+    and scales them around x=0.5 for wider aspect ratios (e.g. 16:10 1024x640 on macOS).
     The active level is bright saturated red with a bright white glyph, while inactive levels
     are dark maroon.
     """
@@ -37,8 +48,8 @@ def detect_defcon_from_top_bar(frame: np.ndarray) -> int | None:
         return None
     scores: list[tuple[float, int]] = []
     for i in range(5):
-        x0 = 0.605 + i * 0.029
-        x1 = x0 + 0.026
+        x0 = _scale_center_x(0.605 + i * 0.029, w, h)
+        x1 = _scale_center_x(0.605 + i * 0.029 + 0.026, w, h)
         crop = frame[int(0.006 * h) : int(0.052 * h), int(x0 * w) : int(x1 * w)]
         if crop.size == 0:
             scores.append((0.0, i + 1))
@@ -60,8 +71,11 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
     h, w = frame.shape[:2]
     defcon = detect_defcon_from_top_bar(frame)
 
-    # 1. VP box color sign ([0.422..0.483, 0.005..0.075])
-    vp_crop = frame[int(0.005 * h) : int(0.075 * h), int(0.422 * w) : int(0.483 * w)]
+    # 1. VP box color sign (4:3 [0.422..0.483], scaled around x=0.5 for 16:10 / 16:9)
+    vp_x0 = _scale_center_x(0.422, w, h)
+    vp_x1 = _scale_center_x(0.483, w, h)
+    split_x = _scale_center_x(0.484, w, h)
+    vp_crop = frame[int(0.005 * h) : int(0.075 * h), int(vp_x0 * w) : int(vp_x1 * w)]
     vp_sign = 0
     if vp_crop.size > 0:
         b, _g, r = vp_crop.mean(axis=(0, 1))
@@ -70,8 +84,10 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
         elif r > b + 22.0:
             vp_sign = -1
 
-    # 2. OCR VP + Turn + AR strip ([0.415..0.562, 0.002..0.078])
-    hud_boxes = ocr_roi(perceptor, frame, [0.415, 0.002, 0.562, 0.078])
+    # 2. OCR VP + Turn + AR strip (4:3 [0.415..0.562, 0.002..0.078])
+    hud_x0 = _scale_center_x(0.415, w, h)
+    hud_x1 = _scale_center_x(0.562, w, h)
+    hud_boxes = ocr_roi(perceptor, frame, [hud_x0, 0.002, hud_x1, 0.078])
     vp_val: int | None = None
     turn_val: int | None = None
     ar_val: int | None = None
@@ -84,8 +100,8 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
         tl = t_clean.lower()
         tflat = re.sub(r"[^a-z0-9]", "", tl)
 
-        # Left half (cx < 0.484): VP digits / side label
-        if cx < 0.484:
+        # Left half (cx < split_x): VP digits / side label
+        if cx < split_x:
             if cy < 0.055:
                 m_vp = re.search(r"\b(\d{1,2})\b", t_clean)
                 if m_vp:
@@ -97,7 +113,7 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                     vp_sign = -1
                 elif "us" in tflat and vp_sign == 0:
                     vp_sign = 1
-        # Right half (cx >= 0.484): Turn digits (top) & AR / Headline label (bottom)
+        # Right half (cx >= split_x): Turn digits (top) & AR / Headline label (bottom)
         else:
             if cy < 0.055:
                 m_t = re.search(r"\b(\d{1,2})\b", t_clean)
@@ -120,7 +136,7 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
     # Re-apply vp_sign if US/USSR text box came after digit box
     if vp_val is None and vp_sign != 0:
         for text, _sc, cxy in hud_boxes:
-            if cxy[0] < 0.484 and cxy[1] < 0.055:
+            if cxy[0] < split_x and cxy[1] < 0.055:
                 m_vp = re.search(r"\b(\d{1,2})\b", text)
                 if m_vp:
                     v = int(m_vp.group(1))
@@ -138,51 +154,58 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
     }
 
 
-def detect_camera_dy(frame: np.ndarray, reference_eu_flag_y: float = 0.2878) -> float:
+def detect_camera_dy(frame: np.ndarray, reference_eu_flag_y: float | None = None) -> float:
     """Detect Playdek vertical map-camera offset `dy` in <0.2ms using the fixed Europe region banner.
 
-    `configs/steam_layout_win.json` is calibrated for the Eu-toggled full-Europe viewport where the
-    Europe flag bar sits at `y=0.2878`. After modals or turns, Playdek often snaps back to its default
-    camera where the Europe flag sits at `y=0.2174` (`dy = -0.0704`). Adding `dy` to every calibrated
-    country `ny` keeps clicks pixel-accurate across camera resets.
+    At 4:3 (1024x768, `configs/steam_layout_win.json`), the Eu-toggled reference Europe flag bar sits at
+    `y=0.2878` (default camera `0.2174`, `dy=-0.0704`). At 16:10 (1024x640, `configs/steam_layout_mac.json`),
+    the default-camera reference Europe flag sits at `y=0.220` across x=[0.295..0.352].
     """
     h, w = frame.shape[:2]
     if h < 100 or w < 200:
         return 0.0
-    y0_px = int(0.16 * h)
+    aspect = float(w) / float(h)
+    if reference_eu_flag_y is None:
+        reference_eu_flag_y = 0.220 if aspect >= 1.48 else 0.2878
+    eu_x0 = _scale_center_x(0.255, w, h)
+    eu_x1 = _scale_center_x(0.320, w, h)
+    y0_px = int(0.10 * h)
     y1_px = int(0.33 * h)
-    strip = frame[y0_px:y1_px, int(0.255 * w) : int(0.320 * w)]
+    strip = frame[y0_px:y1_px, int(eu_x0 * w) : int(eu_x1 * w)]
     if strip.size == 0:
         return 0.0
     hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
     sat_row = (hsv[:, :, 1] > 100).mean(axis=1)
-    kernel = np.ones(12, dtype=np.float32) / 12.0
+    k_len = max(6, int(round(12 * h / 768.0)))
+    kernel = np.ones(k_len, dtype=np.float32) / float(k_len)
     sm = np.convolve(sat_row, kernel, mode="same")
     if float(sm.max()) < 0.30:
         return 0.0
     best_y = (y0_px + int(np.argmax(sm))) / float(h)
     dy = best_y - reference_eu_flag_y
-    # Clamp to plausible Playdek camera scroll range [-0.09, +0.04]
-    if abs(dy) < 0.012 or not (-0.09 <= dy <= 0.04):
+    # Clamp to plausible Playdek camera scroll range [-0.11, +0.08]
+    if abs(dy) < 0.012 or not (-0.11 <= dy <= 0.08):
         return 0.0
     return round(float(dy), 4)
 
 
 def find_floating_event_card_xy(frame: np.ndarray) -> tuple[float, float]:
-    """Find the rightmost active floating Event/Ops card in Playdek's lower-right dock [0.73..0.90, 0.69..0.81].
+    """Find the rightmost active floating Event/Ops card in Playdek's lower-right dock.
 
-    When a single floating card is active (e.g. normal Event-First play), its center is ~(0.790, 0.750).
-    When two floating cards stack side-by-side (e.g. Five Year Plan triggering CIA Created*),
-    the second active card extends into x=[0.825..0.885] and its center is ~(0.842, 0.750).
+    At 4:3 (1024x768), a single floating card sits at ~(0.790, 0.750) and a stacked second card
+    sits at ~(0.842, 0.750). Both x positions scale around screen center via `_scale_center_x`
+    (e.g. ~(0.742, 0.750) and ~(0.785, 0.750) at 16:10 1024x640).
     """
     h, w = frame.shape[:2]
-    # Check whether a second bright card face occupies x=[0.835..0.875], y=[0.70..0.79]
-    right_slot = frame[int(0.70 * h) : int(0.79 * h), int(0.835 * w) : int(0.875 * w)]
+    # Check whether a second bright card face occupies the stacked right slot (4:3 x=[0.835..0.875])
+    rs_x0 = _scale_center_x(0.835, w, h)
+    rs_x1 = _scale_center_x(0.875, w, h)
+    right_slot = frame[int(0.70 * h) : int(0.79 * h), int(rs_x0 * w) : int(rs_x1 * w)]
     if right_slot.size > 0:
         gray = cv2.cvtColor(right_slot, cv2.COLOR_BGR2GRAY)
         if float((gray > 190).mean()) >= 0.22:
-            return (0.842, 0.750)
-    return (0.790, 0.750)
+            return (round(_scale_center_x(0.842, w, h), 4), 0.750)
+    return (round(_scale_center_x(0.790, w, h), 4), 0.750)
 
 
 def read_floating_event_card(perceptor: ScreenPerceptor, frame: np.ndarray) -> tuple[int, str] | None:
@@ -201,18 +224,18 @@ def read_floating_event_card(perceptor: ScreenPerceptor, frame: np.ndarray) -> t
 
 
 def is_map_influence_prompt(top_txt: str) -> bool:
-    """Robustly detect Playdek map influence/country prompts even with RapidOCR typos like 'place7lnfluence'."""
+    """Robustly detect Playdek map influence/country prompts even with RapidOCR typos like 'place7lnfluence' or 'place6moreinfluence'."""
     low = top_txt.lower()
-    if re.search(r"(?:place|add|remove)\s*\d*\s*[il1]nf", low):
+    if re.search(r"(?:place|add|remove)\s*\d*\s*(?:more\s*)?[il1]nf", low):
         return True
-    if any(k in low for k in ("remove influence", "removeinfluence", "place influence", "placeinfluence", "select a country", "select countries", "choose a country")):
+    if any(k in low for k in ("remove influence", "removeinfluence", "place influence", "placeinfluence", "more influence", "moreinfluence", "select a country", "select countries", "choose a country")):
         return True
     return False
 
 
 def extract_prompt_count(top_txt: str) -> int | None:
-    """Extract remaining count N from prompts like 'Place 7 Influence' / 'place7lnfluence' / 'Remove 3 Influence'."""
-    m = re.search(r"(?:place|add|remove)\s*(\d{1,2})\s*[il1]nf", top_txt.lower())
+    """Extract remaining count N from prompts like 'Place 7 Influence' / 'place6moreinfluence' / 'Remove 3 Influence'."""
+    m = re.search(r"(?:place|add|remove)\s*(\d{1,2})\s*(?:more\s*)?[il1]nf", top_txt.lower())
     if m:
         return int(m.group(1))
     m2 = re.search(r"\b(\d{1,2})\b", top_txt)
@@ -275,12 +298,14 @@ def get_event_candidate_countries(card_id: int | None, countries: dict[str, list
 def find_glowing_countries(frame: np.ndarray, countries: dict[str, list[float]]) -> list[int]:
     """Detect countries currently highlighted with Playdek's bright-white legal-target glow."""
     h, w = frame.shape[:2]
+    ry = max(8, int(round(14 * h / 768.0)))
+    rx = max(12, int(round(22 * w / 1024.0)))
     scored: list[tuple[float, int]] = []
     for cid_str, (nx, ny) in countries.items():
         if not (0.04 <= nx <= 0.96 and 0.11 <= ny <= 0.77):
             continue
         px, py = int(nx * w), int(ny * h)
-        patch = frame[max(0, py - 14) : min(h, py + 14), max(0, px - 22) : min(w, px + 22)]
+        patch = frame[max(0, py - ry) : min(h, py + ry), max(0, px - rx) : min(w, px + rx)]
         if patch.size == 0:
             continue
         gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
@@ -299,7 +324,9 @@ def count_playdek_die_pips(
 ) -> int | None:
     """Count dark pips (1..6) inside Playdek's red/blue die face using HSV external-contour hole extraction."""
     h, w = frame.shape[:2]
-    crop = frame[int(roi[1] * h) : int(roi[3] * h), int(roi[0] * w) : int(roi[2] * w)]
+    rx0 = _scale_center_x(roi[0], w, h)
+    rx1 = _scale_center_x(roi[2], w, h)
+    crop = frame[int(roi[1] * h) : int(roi[3] * h), int(rx0 * w) : int(rx1 * w)]
     if crop.size == 0:
         return None
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
@@ -320,13 +347,57 @@ def count_playdek_die_pips(
     return None
 
 
+def find_modal_confirm_xy(frame: np.ndarray) -> tuple[float, float]:
+    """Locate Playdek's circular checkmark/confirm button along y=0.42 (works on both wide & narrow center modals).
+
+    Wide modals (Coup/War/Scoring) place the circle near x~0.960..0.968; narrow center modals
+    (Olympic Games, Summit, smaller events) attach it to the modal's right border at x~0.796 (16:10)
+    or x~0.855 (4:3). Returns the highest-scoring blue-circle center, defaulting to (0.960, 0.420).
+    """
+    xy, _sc = _detect_modal_confirm_circle(frame)
+    return xy if xy is not None else (0.960, 0.420)
+
+
+def has_modal_confirm_circle(frame: np.ndarray) -> bool:
+    """Return True if a Playdek circular checkmark button is visible on either wide (0.964) or narrow (0.796) modals."""
+    xy, _sc = _detect_modal_confirm_circle(frame)
+    return xy is not None
+
+
+def _detect_modal_confirm_circle(frame: np.ndarray) -> tuple[tuple[float, float] | None, float]:
+    h, w = frame.shape[:2]
+    if h < 100 or w < 200:
+        return None, 0.0
+    narrow_x = _scale_center_x(0.855, w, h)
+    cands = [(0.964, 0.420), (round(narrow_x, 4), 0.420)]
+    best_xy: tuple[float, float] | None = None
+    best_score = 0.0
+    for cx, cy in cands:
+        x0 = max(0, int((cx - 0.032) * w))
+        x1 = min(w, int((cx + 0.032) * w))
+        y0 = max(0, int((cy - 0.055) * h))
+        y1 = min(h, int((cy + 0.055) * h))
+        patch = frame[y0:y1, x0:x1]
+        if patch.size == 0:
+            continue
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        blue_frac = float(((hsv[:, :, 0] >= 95) & (hsv[:, :, 0] <= 125) & (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 80)).mean())
+        white_frac = float(((hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 195)).mean())
+        score = blue_frac + (white_frac if blue_frac >= 0.12 else 0.0)
+        if score > best_score and blue_frac >= 0.12:
+            best_score = score
+            best_xy = (cx, cy)
+    return best_xy, best_score
+
+
 def count_two_playdek_dice(frame: np.ndarray) -> tuple[int | None, int | None]:
     """Detect two side-by-side Playdek dice (e.g. Realignment, Olympic Games, Summit) in the result panel.
 
     Returns (left_die, right_die) or (None, None) if not cleanly found.
     """
-    # Try common Playdek 2-die horizontal layouts inside the right/center result modal
+    # Try common Playdek 2-die horizontal layouts inside wide & narrow result modals (4:3 x, auto-scaled)
     candidate_pairs = [
+        ((0.540, 0.310, 0.640, 0.440), (0.660, 0.310, 0.760, 0.440)),
         ((0.640, 0.410, 0.745, 0.545), (0.750, 0.410, 0.860, 0.545)),
         ((0.360, 0.400, 0.485, 0.560), (0.515, 0.400, 0.640, 0.560)),
         ((0.680, 0.360, 0.800, 0.475), (0.680, 0.480, 0.800, 0.595)),
@@ -369,7 +440,9 @@ def classify_playdek_modal(modal_lines: list[str]) -> str | None:
     if "realignment" in flat and any(k in flat for k in ("resultsummary", "success", "failed", "failure", "nochange")):
         return "realign_result"
     if "olympicgames" in flat and any(k in flat for k in ("result", "wins", "victory", "boycott", "reroll")):
-        return "olympic_result"
+        # Do NOT misclassify the active "Participate in Olympic Games?" choice dialog as a result summary!
+        if not ("participate" in flat and "boycott" in flat and ("options" in flat or "participatein" in flat)):
+            return "olympic_result"
     if "summit" in flat and any(k in flat for k in ("result", "wins", "victory", "tie")):
         return "summit_result"
     if any(k in flat for k in ("quagmire", "beartrap")) and any(k in flat for k in ("escaped", "remains", "result", "failed", "success")):
@@ -432,13 +505,23 @@ def match_event_choice_button(
         return None
 
     wanted = branch_patterns.get(semantic_key, ())
+    # Prefer exact/short button labels and skip header questions (e.g. "Participate in Olympic Games?")
+    candidates: list[tuple[int, int, str, list[float]]] = []
     for kw in wanted:
         kw_flat = kw.replace(" ", "")
         for text, _sc, cxy in items:
-            tl = text.lower()
+            t_strip = text.strip()
+            if "?" in t_strip or float(cxy[1]) < 0.27:
+                continue
+            tl = t_strip.lower()
             tflat = re.sub(r"[^a-z0-9]", "", tl)
-            if kw in tl or kw_flat in tflat:
-                return text, cxy
+            if tflat == kw_flat or tl == kw:
+                candidates.append((0, len(tflat), text, cxy))
+            elif kw in tl or kw_flat in tflat:
+                candidates.append((1, len(tflat), text, cxy))
+    if candidates:
+        candidates.sort(key=lambda x: (x[0], x[1]))
+        return candidates[0][2], candidates[0][3]
 
     # Generic fallback for branch_0 / branch_1 if card-specific label wasn't mapped
     if semantic_key.startswith("branch_") and items:

@@ -160,8 +160,23 @@ def import_live_steam_state(
 ) -> dict[str, Any]:
     perceptor = ScreenPerceptor()
     frame = _capture_raw(hud_url)
-    with (ROOT / "configs" / "steam_layout_win.json").open("r", encoding="utf-8") as f:
-        countries_xy: dict[str, list[float]] = json.load(f)["countries"]
+    countries_xy: dict[str, list[float]] | None = None
+    try:
+        st = _req(f"{hud_url}/api/state", method="GET")
+        prof_p = st.get("profile_path")
+        if prof_p and Path(prof_p).exists():
+            with Path(prof_p).open("r", encoding="utf-8") as f:
+                countries_xy = json.load(f)["countries"]
+    except Exception:
+        pass
+    if countries_xy is None:
+        tag = "mac" if sys.platform == "darwin" else "win"
+        for cand in (ROOT / "configs" / f"steam_layout_{tag}.json", ROOT / "configs" / "steam_layout_win.json"):
+            if cand.exists():
+                with cand.open("r", encoding="utf-8") as f:
+                    countries_xy = json.load(f)["countries"]
+                break
+    assert countries_xy is not None, "No calibrated steam_layout_*.json profile found"
 
     hud = read_top_hud(perceptor, frame)
     cc = read_china_card_and_hand_counts(perceptor, frame)

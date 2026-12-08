@@ -197,14 +197,32 @@ def _match_right_button(items: list[tuple[str, float, list[float]]], semantic_ke
     return None
 
 
-def run_autopilot(base_url: str, max_actions: int = 80, step_delay: float = 0.12) -> None:
+def _load_countries_profile(base_url: str, profile_path: str | None = None) -> dict[str, list[float]]:
+    if profile_path:
+        with Path(profile_path).open("r", encoding="utf-8") as f:
+            return json.load(f)["countries"]
+    try:
+        st = _req(base_url, "/api/state", method="GET")
+        prof_p = st.get("profile_path")
+        if prof_p and Path(prof_p).exists():
+            with Path(prof_p).open("r", encoding="utf-8") as f:
+                return json.load(f)["countries"]
+    except Exception:
+        pass
+    tag = "mac" if sys.platform == "darwin" else "win"
+    for cand in (ROOT / "configs" / f"steam_layout_{tag}.json", ROOT / "configs" / "steam_layout_win.json"):
+        if cand.exists():
+            with cand.open("r", encoding="utf-8") as f:
+                return json.load(f)["countries"]
+    raise FileNotFoundError("No calibrated steam_layout_*.json profile found")
+
+
+def run_autopilot(base_url: str, max_actions: int = 80, step_delay: float = 0.12, profile_path: str | None = None) -> None:
     perceptor = ScreenPerceptor()
     # Ensure armed mode
     _req(base_url, "/api/dry_run", {"dry_run": False})
 
-    with (ROOT / "configs" / "steam_layout_win.json").open("r", encoding="utf-8") as f:
-        profile = json.load(f)
-    countries: dict[str, list[float]] = profile["countries"]
+    countries: dict[str, list[float]] = _load_countries_profile(base_url, profile_path)
 
     actions_taken = 0
     consecutive_waits = 0
@@ -653,8 +671,9 @@ def main() -> None:
     p.add_argument("--url", default="http://127.0.0.1:8770")
     p.add_argument("--max-actions", type=int, default=80)
     p.add_argument("--step-delay", type=float, default=0.7)
+    p.add_argument("--profile", type=str, default=None, help="Optional explicit steam_layout_*.json path")
     args = p.parse_args()
-    run_autopilot(args.url, max_actions=args.max_actions, step_delay=args.step_delay)
+    run_autopilot(args.url, max_actions=args.max_actions, step_delay=args.step_delay, profile_path=args.profile)
 
 
 if __name__ == "__main__":

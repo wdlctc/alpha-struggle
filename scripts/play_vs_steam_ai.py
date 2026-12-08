@@ -38,7 +38,9 @@ from alpha_struggle.steam_bridge.playdek_ui import (
     extract_prompt_count,
     find_floating_event_card_xy,
     find_glowing_countries,
+    find_modal_confirm_xy,
     get_event_candidate_countries,
+    has_modal_confirm_circle,
     is_map_influence_prompt,
     match_event_choice_button,
     ocr_roi,
@@ -621,12 +623,32 @@ def _resolve_unexpected_discard_prompt(hud_url: str, perceptor: ScreenPerceptor,
     return True
 
 
-def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800) -> None:
+def _load_countries_profile(hud_url: str, profile_path: str | None = None) -> dict[str, list[float]]:
+    """Load calibrated 84-country map coordinates from explicit --profile, live HUD /api/state, or local config."""
+    if profile_path:
+        with Path(profile_path).open("r", encoding="utf-8") as f:
+            return json.load(f)["countries"]
+    try:
+        st = _req(f"{hud_url}/api/state", method="GET")
+        prof_p = st.get("profile_path")
+        if prof_p and Path(prof_p).exists():
+            with Path(prof_p).open("r", encoding="utf-8") as f:
+                return json.load(f)["countries"]
+    except Exception:
+        pass
+    tag = "mac" if sys.platform == "darwin" else "win"
+    for cand in (ROOT / "configs" / f"steam_layout_{tag}.json", ROOT / "configs" / "steam_layout_win.json"):
+        if cand.exists():
+            with cand.open("r", encoding="utf-8") as f:
+                return json.load(f)["countries"]
+    raise FileNotFoundError("No calibrated steam_layout_*.json profile found")
+
+
+def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile_path: str | None = None) -> None:
     perceptor = ScreenPerceptor()
     _req(f"{hud_url}/api/dry_run", {"dry_run": False})
 
-    with (ROOT / "configs" / "steam_layout_win.json").open("r", encoding="utf-8") as f:
-        countries: dict[str, list[float]] = json.load(f)["countries"]
+    countries: dict[str, list[float]] = _load_countries_profile(hud_url, profile_path)
 
     print(f"[vs_ai] Connected to HUD={hud_url} Engine={engine_url} — playing US (1573 Elo) vs Steam AI (USSR)!", flush=True)
     steps = 0
@@ -693,20 +715,22 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800) -> None
         if "select use" in top_txt or "selectuse" in top_flat:
             fx, fy = find_floating_event_card_xy(frame)
             if shadow["decision_player"] == "US" and shadow["decision_type"] in ("SELECT_PLAY_MODE", "SELECT_OP_MODE", "CHOOSE_TIMING_BRANCH"):
-                print(f"[vs_ai] 'Select Use For Event/Ops Card' -> clicking floating card ({fx:.3f}, {fy:.3f})", flush=True)
-                _req(f"{hud_url}/api/click_norm", {"nx": fx, "ny": fy, "label": "Open Floating Card"})
-                waits = 0
-                time.sleep(0.5)
-                continue
+                cur_right_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.76, 0.22, 0.99, 0.65]))
+                if not any(k in cur_right_txt for k in ("influence", "coup", "realign", "space", "resolve")):
+                    print(f"[vs_ai] 'Select Use For Event/Ops Card' -> clicking floating card ({fx:.3f}, {fy:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": fx, "ny": fy, "label": "Open Floating Card"})
+                    waits = 0
+                    time.sleep(0.55)
+                    continue
             else:
                 # Opponent triggered a US free-Ops / Event prompt (e.g. Five Year Plan -> CIA Created*, Grain Sales, etc.)
                 _resolve_unexpected_floating_ops(hud_url, perceptor, countries, fx, fy)
                 waits = 0
                 continue
 
-        # 2b. Check center/right blocking non-die modals (View Hand, DEFCON Change, Turn Summary, Event Cancelled)
+        # 2b. Check center/right blocking non-die modals (View Hand, DEFCON Change, Turn Summary, Event Cancelled, Olympic/Summit)
         if not shadow.get("waiting_for_die") and shadow["decision_player"] != "USSR":
-            if _has_glowing_right_circle(frame) and not any(k in top_flat for k in ("playyouraction", "selectacard", "headline")):
+            if (_has_glowing_right_circle(frame) or has_modal_confirm_circle(frame)) and not any(k in top_flat for k in ("playyouraction", "selectacard", "headline")):
                 center_items = ocr_roi(perceptor, frame, [0.12, 0.14, 0.90, 0.72])
                 m_kind = classify_playdek_modal([t for t, _, _ in center_items])
                 if m_kind == "view_hand":
@@ -717,8 +741,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800) -> None
                         _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": rev_ids, "mark_known": True})
                         print(f"[vs_ai] Remembered USSR revealed hand ({len(rev_ids)} cards, mark_known=True): {[c['name'] for c in rev_cards if c['card_id'] != 6]}", flush=True)
                 if m_kind in ("view_hand", "defcon_change", "turn_summary", "generic_summary", "scoring_result", "coup_result", "war_result", "realign_result", "space_result", "olympic_result", "summit_result", "trap_result"):
-                    print(f"[vs_ai] Dismissing non-blocking modal '{m_kind}' -> clicking (0.960, 0.420)", flush=True)
-                    _req(f"{hud_url}/api/click_norm", {"nx": 0.960, "ny": 0.420, "label": f"Dismiss {m_kind}"})
+                    mx, my = find_modal_confirm_xy(frame)
+                    print(f"[vs_ai] Dismissing non-blocking modal '{m_kind}' -> clicking ({mx:.3f}, {my:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss {m_kind}"})
                     waits = 0
                     time.sleep(0.8)
                     continue
@@ -734,12 +759,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800) -> None
 
         is_ussr_turn = shadow["decision_player"] == "USSR" or (w_die is not None and w_die.get("actor") == "USSR")
         if is_ussr_turn:
-            # ONLY scan the large modal region when a glowing circle / modal overlay is actually visible! (10x faster!)
+            # Scan the center modal region when a glowing circle is visible OR after 2 idle waits (catches choice modals like Olympic Games / Wargames that have no right circle!)
             modal_items: list[tuple[str, float, list[float]]] = []
             modal_lines: list[str] = []
             modal_low = ""
             modal_kind: str | None = None
-            if _has_glowing_right_circle(frame):
+            if _has_glowing_right_circle(frame) or waits >= 2:
                 modal_items = ocr_roi(perceptor, frame, [0.10, 0.14, 0.92, 0.72])
                 modal_lines = [t for t, _, _ in modal_items]
                 modal_low = " ".join(t.lower() for t in modal_lines)
@@ -831,7 +856,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800) -> None
                     modal_die=modal_die,
                     modal_opp_die=modal_opp_die,
                 )
-                _req(f"{hud_url}/api/click_norm", {"nx": 0.960, "ny": 0.420, "label": f"Dismiss USSR {modal_kind}"})
+                mx, my = find_modal_confirm_xy(frame)
+                _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss USSR {modal_kind}"})
                 waits = 0
                 time.sleep(0.9)
                 continue
@@ -1049,6 +1075,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800) -> None
                 continue
             burst = 0
             cam_dy = detect_camera_dy(frame)
+            prev_rem = int(shadow.get("remaining_steps", 0))
             while (
                 prop is not None
                 and prop["side"] == "US"
@@ -1073,8 +1100,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800) -> None
                 burst += 1
                 waits = 0
                 sh_now = _req(f"{engine_url}/summary")
+                cur_rem = int(sh_now.get("remaining_steps", 0))
                 if sh_now.get("waiting_for_die") or sh_now.get("is_terminal") or sh_now["decision_player"] != "US":
                     break
+                # Pause between Setup sub-phases (7 Western Europe -> Commit -> +2 US handicap)
+                if sh_now.get("phase") == "SETUP" and cur_rem > prev_rem:
+                    break
+                prev_rem = cur_rem
                 prop = _req(f"{engine_url}/propose_action")["proposal"]
                 time.sleep(0.14 if int(prop.get("resolving_card_id", 0) if prop else 0) else 0.06)
             if burst > 0:
@@ -1093,8 +1125,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800) -> None
                     continue
             if not any(k in top_txt for k in ("play", "action", "headline", "select", "discard", "card", "choose", "return", "reveal")):
                 waits += 1
-                if waits >= 2 and _has_glowing_right_circle(frame):
-                    _req(f"{hud_url}/api/click_norm", {"nx": 0.960, "ny": 0.420, "label": "Idle Auto-Continue"})
+                if waits >= 2 and (_has_glowing_right_circle(frame) or has_modal_confirm_circle(frame)):
+                    mx, my = find_modal_confirm_xy(frame)
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Idle Auto-Continue"})
                     time.sleep(0.8)
                     continue
                 time.sleep(0.55)
@@ -1151,24 +1184,33 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800) -> None
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.960, "ny": 0.420, "label": "Dismiss Own Scoring Modal"})
                 time.sleep(0.9)
             elif prop.get("phase") == "HEADLINE":
-                time.sleep(0.6)
+                time.sleep(0.55)
                 f_hl = _capture_raw(hud_url)
-                if f_hl is not None:
+                hl_confirmed = False
+                for _hl_try in range(2):
+                    if f_hl is None:
+                        break
                     hl_right = ocr_roi(perceptor, f_hl, [0.65, 0.22, 0.99, 0.65])
                     hl_btn = next((cxy for t, _, cxy in hl_right if t.strip().lower().startswith("headline")), None)
                     if hl_btn is not None:
                         _req(f"{hud_url}/api/click_norm", {"nx": hl_btn[0], "ny": hl_btn[1], "label": "Confirm Headline"})
-                        time.sleep(2.4)
-                    else:
-                        # Steam is actually in an Action Round (1-AR offset) -> play as Ops Influence to heal offset cleanly!
-                        inf_btn = _match_right_button(hl_right, "play_mode_ops_influence")
-                        if inf_btn is not None:
-                            print(f"[vs_ai] Headline-vs-AR offset self-heal -> clicking '{inf_btn[0]}' at {inf_btn[1]}", flush=True)
-                            _req(f"{hud_url}/api/click_norm", {"nx": inf_btn[1][0], "ny": inf_btn[1][1], "label": "AR Offset Self-Heal"})
-                            time.sleep(0.6)
-                        else:
-                            _req(f"{hud_url}/api/click_norm", {"nx": 0.850, "ny": 0.420, "label": "Confirm Headline Fallback"})
-                            time.sleep(2.4)
+                        time.sleep(2.0)
+                        hl_confirmed = True
+                        break
+                    inf_btn = _match_right_button(hl_right, "play_mode_ops_influence")
+                    if inf_btn is not None:
+                        print(f"[vs_ai] Headline-vs-AR offset self-heal -> clicking '{inf_btn[0]}' at {inf_btn[1]}", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": inf_btn[1][0], "ny": inf_btn[1][1], "label": "AR Offset Self-Heal"})
+                        time.sleep(0.6)
+                        hl_confirmed = True
+                        break
+                    # Card click may not have popped the right menu yet -> click card once more
+                    _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": f"Retry {prop['target_card_name']}"})
+                    time.sleep(0.55)
+                    f_hl = _capture_raw(hud_url)
+                if not hl_confirmed:
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.850, "ny": 0.420, "label": "Confirm Headline Fallback"})
+                    time.sleep(2.0)
             else:
                 time.sleep(0.45)
             continue
@@ -1177,6 +1219,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800) -> None
             sem = prop.get("semantic_button", "")
             btn = _match_right_button(right_items, sem)
             if btn is None:
+                # If a blocking result modal (e.g. USSR Coup Result Summary) is covering the right panel, dismiss it first!
+                rm_kind = classify_playdek_modal([t for t, _, _ in right_items])
+                if rm_kind is not None and _has_glowing_right_circle(frame):
+                    print(f"[vs_ai] Dismissing blocking modal '{rm_kind}' before US '{sem}' -> clicking (0.960, 0.420)", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.960, "ny": 0.420, "label": f"Dismiss {rm_kind}"})
+                    waits = 0
+                    time.sleep(0.85)
+                    continue
                 hist = shadow.get("history") or []
                 reopened = False
                 for rec in reversed(hist[-4:]):
@@ -1255,8 +1305,9 @@ def main() -> None:
     p.add_argument("--hud-url", default="http://127.0.0.1:8770")
     p.add_argument("--engine-url", default="http://127.0.0.1:8771")
     p.add_argument("--max-steps", type=int, default=800)
+    p.add_argument("--profile", type=str, default=None, help="Optional explicit steam_layout_*.json path")
     args = p.parse_args()
-    run_vs_steam_ai(args.hud_url, args.engine_url, max_steps=args.max_steps)
+    run_vs_steam_ai(args.hud_url, args.engine_url, max_steps=args.max_steps, profile_path=args.profile)
 
 
 if __name__ == "__main__":

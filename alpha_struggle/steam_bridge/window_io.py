@@ -28,6 +28,8 @@ class WindowRect:
     owner: str = ""
     scale: float = 1.0
     hwnd: int = 0
+    pid: int = 0
+    title_bar_height: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -93,6 +95,39 @@ def check_os_permissions() -> dict[str, Any]:
     return info
 
 
+def _macos_title_bar_height() -> int:
+    """Return standard macOS Cocoa titled-window title bar height in logical points (typically 28pt)."""
+    try:
+        import AppKit
+
+        f = AppKit.NSWindow.frameRectForContentRect_styleMask_(
+            ((0.0, 0.0), (1024.0, 640.0)),
+            AppKit.NSWindowStyleMaskTitled,
+        )
+        tb = int(round(float(f.size.height) - 640.0))
+        if 16 <= tb <= 48:
+            return tb
+    except Exception:
+        pass
+    return 28
+
+
+def _macos_is_fullscreen_bounds(bx: int, by: int, bw: int, bh: int) -> bool:
+    """Check whether a macOS window frame matches a full display (borderless/fullscreen, no title bar)."""
+    try:
+        import AppKit
+
+        for scr in AppKit.NSScreen.screens():
+            sf = scr.frame()
+            sw = int(round(float(sf.size.width)))
+            sh = int(round(float(sf.size.height)))
+            if abs(bw - sw) <= 2 and abs(bh - sh) <= 2:
+                return True
+    except Exception:
+        pass
+    return by == 0 and bw >= 1280 and bh >= 800
+
+
 def find_twilight_window(title_keywords: tuple[str, ...] = ("twilight struggle", "twilightstruggle")) -> WindowRect | None:
     """Locate the Twilight Struggle desktop window on macOS or Windows."""
     sys_name = platform.system()
@@ -100,30 +135,56 @@ def find_twilight_window(title_keywords: tuple[str, ...] = ("twilight struggle",
         try:
             import Quartz
 
-            wins = Quartz.CGWindowListCopyWindowInfo(
-                Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
-                Quartz.kCGNullWindowID,
-            )
+            scale = 1.0
+            try:
+                import AppKit
+
+                main_scr = AppKit.NSScreen.mainScreen()
+                if main_scr is not None:
+                    scale = float(main_scr.backingScaleFactor())
+            except Exception:
+                scale = 1.0
+
+            tb_default = _macos_title_bar_height()
             best: WindowRect | None = None
             best_area = 0
-            for w in wins or []:
-                owner = str(w.get("kCGWindowOwnerName", ""))
-                name = str(w.get("kCGWindowName", ""))
-                hay = f"{owner} {name}".lower()
-                if any(k in hay for k in title_keywords):
-                    b = w.get("kCGWindowBounds", {})
-                    bw = int(round(float(b.get("Width", 0))))
-                    bh = int(round(float(b.get("Height", 0))))
-                    if bw >= 300 and bh >= 200 and bw * bh > best_area:
-                        best_area = bw * bh
-                        best = WindowRect(
-                            x=int(round(float(b.get("X", 0)))),
-                            y=int(round(float(b.get("Y", 0)))),
-                            width=bw,
-                            height=bh,
-                            title=name or owner,
-                            owner=owner,
-                        )
+            for list_opt in (
+                Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+                Quartz.kCGWindowListOptionAll | Quartz.kCGWindowListExcludeDesktopElements,
+            ):
+                wins = Quartz.CGWindowListCopyWindowInfo(list_opt, Quartz.kCGNullWindowID)
+                for w in wins or []:
+                    layer = int(w.get("kCGWindowLayer", 0))
+                    if layer != 0:
+                        continue
+                    owner = str(w.get("kCGWindowOwnerName", ""))
+                    name = str(w.get("kCGWindowName", ""))
+                    hay = f"{owner} {name}".lower()
+                    if any(k in hay for k in title_keywords):
+                        b = w.get("kCGWindowBounds", {})
+                        bx = int(round(float(b.get("X", 0))))
+                        by = int(round(float(b.get("Y", 0))))
+                        bw = int(round(float(b.get("Width", 0))))
+                        bh = int(round(float(b.get("Height", 0))))
+                        if bw >= 300 and bh >= 200 and bw * bh > best_area:
+                            best_area = bw * bh
+                            tb_h = 0 if _macos_is_fullscreen_bounds(bx, by, bw, bh) else tb_default
+                            client_y = by + tb_h
+                            client_h = max(200, bh - tb_h)
+                            best = WindowRect(
+                                x=bx,
+                                y=client_y,
+                                width=bw,
+                                height=client_h,
+                                title=name or owner,
+                                owner=owner,
+                                scale=scale,
+                                hwnd=int(w.get("kCGWindowNumber", 0)),
+                                pid=int(w.get("kCGWindowOwnerPID", 0)),
+                                title_bar_height=tb_h,
+                            )
+                if best is not None:
+                    break
             return best
         except Exception:
             return None
@@ -192,8 +253,28 @@ def get_primary_monitor_rect() -> WindowRect:
 
 
 def focus_window(rect: WindowRect) -> bool:
-    """Bring the target window to the foreground on Windows so clicks & fallback captures hit the game."""
-    if platform.system() != "Windows" or not rect.hwnd:
+    """Bring the target window to the foreground on macOS or Windows so clicks & fallback captures hit the game."""
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        if not rect.pid:
+            return False
+        try:
+            import AppKit
+
+            ws = AppKit.NSWorkspace.sharedWorkspace()
+            front = ws.frontmostApplication()
+            if front is not None and int(front.processIdentifier()) == int(rect.pid):
+                return True
+            app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(int(rect.pid))
+            if app is None:
+                return False
+            ok = bool(app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps))
+            time.sleep(0.06)
+            return ok
+        except Exception:
+            return False
+
+    if sys_name != "Windows" or not rect.hwnd:
         return False
     try:
         user32 = ctypes.windll.user32
@@ -212,6 +293,87 @@ def focus_window(rect: WindowRect) -> bool:
         return ok
     except Exception:
         return False
+
+
+def _cgimage_to_bgr(cg_img: Any, crop_top_frac: float = 0.0) -> np.ndarray | None:
+    """Convert a macOS Quartz CGImageRef into a contiguous BGR uint8 ndarray, optionally cropping top title bar."""
+    try:
+        import Quartz
+
+        img_w = int(Quartz.CGImageGetWidth(cg_img))
+        img_h = int(Quartz.CGImageGetHeight(cg_img))
+        bpr = int(Quartz.CGImageGetBytesPerRow(cg_img))
+        bpp = int(Quartz.CGImageGetBitsPerPixel(cg_img))
+        if img_w <= 0 or img_h <= 0 or bpp < 24:
+            return None
+        provider = Quartz.CGImageGetDataProvider(cg_img)
+        if provider is None:
+            return None
+        cf_data = Quartz.CGDataProviderCopyData(provider)
+        if cf_data is None:
+            return None
+        raw = bytes(cf_data)
+        ch = bpp // 8
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        if arr.size < img_h * bpr:
+            return None
+        arr = arr[: img_h * bpr].reshape((img_h, bpr))
+        pixels = arr[:, : img_w * ch].reshape((img_h, img_w, ch))
+        binfo = int(Quartz.CGImageGetBitmapInfo(cg_img))
+        byte_order = binfo & int(Quartz.kCGBitmapByteOrderMask)
+        alpha_info = binfo & int(Quartz.kCGBitmapAlphaInfoMask)
+        if byte_order == int(Quartz.kCGBitmapByteOrder32Little) and alpha_info in (
+            int(Quartz.kCGImageAlphaPremultipliedFirst),
+            int(Quartz.kCGImageAlphaFirst),
+            int(Quartz.kCGImageAlphaNoneSkipFirst),
+        ):
+            bgr = pixels[:, :, :3]
+        elif byte_order in (0, int(Quartz.kCGBitmapByteOrder32Big)) and alpha_info in (
+            int(Quartz.kCGImageAlphaPremultipliedLast),
+            int(Quartz.kCGImageAlphaLast),
+            int(Quartz.kCGImageAlphaNoneSkipLast),
+        ):
+            bgr = pixels[:, :, 2::-1]
+        else:
+            bgr = pixels[:, :, :3]
+        if crop_top_frac > 0.0:
+            dy = max(0, min(img_h - 1, int(round(img_h * crop_top_frac))))
+            bgr = bgr[dy:, :, :]
+        if bgr.size == 0 or float(bgr.mean()) < 2.0:
+            return None
+        return np.ascontiguousarray(bgr)
+    except Exception:
+        return None
+
+
+def _capture_macos_cgwindow(rect: WindowRect) -> np.ndarray | None:
+    """Capture a macOS window's client area directly via CGWindowListCreateImage (unoccluded, 1x nominal)."""
+    if platform.system() != "Darwin" or not rect.hwnd:
+        return None
+    try:
+        import Quartz
+
+        opts = Quartz.kCGWindowImageBoundsIgnoreFraming | Quartz.kCGWindowImageNominalResolution
+        cg_img = Quartz.CGWindowListCreateImage(
+            Quartz.CGRectNull,
+            Quartz.kCGWindowListOptionIncludingWindow,
+            int(rect.hwnd),
+            opts,
+        )
+        if cg_img is None:
+            return None
+        total_h = float(rect.height + max(0, rect.title_bar_height))
+        crop_frac = (float(rect.title_bar_height) / total_h) if (rect.title_bar_height > 0 and total_h > 0) else 0.0
+        bgr = _cgimage_to_bgr(cg_img, crop_top_frac=crop_frac)
+        if bgr is None:
+            return None
+        if rect.width > 0 and rect.height > 0 and (bgr.shape[1] != rect.width or bgr.shape[0] != rect.height):
+            import cv2
+
+            bgr = cv2.resize(bgr, (int(rect.width), int(rect.height)), interpolation=cv2.INTER_AREA)
+        return np.ascontiguousarray(bgr)
+    except Exception:
+        return None
 
 
 def _capture_windows_printwindow(rect: WindowRect) -> np.ndarray | None:
@@ -301,14 +463,31 @@ def capture_rect_bgr(rect: WindowRect) -> np.ndarray:
     """Capture a screen rectangle as a contiguous BGR uint8 image (H, W, 3).
 
     On Windows, prefers PrintWindow(PW_RENDERFULLCONTENT) so occluded Twilight Struggle windows
-    are captured cleanly without showing the browser HUD on top. Falls back to bringing the
-    window forward and capturing via mss if needed.
+    are captured cleanly without showing the browser HUD on top. On macOS, prefers
+    CGWindowListCreateImage (unoccluded, 1x nominal resolution, title bar cropped). Falls back
+    to bringing the window forward and capturing via mss if needed.
     """
-    if platform.system() == "Windows" and rect.hwnd:
+    sys_name = platform.system()
+    if sys_name == "Windows" and rect.hwnd:
         pw = _capture_windows_printwindow(rect)
         if pw is not None:
             return pw
         focus_window(rect)
+    elif sys_name == "Darwin" and rect.hwnd:
+        cg = _capture_macos_cgwindow(rect)
+        if cg is not None:
+            return cg
+        # Window handle may have gone stale (closed or recreated); re-verify before fallback
+        fresh = find_twilight_window()
+        if fresh is None:
+            raise RuntimeError("Twilight Struggle window is no longer open")
+        rect.x, rect.y, rect.width, rect.height = fresh.x, fresh.y, fresh.width, fresh.height
+        rect.hwnd, rect.pid, rect.title_bar_height = fresh.hwnd, fresh.pid, fresh.title_bar_height
+        cg2 = _capture_macos_cgwindow(rect)
+        if cg2 is not None:
+            return cg2
+        if not focus_window(rect):
+            raise RuntimeError("Could not focus Twilight Struggle window for capture")
 
     import mss
 
@@ -321,7 +500,13 @@ def capture_rect_bgr(rect: WindowRect) -> np.ndarray:
     with mss.mss() as sct:
         raw = sct.grab(region)
         bgra = np.asarray(raw, dtype=np.uint8)
-        return np.ascontiguousarray(bgra[:, :, :3])
+        bgr = np.ascontiguousarray(bgra[:, :, :3])
+        if sys_name == "Darwin" and rect.width > 0 and rect.height > 0:
+            if bgr.shape[1] != rect.width or bgr.shape[0] != rect.height:
+                import cv2
+
+                bgr = cv2.resize(bgr, (int(rect.width), int(rect.height)), interpolation=cv2.INTER_AREA)
+        return np.ascontiguousarray(bgr)
 
 
 class SafeActuator:
@@ -362,9 +547,22 @@ class SafeActuator:
         if not self.dry_run:
             import pyautogui
 
-            focus_window(rect)
+            if (platform.system() == "Darwin" and rect.pid) or (platform.system() == "Windows" and rect.hwnd):
+                if not focus_window(rect):
+                    event["aborted"] = "target_window_not_focused"
+                    return event
             pyautogui.moveTo(sx, sy, duration=move_duration)
-            pyautogui.click(x=sx, y=sy, clicks=clicks, interval=0.08)
+            if platform.system() == "Darwin":
+                # Unity/Playdek on macOS can drop 0ms click events within a single 60fps frame;
+                # holding mouseDown ~50ms guarantees reliable single-click registration on UI buttons & cards.
+                for ci in range(max(1, clicks)):
+                    pyautogui.mouseDown(x=sx, y=sy, button="left")
+                    time.sleep(0.05)
+                    pyautogui.mouseUp(x=sx, y=sy, button="left")
+                    if ci + 1 < clicks:
+                        time.sleep(0.08)
+            else:
+                pyautogui.click(x=sx, y=sy, clicks=clicks, interval=0.08)
             if self.click_delay > 0:
                 time.sleep(self.click_delay)
         return event
