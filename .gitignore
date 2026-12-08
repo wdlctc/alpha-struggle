@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+runs/
+cache/
+external/DeepStruggle/build/
+*.pt
+*.onnx
+*.so
+*.pyd
+*.dylib
+.DS_Store

@@ -1,0 +1,74 @@
+# AlphaStruggle v2 (Full AlphaDefect Phase 2 Recipe on 8x H100 80GB):
+#   - Two-timescale SMDP GAE (Macro strategic chain + Micro tactical chain cut at Macro)
+#   - Saved-State Mid/Late-War & DEFCON-2 Practice weighted by [p(1-p)]^3
+#   - HEADLINE_REVEAL (obs_features=4: Space Race Box 4 public headline reveal)
+#   - Sliding PFSP (70% self-play, 30% hardest pool opponents, 5% uniform mix, no weak anchor)
+#   - torch.compile(dynamic=True) bf16 H100 fusion + live vectorized HF Elo ladder eval
+seed: 2026
+device: cuda
+
+model:
+  d_model: 256
+  n_layers: 6
+  n_heads: 4
+  ff_mult: 4
+  max_attended_cards: 32
+  separate_macro_micro: true
+  use_consequences: true
+  use_entity_identities: true
+  use_privileged_critic: true
+  priv_dropout: 0.1
+  use_hl_gauss: true
+  hl_bins: 128
+  hl_min: -1.5
+  hl_max: 1.5
+  hl_detach_trunk: false
+  use_opp_hand_aux: true
+  recycle: false
+
+ppo:
+  clip_eps: 0.2
+  ppo_epochs: 2
+  minibatch_size: 1024
+  grad_accum_steps: 1
+  target_kl: 0.03
+  value_loss_coef: 0.5
+  hl_value_loss_coef: 0.25
+  opp_hand_aux_coef: 0.25
+  ent_coef_macro: 0.03
+  ent_coef_micro: 0.01
+  max_grad_norm: 1.0
+  separate_adv_norm: true
+  adam_lr: 2.5e-4
+  muon_lr: 3.5e-4
+  use_muon: true
+  ema_decay: 0.999
+  ema_warmup_steps: 100
+  use_bf16: true
+  compile_model: false
+
+train:
+  total_updates: 40000
+  decisions_per_update: 65536
+  num_envs_per_rank: 256
+  self_play_ratio: 0.70
+  pfsp_uniform_mix: 0.05
+  obs_features: 4
+  gamma: 1.0
+  gae_lambda: 0.95
+  # Phase 2: AlphaDefect Two-Timescale SMDP GAE
+  two_timescale_gae: true
+  macro_lambda: 0.95
+  cut_micro_at_macro: true
+  # Phase 2: Saved-State Mid/Late-War & DEFCON-2 Practice (25% of self-play envs)
+  practice_ratio: 0.25
+  practice_capacity: 512
+  pool_add_every: 40
+  pool_max_size: 48
+  eval_every: 200
+  eval_seed_pairs: 25
+  eval_batch_envs: 50
+  eval_opponents: ["e8_50m", "e8_100m", "e8_300m", "e8_1b"]
+  save_every: 200
+  lr_halve_updates: [6000, 12000, 20000]
+  max_decisions_per_update: 131072

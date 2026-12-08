@@ -1,0 +1,61 @@
+# Multi-GPU 8x H100 80GB DDP cluster configuration (AlphaDefect-scale: 65k -> 131k decisions/update)
+seed: 42
+device: cuda
+
+model:
+  d_model: 256
+  n_layers: 6
+  n_heads: 4
+  ff_mult: 4
+  max_attended_cards: 32
+  separate_macro_micro: true
+  use_consequences: true
+  use_entity_identities: true
+  use_privileged_critic: true
+  priv_dropout: 0.1
+  use_hl_gauss: true
+  hl_bins: 128
+  hl_min: -1.5
+  hl_max: 1.5
+  hl_detach_trunk: false
+  use_opp_hand_aux: true
+  recycle: false
+
+ppo:
+  clip_eps: 0.2
+  ppo_epochs: 2
+  # 1024/GPU * 8 GPUs = 8192 global minibatch -> 16 optimizer steps/update at 65,536 batch
+  minibatch_size: 1024
+  grad_accum_steps: 1
+  target_kl: 0.03
+  value_loss_coef: 0.5
+  hl_value_loss_coef: 0.25
+  opp_hand_aux_coef: 0.25
+  ent_coef_macro: 0.03
+  ent_coef_micro: 0.01
+  max_grad_norm: 1.0
+  separate_adv_norm: true
+  adam_lr: 3.0e-4
+  muon_lr: 4.5e-4
+  use_muon: true
+  ema_decay: 0.999
+  ema_warmup_steps: 100
+  use_bf16: true
+
+train:
+  total_updates: 40000
+  decisions_per_update: 65536
+  num_envs_per_rank: 256
+  self_play_ratio: 0.5
+  obs_features: 0
+  gamma: 1.0
+  gae_lambda: 0.95
+  pool_add_every: 50
+  pool_max_size: 64
+  eval_every: 100
+  eval_seed_pairs: 25
+  eval_opponents: ["heuristic", "strategic"]
+  save_every: 100
+  # AlphaDefect plateau schedule: halve LR + double batch up to 131,072
+  lr_halve_updates: [8000, 16000, 24000]
+  max_decisions_per_update: 131072

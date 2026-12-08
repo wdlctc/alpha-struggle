@@ -1,0 +1,383 @@
+"""Screen perception module: RapidOCR hand-card matching, semantic button locating, handoff & die-roll reading."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass
+from difflib import SequenceMatcher
+from typing import Any
+
+import numpy as np
+
+from .shadow_sync import CARDS_BY_ID
+
+
+def _norm_text(s: str) -> str:
+    s = s.lower()
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+# Pre-index all 110 Twilight Struggle card titles for fast fuzzy OCR matching (both spaced & space-stripped)
+_CARD_INDEX: list[tuple[int, str, str, str, set[str]]] = []
+for _cid, _meta in sorted(CARDS_BY_ID.items()):
+    _cname = str(_meta.get("name", ""))
+    _cnorm = _norm_text(_cname)
+    _cflat = _cnorm.replace(" ", "")
+    _ctoks = {t for t in _cnorm.split() if len(t) >= 2}
+    _CARD_INDEX.append((_cid, _cname, _cnorm, _cflat, _ctoks))
+
+
+# Semantic button keywords rendered in Playdek's Steam Twilight Struggle UI
+SEMANTIC_BUTTON_PATTERNS: dict[str, tuple[str, ...]] = {
+    "handoff_continue": ("continue", "ready", "begin turn", "start turn", "ok", "proceed"),
+    "confirm_done": ("done", "confirm", "finish", "end placement", "commit", "ok"),
+    "play_mode_event": ("play event", "event", "trigger event"),
+    "play_mode_ops_influence": ("operations", "use ops", "place influence", "conduct operations", "ops"),
+    "play_mode_ops_coup": ("operations", "coup", "conduct operations", "ops"),
+    "play_mode_ops_realign": ("operations", "realignment", "realign", "conduct operations", "ops"),
+    "play_mode_space": ("space race", "space"),
+    "play_mode_event_first": ("event first", "event then ops"),
+    "play_mode_ops_first": ("ops first", "operations first", "ops then event"),
+    "play_mode_discard": ("discard",),
+    "op_mode_influence": ("place influence", "influence"),
+    "op_mode_coup": ("coup", "coup attempt"),
+    "op_mode_realign": ("realignment", "realign"),
+    "roll_die": ("roll", "roll die", "roll dice"),
+    "branch_0": ("yes", "accept", "allow", "play", "first", "us"),
+    "branch_1": ("no", "decline", "cancel", "skip", "pass", "second", "ussr"),
+}
+
+
+@dataclass
+class OCRBox:
+    text: str
+    score: float
+    bbox_norm: list[float]  # [x0, y0, x1, y1] in full-window normalized coords
+    center_norm: list[float]  # [cx, cy]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class DetectedCard:
+    card_id: int
+    name: str
+    match_score: float
+    ocr_text: str
+    click_norm: list[float]
+    bbox_norm: list[float]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class DetectedButton:
+    semantic_key: str
+    ocr_text: str
+    score: float
+    click_norm: list[float]
+    bbox_norm: list[float]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class DieRollReading:
+    roller_die: int | None
+    opp_die: int | None
+    confidence: float
+    raw_text: str
+    needs_human_assist: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def match_card_title(raw_text: str, min_score: float = 0.68) -> tuple[int, str, float] | None:
+    """Fuzzy-match an OCR string against all 110 canonical Deluxe Twilight Struggle cards.
+
+    Handles condensed game fonts where OCR frequently drops inter-word spaces (e.g. 'MarshallPlan').
+    """
+    norm = _norm_text(raw_text)
+    flat = norm.replace(" ", "")
+    if len(flat) < 3:
+        return None
+    toks = {t for t in norm.split() if len(t) >= 2}
+
+    best: tuple[int, str, float] | None = None
+    best_score = 0.0
+    for cid, cname, cnorm, cflat, ctoks in _CARD_INDEX:
+        if norm == cnorm or flat == cflat:
+            return cid, cname, 1.0
+        # Compare both spaced and space-stripped forms (critical for condensed card headers!)
+        seq_spaced = SequenceMatcher(None, norm, cnorm).ratio()
+        seq_flat = SequenceMatcher(None, flat, cflat).ratio()
+        seq = max(seq_spaced, seq_flat)
+        if len(flat) >= 5 and (flat in cflat or cflat in flat):
+            sub_ratio = min(len(flat), len(cflat)) / max(len(flat), len(cflat))
+            seq = max(seq, 0.72 + 0.25 * sub_ratio)
+        if toks and ctoks and len(toks) > 1:
+            jaccard = len(toks & ctoks) / len(toks | ctoks)
+            score = max(seq_flat, 0.65 * seq + 0.35 * jaccard)
+        else:
+            score = seq
+        if score > best_score:
+            best_score = score
+            best = (cid, cname, float(round(score, 4)))
+
+    if best is not None and best[2] >= min_score:
+        return best
+    return None
+
+
+def parse_die_rolls_from_text(lines: list[str], needs_two_dice: bool = False) -> DieRollReading:
+    """Extract die roll face(s) 1..6 from OCR lines captured from Playdek's die banner or log."""
+    joined = " | ".join(lines)
+    low = joined.lower()
+
+    if needs_two_dice:
+        # Look for patterns like "US rolls 5 ... USSR rolls 3" or "5 vs 3" or two explicit roll lines
+        rolls = [int(m) for m in re.findall(r"(?:roll(?:s|ed)?\s*(?:a\s*)?|die\s*[:=]?\s*)([1-6])\b", low)]
+        if len(rolls) >= 2:
+            return DieRollReading(
+                roller_die=rolls[-2],
+                opp_die=rolls[-1],
+                confidence=0.90,
+                raw_text=joined,
+                needs_human_assist=False,
+            )
+        m_vs = re.search(r"\b([1-6])\s*(?:vs\.?|to|-|/)\s*([1-6])\b", low)
+        if m_vs:
+            return DieRollReading(
+                roller_die=int(m_vs.group(1)),
+                opp_die=int(m_vs.group(2)),
+                confidence=0.80,
+                raw_text=joined,
+                needs_human_assist=False,
+            )
+        return DieRollReading(
+            roller_die=None,
+            opp_die=None,
+            confidence=0.0,
+            raw_text=joined,
+            needs_human_assist=True,
+        )
+
+    # Single die roll (Coup / Space / War / Trap)
+    rolls = [int(m) for m in re.findall(r"(?:roll(?:s|ed)?\s*(?:a\s*)?|die\s*[:=]?\s*|result\s*[:=]?\s*)([1-6])\b", low)]
+    if rolls:
+        return DieRollReading(
+            roller_die=rolls[-1],
+            opp_die=0,
+            confidence=0.90,
+            raw_text=joined,
+            needs_human_assist=False,
+        )
+
+    # Check if there is an isolated standalone single digit 1..6 box in the die popup
+    solo_digits = [int(ln.strip()) for ln in lines if re.fullmatch(r"[1-6]", ln.strip())]
+    if len(solo_digits) == 1:
+        return DieRollReading(
+            roller_die=solo_digits[0],
+            opp_die=0,
+            confidence=0.72,
+            raw_text=joined,
+            needs_human_assist=True,  # Flag assist when only a bare digit was seen without "roll" text
+        )
+
+    return DieRollReading(
+        roller_die=None,
+        opp_die=None,
+        confidence=0.0,
+        raw_text=joined,
+        needs_human_assist=True,
+    )
+
+
+class ScreenPerceptor:
+    """RapidOCR-backed screen perception for Twilight Struggle Pass & Play."""
+
+    def __init__(self, min_card_score: float = 0.68, min_button_score: float = 0.72):
+        self.min_card_score = float(min_card_score)
+        self.min_button_score = float(min_button_score)
+        self._ocr: Any = None
+
+    def _get_ocr(self) -> Any:
+        if self._ocr is None:
+            from rapidocr_onnxruntime import RapidOCR
+
+            self._ocr = RapidOCR()
+        return self._ocr
+
+    def ocr_roi(self, frame_bgr: np.ndarray, roi: list[float] | tuple[float, float, float, float]) -> list[OCRBox]:
+        """Run RapidOCR on a normalized ROI and return boxes mapped back to full-window [0, 1] coords."""
+        h, w = frame_bgr.shape[:2]
+        x0 = max(0, min(w - 1, int(round(roi[0] * w))))
+        y0 = max(0, min(h - 1, int(round(roi[1] * h))))
+        x1 = max(x0 + 1, min(w, int(round(roi[2] * w))))
+        y1 = max(y0 + 1, min(h, int(round(roi[3] * h))))
+        crop = frame_bgr[y0:y1, x0:x1]
+        if crop.size == 0:
+            return []
+
+        ocr = self._get_ocr()
+        result, _ = ocr(crop)
+        boxes: list[OCRBox] = []
+        if not result:
+            return boxes
+
+        for item in result:
+            pts, text, conf = item[0], str(item[1]), float(item[2])
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            bx0 = (x0 + min(xs)) / max(w, 1)
+            by0 = (y0 + min(ys)) / max(h, 1)
+            bx1 = (x0 + max(xs)) / max(w, 1)
+            by1 = (y0 + max(ys)) / max(h, 1)
+            boxes.append(
+                OCRBox(
+                    text=text,
+                    score=round(conf, 4),
+                    bbox_norm=[round(bx0, 4), round(by0, 4), round(bx1, 4), round(by1, 4)],
+                    center_norm=[round(0.5 * (bx0 + bx1), 4), round(0.5 * (by0 + by1), 4)],
+                )
+            )
+        return boxes
+
+    def detect_hand_cards(
+        self,
+        frame_bgr: np.ndarray,
+        hand_roi: list[float],
+    ) -> list[DetectedCard]:
+        """Detect cards visible in the active player's hand tray, deduplicating multi-line titles."""
+        boxes = self.ocr_roi(frame_bgr, hand_roi)
+        # Try single OCR lines AND adjacent vertical pairs (two-line card titles like "Middle East\nScoring")
+        candidates: list[tuple[str, float, list[float]]] = []
+        for b in boxes:
+            candidates.append((b.text, b.score, b.bbox_norm))
+
+        # Merge horizontally aligned vertical neighbors (same card title wrapped onto 2 lines)
+        for i, a in enumerate(boxes):
+            for j, b in enumerate(boxes):
+                if i == j:
+                    continue
+                if abs(a.center_norm[0] - b.center_norm[0]) < 0.06 and 0.0 < (b.center_norm[1] - a.center_norm[1]) < 0.045:
+                    merged_text = f"{a.text} {b.text}"
+                    merged_bbox = [
+                        min(a.bbox_norm[0], b.bbox_norm[0]),
+                        min(a.bbox_norm[1], b.bbox_norm[1]),
+                        max(a.bbox_norm[2], b.bbox_norm[2]),
+                        max(a.bbox_norm[3], b.bbox_norm[3]),
+                    ]
+                    candidates.append((merged_text, min(a.score, b.score), merged_bbox))
+
+        best_by_cid: dict[int, DetectedCard] = {}
+        for text, ocr_conf, bbox in candidates:
+            m = match_card_title(text, min_score=self.min_card_score)
+            if m is None:
+                continue
+            cid, cname, mscore = m
+            combined = round(0.75 * mscore + 0.25 * ocr_conf, 4)
+            click_xy = [
+                round(0.5 * (bbox[0] + bbox[2]), 4),
+                round(min(0.97, bbox[3] + 0.045), 4),  # Click card body slightly below title bar
+            ]
+            det = DetectedCard(
+                card_id=cid,
+                name=cname,
+                match_score=combined,
+                ocr_text=text,
+                click_norm=click_xy,
+                bbox_norm=bbox,
+            )
+            if cid not in best_by_cid or det.match_score > best_by_cid[cid].match_score:
+                best_by_cid[cid] = det
+
+        return sorted(best_by_cid.values(), key=lambda c: c.click_norm[0])
+
+    def detect_buttons(
+        self,
+        frame_bgr: np.ndarray,
+        roi: list[float],
+        semantic_keys: list[str] | None = None,
+    ) -> dict[str, DetectedButton]:
+        """Locate semantic UI buttons by their rendered OCR label inside `roi`."""
+        boxes = self.ocr_roi(frame_bgr, roi)
+        keys = semantic_keys or list(SEMANTIC_BUTTON_PATTERNS.keys())
+        found: dict[str, DetectedButton] = {}
+        for b in boxes:
+            norm = _norm_text(b.text)
+            flat = norm.replace(" ", "")
+            if not flat:
+                continue
+            for key in keys:
+                pats = SEMANTIC_BUTTON_PATTERNS.get(key, ())
+                for pat in pats:
+                    pflat = pat.replace(" ", "")
+                    if pat == norm or flat == pflat or pat in norm or (len(pflat) >= 4 and pflat in flat):
+                        score = round(0.85 * b.score + 0.15, 4)
+                    else:
+                        seq = max(SequenceMatcher(None, norm, pat).ratio(), SequenceMatcher(None, flat, pflat).ratio())
+                        score = round(seq * b.score, 4)
+                    if score >= self.min_button_score:
+                        if key not in found or score > found[key].score:
+                            found[key] = DetectedButton(
+                                semantic_key=key,
+                                ocr_text=b.text,
+                                score=score,
+                                click_norm=b.center_norm,
+                                bbox_norm=b.bbox_norm,
+                            )
+        return found
+
+    def detect_handoff(
+        self,
+        frame_bgr: np.ndarray,
+        handoff_roi: list[float],
+    ) -> dict[str, Any]:
+        """Detect Pass & Play player-handoff curtain ('Pass to US/USSR' / 'Continue')."""
+        boxes = self.ocr_roi(frame_bgr, handoff_roi)
+        joined = " ".join(b.text for b in boxes)
+        low = joined.lower()
+        low_flat = re.sub(r"\s+", "", low)
+        side: str | None = None
+        if "ussr" in low_flat or "soviet" in low_flat:
+            side = "USSR"
+        elif re.search(r"\b(us|usa|united states)\b", low) or "unitedstates" in low_flat:
+            side = "US"
+
+        has_handoff_kw = any(k in low_flat for k in ("pass", "yourturn", "continue", "ready", "begin", "player"))
+        continue_btn: DetectedButton | None = None
+        for b in boxes:
+            bn = _norm_text(b.text).replace(" ", "")
+            if any(k in bn for k in ("continue", "ready", "ok", "begin", "start")):
+                continue_btn = DetectedButton(
+                    semantic_key="handoff_continue",
+                    ocr_text=b.text,
+                    score=b.score,
+                    click_norm=b.center_norm,
+                    bbox_norm=b.bbox_norm,
+                )
+                break
+
+        return {
+            "is_handoff": bool(has_handoff_kw and (continue_btn is not None or side is not None)),
+            "prompted_side": side,
+            "continue_button": continue_btn.to_dict() if continue_btn else None,
+            "raw_text": joined,
+        }
+
+    def detect_die_rolls(
+        self,
+        frame_bgr: np.ndarray,
+        die_log_roi: list[float],
+        needs_two_dice: bool = False,
+    ) -> DieRollReading:
+        boxes = self.ocr_roi(frame_bgr, die_log_roi)
+        lines = [b.text for b in boxes]
+        return parse_die_rolls_from_text(lines, needs_two_dice=needs_two_dice)

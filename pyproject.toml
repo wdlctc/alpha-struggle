@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "alpha-struggle"
+version = "0.1.0"
+description = "AlphaDefect-style Entity-Record Transformer & Asymmetric Actor-Critic PPO for Twilight Struggle"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4",
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+vision = [
+    "mss>=10.0",
+    "pillow>=10.0",
+    "opencv-python-headless>=4.9",
+    "pyautogui>=0.9.54",
+    "rapidocr-onnxruntime>=1.4",
+    "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+]
+
+[tool.setuptools.packages.find]
+include = ["alpha_struggle*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

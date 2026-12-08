@@ -1,0 +1,58 @@
+# Fast local smoke-test configuration (MacBook / CPU / MPS)
+seed: 42
+device: auto
+
+model:
+  d_model: 128
+  n_layers: 2
+  n_heads: 4
+  ff_mult: 2
+  max_attended_cards: 24
+  separate_macro_micro: true
+  use_consequences: true
+  use_entity_identities: true
+  use_privileged_critic: true
+  priv_dropout: 0.1
+  use_hl_gauss: true
+  hl_bins: 64
+  hl_min: -1.5
+  hl_max: 1.5
+  use_opp_hand_aux: true
+  recycle: false
+
+ppo:
+  clip_eps: 0.2
+  ppo_epochs: 2
+  minibatch_size: 256
+  grad_accum_steps: 1
+  target_kl: 0.03
+  value_loss_coef: 0.5
+  hl_value_loss_coef: 0.25
+  opp_hand_aux_coef: 0.25
+  ent_coef_macro: 0.03
+  ent_coef_micro: 0.01
+  max_grad_norm: 1.0
+  separate_adv_norm: true
+  adam_lr: 1.5e-4
+  muon_lr: 2.0e-4
+  use_muon: true
+  ema_decay: 0.99
+  ema_warmup_steps: 5
+  use_bf16: false
+
+train:
+  total_updates: 3
+  decisions_per_update: 1024
+  num_envs_per_rank: 16
+  self_play_ratio: 0.5
+  obs_features: 0
+  gamma: 1.0
+  gae_lambda: 0.95
+  pool_add_every: 2
+  pool_max_size: 8
+  eval_every: 3
+  eval_seed_pairs: 2
+  eval_opponents: ["heuristic"]
+  save_every: 3
+  lr_halve_updates: []
+  max_decisions_per_update: 4096

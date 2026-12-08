@@ -1,0 +1,113 @@
+diff --git a/bindings/CMakeLists.txt b/bindings/CMakeLists.txt
+index 708a252..bce2925 100644
+--- a/bindings/CMakeLists.txt
++++ b/bindings/CMakeLists.txt
+@@ -84,22 +84,26 @@ if(nanobind_FOUND)
+     # `libgomp.so.1` is named, not `-lgomp`: on a machine with LLVM's libomp-dev installed,
+     # clang's library path holds a `libgomp.so` that is an alias for libomp -- exactly the second
+     # runtime this exists to avoid -- and it would be linked without a word.
+-    find_library(TS_LIBGOMP NAMES libgomp.so.1
+-                 HINTS ${CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES}
+-                 PATHS /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib64 /usr/lib)
+-    if(NOT TS_LIBGOMP)
+-        message(FATAL_ERROR "ts_engine needs GCC's OpenMP runtime, libgomp.so.1 "
+-                            "(Debian/Ubuntu: apt-get install libgomp1).")
++    if(NOT APPLE)
++        find_library(TS_LIBGOMP NAMES libgomp.so.1
++                     HINTS ${CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES}
++                     PATHS /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib64 /usr/lib)
++        if(NOT TS_LIBGOMP)
++            message(FATAL_ERROR "ts_engine needs GCC's OpenMP runtime, libgomp.so.1 "
++                                "(Debian/Ubuntu: apt-get install libgomp1).")
++        endif()
++        get_filename_component(TS_LIBGOMP_REAL "${TS_LIBGOMP}" REALPATH)
++        get_filename_component(TS_LIBGOMP_NAME "${TS_LIBGOMP_REAL}" NAME)
++        if(NOT TS_LIBGOMP_NAME MATCHES "^libgomp")
++            message(FATAL_ERROR "${TS_LIBGOMP} resolves to ${TS_LIBGOMP_REAL}, which is not GCC's "
++                                "libgomp (LLVM's libomp installs a libgomp alias). The engine must "
++                                "share torch's libgomp; point TS_LIBGOMP at the real libgomp.so.1.")
++        endif()
++        message(STATUS "ts_engine OpenMP runtime: ${TS_LIBGOMP_REAL}")
++        target_link_libraries(ts_engine PRIVATE "${TS_LIBGOMP}")
++    else()
++        message(STATUS "ts_engine on macOS: using std::thread fallback in gomp_parallel.hpp")
+     endif()
+-    get_filename_component(TS_LIBGOMP_REAL "${TS_LIBGOMP}" REALPATH)
+-    get_filename_component(TS_LIBGOMP_NAME "${TS_LIBGOMP_REAL}" NAME)
+-    if(NOT TS_LIBGOMP_NAME MATCHES "^libgomp")
+-        message(FATAL_ERROR "${TS_LIBGOMP} resolves to ${TS_LIBGOMP_REAL}, which is not GCC's "
+-                            "libgomp (LLVM's libomp installs a libgomp alias). The engine must "
+-                            "share torch's libgomp; point TS_LIBGOMP at the real libgomp.so.1.")
+-    endif()
+-    message(STATUS "ts_engine OpenMP runtime: ${TS_LIBGOMP_REAL}")
+-    target_link_libraries(ts_engine PRIVATE "${TS_LIBGOMP}")
+     # Output to both binary root and bindings dir for python import convenience
+     set_target_properties(ts_engine PROPERTIES
+         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+diff --git a/bindings/gomp_parallel.hpp b/bindings/gomp_parallel.hpp
+index 611e304..5480ffb 100644
+--- a/bindings/gomp_parallel.hpp
++++ b/bindings/gomp_parallel.hpp
+@@ -16,6 +16,55 @@
+ // its own code was ~20% faster. Calling GOMP_parallel directly keeps the single pool under any
+ // compiler. It is the ABI every GCC-compiled OpenMP binary calls, so it cannot change under us.
+ // tests/bindings/test_build_toolchain.py fails if a second pool ever comes back.
++#if defined(__APPLE__)
++#include <thread>
++#include <vector>
++
++inline void GOMP_parallel(void (*fn)(void*), void* data, unsigned num_threads, unsigned /*flags*/) {
++    const unsigned hw = std::thread::hardware_concurrency();
++    const unsigned n_threads = num_threads > 0 ? num_threads : (hw > 0 ? hw : 1u);
++    if (n_threads <= 1) {
++        fn(data);
++        return;
++    }
++    std::vector<std::thread> workers;
++    workers.reserve(n_threads - 1);
++    for (unsigned t = 1; t < n_threads; ++t) workers.emplace_back(fn, data);
++    fn(data);
++    for (auto& w : workers) w.join();
++}
++
++namespace ts_parallel {
++
++template <class F>
++void gomp_parallel_for(int64_t n, F&& body) {
++    if (n <= 0) return;
++    if (n < 8) {
++        for (int64_t i = 0; i < n; ++i) body(i);
++        return;
++    }
++    struct Job {
++        int64_t n;
++        int64_t chunk;
++        std::atomic<int64_t> next;
++        F* body;
++    };
++    Job job{n, 1, {0}, &body};
++    GOMP_parallel(
++        [](void* p) {
++            Job* j = static_cast<Job*>(p);
++            for (;;) {
++                const int64_t lo = j->next.fetch_add(j->chunk, std::memory_order_relaxed);
++                if (lo >= j->n) break;
++                const int64_t hi = std::min(j->n, lo + j->chunk);
++                for (int64_t i = lo; i < hi; ++i) (*j->body)(i);
++            }
++        },
++        &job, /*num_threads=*/0, /*flags=*/0);
++}
++
++}  // namespace ts_parallel
++#else
+ extern "C" {
+ void GOMP_parallel(void (*fn)(void*), void* data, unsigned num_threads, unsigned flags);
+ int omp_get_thread_num(void);
+@@ -52,5 +101,6 @@ void gomp_parallel_for(int64_t n, F&& body) {
+ }
+ 
+ }  // namespace ts_parallel
++#endif
+ 
+ using ts_parallel::gomp_parallel_for;
