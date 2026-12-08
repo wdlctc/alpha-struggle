@@ -12,7 +12,9 @@ Supports fully autonomous menu state detection & transitions on macOS & Windows:
 from __future__ import annotations
 
 import json
+import platform
 import re
+import subprocess
 import time
 import urllib.request
 from pathlib import Path
@@ -84,10 +86,48 @@ def classify_playdek_screen(lines: list[str]) -> str:
         return "offline_game_list"
     if "playoffline" in flat and ("playonline" in flat or "options" in flat or "credits" in flat):
         return "main_menu"
-    if any(k in flat for k in ("usvictory", "ussrvictory", "victory!", "defeat!", "winsby", "gameover", "finalscoring")):
-        if "playerhand" not in flat:
+    # Card preview text (e.g. Formosan Resolution*, Wargames, Red Scare) mentions "Final Scoring" / "Victory"
+    # while still live in-game with PLAYER HAND / NEXT PROJECT / Game Log / Waiting for Opponent visible!
+    has_live_hud = any(
+        k in flat
+        for k in (
+            "playerhand",
+            "nextproject",
+            "gamelog",
+            "waitingforopponent",
+            "place7influence",
+            "place7lnfluence",
+            "playyouraction",
+        )
+    )
+    is_card_preview = any(k in flat for k in ("earlywar", "midwar", "latewar")) and any(
+        k in flat for k in ("influence", "opponentevent", "event", "coup", "spacerace")
+    )
+    if not has_live_hud and not is_card_preview:
+        if any(
+            k in flat
+            for k in (
+                "usvictory",
+                "ussrvictory",
+                "uswins",
+                "ussrwins",
+                "winsby",
+                "thermonuclear",
+                "20victorypoints",
+                "europecontrol",
+                "gameover",
+                "finalscoring",
+                "victory",
+                "defeat",
+            )
+        ):
             return "game_over"
-    if any(k in flat for k in ("playerhand", "nextproject", "gamelog", "place7influence", "place7lnfluence", "playyouraction")):
+    # Even if top bar remains visible behind an end-of-game banner, require explicit terminal banner text without card preview
+    if not is_card_preview and any(
+        k in flat for k in ("usvictory", "ussrvictory", "uswins", "ussrwins", "thermonuclearwar", "gameover")
+    ):
+        return "game_over"
+    if has_live_hud:
         return "in_game"
     return "unknown"
 
@@ -149,7 +189,19 @@ def exit_current_game(
             time.sleep(1.2)
             continue
 
-        # In-game (or overlay modal): click top-right Home icon (0.980, 0.042)
+        # In-game (or overlay modal): dismiss Continue banner, center card preview, or modal checkmark if blocking Home
+        cont_xy = _find_text_xy([it for it in items if float(it[2][1]) >= 0.65], ("continue",))
+        if cont_xy is not None:
+            _click(hud_url, cont_xy[0], cont_xy[1], "Dismiss Banner Continue Before Home")
+            time.sleep(0.75)
+            continue
+        if step >= 1:
+            if step % 2 == 1:
+                _click(hud_url, 0.500, 0.450, "Dismiss Blocking Overlay Before Home")
+                time.sleep(0.45)
+            else:
+                _click(hud_url, 0.964, 0.420, "Dismiss Blocking Modal Before Home")
+                time.sleep(0.45)
         _click(hud_url, 0.980, 0.042, "Top-Right Home Button")
         time.sleep(0.9)
 
@@ -160,7 +212,7 @@ def create_new_offline_game(
     hud_url: str,
     perceptor: ScreenPerceptor,
     wait_for_us_setup: bool = True,
-    max_steps: int = 16,
+    max_steps: int = 28,
     log_fn: Any = print,
 ) -> bool:
     """Navigate from main_menu / offline_game_list / create_game into a newly dealt Offline game."""
@@ -169,7 +221,7 @@ def create_new_offline_game(
     for step in range(max_steps):
         frame = _capture_raw(hud_url)
         if frame is None:
-            time.sleep(0.6)
+            time.sleep(0.8)
             continue
         screen, items = detect_playdek_screen(perceptor, frame)
         log_fn(f"[menu:create {step+1}/{max_steps}] screen={screen}")
@@ -312,6 +364,21 @@ def sync_fresh_setup_to_shadow(
     return summary
 
 
+def ensure_twilight_running(hud_url: str, timeout_s: int = 35, log_fn: Any = print) -> bool:
+    """Ensure Steam Twilight Struggle is running and capturable (auto-relaunch via Steam URI on macOS if crashed)."""
+    if _capture_raw(hud_url) is not None:
+        return True
+    if platform.system() == "Darwin":
+        log_fn("[menu:launch] Twilight Struggle not running -> relaunching via steam://rungameid/406290 ...")
+        subprocess.run(["open", "steam://rungameid/406290"], check=False)
+        for _ in range(timeout_s):
+            time.sleep(1.0)
+            if _capture_raw(hud_url) is not None:
+                time.sleep(4.0)  # allow GMT splash -> Main Menu transition
+                return True
+    return False
+
+
 def restart_fresh_game(
     hud_url: str,
     engine_url: str,
@@ -320,12 +387,20 @@ def restart_fresh_game(
     seed: int = 2026,
     log_fn: Any = print,
 ) -> dict[str, Any]:
-    """Full one-shot cycle: Exit/Forfeit current game -> Create & Start new Offline game -> Sync Shadow Setup."""
+    """Full one-shot cycle: Ensure running -> Exit/Forfeit -> Create & Start new Offline game -> Sync Shadow Setup."""
     perc = perceptor or ScreenPerceptor()
+    ensure_twilight_running(hud_url, log_fn=log_fn)
     ok_exit = exit_current_game(hud_url, perc, forfeit=forfeit, log_fn=log_fn)
+    if not ok_exit:
+        ensure_twilight_running(hud_url, log_fn=log_fn)
+        ok_exit = exit_current_game(hud_url, perc, forfeit=forfeit, log_fn=log_fn)
     if not ok_exit:
         raise RuntimeError("Failed to exit current game to Offline Game List")
     ok_create = create_new_offline_game(hud_url, perc, wait_for_us_setup=True, log_fn=log_fn)
+    if not ok_create:
+        # Unity occasionally crashes on START GAME after repeated forfeits -> relaunch & create cleanly
+        ensure_twilight_running(hud_url, log_fn=log_fn)
+        ok_create = create_new_offline_game(hud_url, perc, wait_for_us_setup=True, log_fn=log_fn)
     if not ok_create:
         raise RuntimeError("Failed to create and enter new Offline game")
     return sync_fresh_setup_to_shadow(hud_url, engine_url, perc, seed=seed, log_fn=log_fn)

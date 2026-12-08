@@ -364,6 +364,45 @@ def has_modal_confirm_circle(frame: np.ndarray) -> bool:
     return xy is not None
 
 
+def has_center_card_preview(frame: np.ndarray) -> bool:
+    """Detect a large Playdek center card preview (normal or colored Scoring card) blocking progress/modals."""
+    h, w = frame.shape[:2]
+    if h < 100 or w < 200:
+        return False
+    patch = frame[int(0.24 * h) : int(0.68 * h), int(0.41 * w) : int(0.59 * w)]
+    if patch.size == 0:
+        return False
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    if float((gray > 165).mean()) >= 0.52:
+        return True
+    # Zoomed Scoring card previews extend up to y=0.10..0.15 with a pure-white top card margin
+    top_border = frame[int(0.105 * h) : int(0.145 * h), int(0.38 * w) : int(0.62 * w)]
+    if top_border.size > 0 and float((cv2.cvtColor(top_border, cv2.COLOR_BGR2GRAY) > 215).mean()) >= 0.70:
+        return True
+    return False
+
+
+def is_player_hand_tab_active(frame: np.ndarray) -> bool:
+    """Return False if Playdek's bottom DISCARD or REMOVED tab is highlighted instead of PLAYER HAND."""
+    h, w = frame.shape[:2]
+    if h < 100 or w < 200:
+        return True
+
+    def _blue_excess(x0: float, x1: float) -> float:
+        crop = frame[int(h * 0.782) : int(h * 0.812), int(w * x0) : int(w * x1)]
+        if crop.size == 0:
+            return 0.0
+        return float((crop[:, :, 0].astype(np.int32) - crop[:, :, 2].astype(np.int32)).mean())
+
+    hand_b = _blue_excess(0.05, 0.18)
+    disc_b = _blue_excess(0.21, 0.34)
+    rem_b = _blue_excess(0.37, 0.50)
+    # Active tab is highlighted bright blue (B-R ~ 55-65) vs dark navy inactive (~15-25)
+    if max(disc_b, rem_b) > hand_b + 12.0 and max(disc_b, rem_b) > 35.0:
+        return False
+    return True
+
+
 def _detect_modal_confirm_circle(frame: np.ndarray) -> tuple[tuple[float, float] | None, float]:
     h, w = frame.shape[:2]
     if h < 100 or w < 200:
@@ -422,10 +461,41 @@ def classify_playdek_modal(modal_lines: list[str]) -> str | None:
     flat = re.sub(r"[^a-z0-9]", "", joined)
     if not flat:
         return None
+    # Never classify an open card action menu ("Play Event / Place Influence / Realignment / Coup Attempt") as a result modal!
+    if any(k in flat for k in ("placeinfluence", "coupattempt", "playevent", "resolveeventfirst", "conductoperationsfirst")):
+        return None
+    # Never classify a zoomed standalone card preview (era banner / rules boilerplate without a modal header) as a result modal!
+    has_modal_header = any(
+        k in flat
+        for k in (
+            "resultsummary",
+            "targetsummary",
+            "totalpoints",
+            "scoringregion",
+            "defconchange",
+            "militarycoup",
+            "coupdefense",
+            "spacerace",
+            "opponentshand",
+            "militaryoperations",
+            "nonbattleground",
+            "ussrsummary",
+        )
+    )
+    if not has_modal_header and any(
+        k in flat
+        for k in ("earlywar", "midwar", "latewar", "removefromplayifused", "playersponsorsolympics", "mustparticipateorboycott")
+    ):
+        return None
 
     if "defconchange" in flat or ("defcon" in joined and "warning" in joined):
         return "defcon_change"
-    if "scoringregion" in flat or "totalpoints" in flat:
+    if (
+        "scoringregion" in flat
+        or "totalpoints" in flat
+        or ("nonbattleground" in flat and "battleground" in flat)
+        or ("ussrsummary" in flat and "battleground" in flat)
+    ):
         return "scoring_result"
     if "spacerace" in flat and any(k in joined for k in ("success", "failure", "failed")):
         return "space_result"
@@ -435,7 +505,7 @@ def classify_playdek_modal(modal_lines: list[str]) -> str | None:
         if "resultpreview" not in flat:
             return "coup_result"
     if any(k in flat for k in ("koreanwar", "arabisraeliwar", "indopakistaniwar", "brushwar", "iraniraqwar")):
-        if any(k in flat for k in ("resultsummary", "success", "failed", "failure", "victory", "wins")):
+        if any(k in flat for k in ("resultsummary", "failed", "failure", "success", "targetsummary")):
             return "war_result"
     if "realignment" in flat and any(k in flat for k in ("resultsummary", "success", "failed", "failure", "nochange")):
         return "realign_result"

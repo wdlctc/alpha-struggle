@@ -15,6 +15,7 @@ import argparse
 import json
 import re
 import sys
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from alpha_struggle.steam_bridge.perception import ScreenPerceptor
-from alpha_struggle.steam_bridge.playdek_ui import ocr_roi, read_top_hud
+from alpha_struggle.steam_bridge.playdek_ui import (
+    detect_camera_dy,
+    has_center_card_preview,
+    is_player_hand_tab_active,
+    ocr_roi,
+    read_top_hud,
+)
 from alpha_struggle.steam_bridge.shadow_sync import COUNTRIES_BY_ID
 from scripts.auto_play_steam import _dedup_cards
 
@@ -55,10 +62,15 @@ def _has_influence_tile(patch_bgr: np.ndarray, side: str) -> bool:
     if patch_bgr.size == 0:
         return False
     b, g, r = patch_bgr[:, :, 0].astype(np.float32), patch_bgr[:, :, 1].astype(np.float32), patch_bgr[:, :, 2].astype(np.float32)
-    # Uncontrolled influence tile: crisp bright white square (>220 on all channels)
+    # Uncontrolled influence tile: crisp bright white square (>215) WITH colored US blue / USSR red digit ink
     white_frac = float(((b > 215) & (g > 215) & (r > 215)).mean())
-    if white_frac >= 0.25:
-        return True
+    if white_frac >= 0.22:
+        if side == "US":
+            if float(((b > 110) & (b - r > 32)).mean()) >= 0.025:
+                return True
+        else:
+            if float(((r > 110) & (r - b > 32)).mean()) >= 0.025:
+                return True
     if side == "US":
         # Controlled US tile: saturated royal blue (B >> R)
         blue_frac = float(((b > 135) & (b - r > 55)).mean())
@@ -106,12 +118,14 @@ def read_board_countries_from_frame(
 ) -> dict[int, tuple[int, int]]:
     """Read (us_influence, ussr_influence) for all visible calibrated countries on Playdek's map."""
     h, w = frame.shape[:2]
+    cam_dy = detect_camera_dy(frame)
     out: dict[int, tuple[int, int]] = {}
     for cid_str, (nx, ny) in countries.items():
         cid = int(cid_str)
-        if not (0.01 <= nx <= 0.99 and 0.11 <= ny <= 0.77):
+        ny_adj = ny + cam_dy
+        if not (0.01 <= nx <= 0.99 and 0.11 <= ny_adj <= 0.77):
             continue
-        px, py = int(nx * w), int(ny * h)
+        px, py = int(nx * w), int(ny_adj * h)
         # Left half = US influence tile; right half = USSR influence tile
         us_patch = frame[max(0, py - 5) : min(h, py + 15), max(0, px - 21) : max(1, px - 1)]
         ussr_patch = frame[max(0, py - 5) : min(h, py + 15), min(w - 1, px + 1) : min(w, px + 21)]
@@ -160,6 +174,22 @@ def import_live_steam_state(
 ) -> dict[str, Any]:
     perceptor = ScreenPerceptor()
     frame = _capture_raw(hud_url)
+    # Clear any zoomed card preview and ensure PLAYER HAND tab is selected before scanning board & hand!
+    changed = False
+    if has_center_card_preview(frame):
+        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Clear Preview Before Import"})
+        time.sleep(0.45)
+        frame = _capture_raw(hud_url)
+        changed = True
+    if not is_player_hand_tab_active(frame):
+        _req(f"{hud_url}/api/click_norm", {"nx": 0.115, "ny": 0.798, "label": "Select Player Hand Before Import"})
+        time.sleep(0.45)
+        frame = _capture_raw(hud_url)
+        changed = True
+    if changed and has_center_card_preview(frame):
+        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Clear Second Preview"})
+        time.sleep(0.4)
+        frame = _capture_raw(hud_url)
     countries_xy: dict[str, list[float]] | None = None
     try:
         st = _req(f"{hud_url}/api/state", method="GET")

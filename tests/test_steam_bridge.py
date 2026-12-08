@@ -166,12 +166,15 @@ def test_playdek_ui_modal_classification_and_event_choices() -> None:
     assert classify_playdek_modal(["DEFCON CHANGE", "Warning: The current DEFCON level is now at:"]) == "defcon_change"
     assert classify_playdek_modal(["OPPONENT'S HAND", "COMECON*", "Nasser*"]) == "view_hand"
     assert classify_playdek_modal(["MILITARY COUP", "RESULT SUMMARY", "Success!"]) == "coup_result"
-    assert classify_playdek_modal(["KOREAN WAR", "Result Summary", "Victory!"]) == "war_result"
+    assert classify_playdek_modal(["KOREAN WAR", "Result Summary", "Success!"]) == "war_result"
+    assert classify_playdek_modal(["INDO-PAKISTANI WAR", "Victory Points", "Place Influence", "Coup Attempt"]) is None
     assert classify_playdek_modal(["SPACE RACE", "Failure!"]) == "space_result"
     assert classify_playdek_modal(["SCORING REGION", "Middle East Scoring", "Total Points"]) == "scoring_result"
+    assert classify_playdek_modal(["U.S.S.R. Summary", "NO PRESENCE", "NON BATTLEGROUND", "BATTLEGROUND", "LPOINTS"]) == "scoring_result"
     assert classify_playdek_modal(["REALIGNMENT", "Result Summary", "No Change"]) == "realign_result"
     assert classify_playdek_modal(["OLYMPIC GAMES", "USSR Wins!"]) == "olympic_result"
     assert classify_playdek_modal(["OLYMPIC GAMES", "Participate in Olympic Games?", "OPTIONS", "Participate", "Boycott"]) is None
+    assert classify_playdek_modal(["20", "EARLY WAR", "OLYMPIC GAMES", "Player sponsors Olympics. Opponent must participate or boycott."]) is None
     assert classify_playdek_modal(["QUAGMIRE", "Escaped!"]) == "trap_result"
     assert classify_playdek_modal(["Play Your Action Round"]) is None
 
@@ -276,6 +279,9 @@ def test_playdek_menu_screen_classification():
     assert classify_playdek_screen(["PAUSED", "Are you sure you wish to FORFEIT this game?", "CANCEL", "CONFIRM"]) == "forfeit_confirm"
     assert classify_playdek_screen(["PLAY OFFLINE", "PLAY ONLINE", "OPTIONS", "CREDITS"]) == "main_menu"
     assert classify_playdek_screen(["NEXT PROJECT:", "Place 7 Influence", "PLAYER HAND", "Game Log"]) == "in_game"
+    # Card preview text containing "Final Scoring" / "Victory" during a live turn must NOT trigger game_over
+    assert classify_playdek_screen(["Waiting for Opponent to decide.", "EARLY WAR", "INFLUENCE", "FORMOSAN RESOLUTION*", "Final Scoring"]) == "in_game"
+    assert classify_playdek_screen(["US VICTORY!", "20 Victory Points", "MAIN MENU"]) == "game_over"
 
 
 
