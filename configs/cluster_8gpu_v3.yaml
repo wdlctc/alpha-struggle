@@ -1,0 +1,75 @@
+# AlphaStruggle v3 (Side-Split US/USSR Dedicated Towers on 8x H100 80GB):
+#   - Dedicated US (7.68M) + USSR (7.68M) = 15.37M total params, 1.0x FLOPs/decision via side routing
+#   - Zero US/USSR gradient conflict (inspired by DeepStruggle E9 Ames side split)
+#   - Bit-exact warm-start from best shared v2 EMA checkpoint into BOTH US and USSR towers
+#   - Full AlphaDefect Phase 2 recipe (Two-Timescale SMDP GAE + Saved-State Practice + Sliding PFSP)
+#   - Live auto-eval directly against 300M / 1B / Harding (1539) / Allende (1573) / Ames (20B, ~1636)
+seed: 2027
+device: cuda
+
+model:
+  d_model: 256
+  n_layers: 6
+  n_heads: 4
+  ff_mult: 4
+  max_attended_cards: 32
+  separate_macro_micro: true
+  use_consequences: true
+  use_entity_identities: true
+  use_privileged_critic: true
+  priv_dropout: 0.1
+  use_hl_gauss: true
+  hl_bins: 128
+  hl_min: -1.5
+  hl_max: 1.5
+  hl_detach_trunk: false
+  use_opp_hand_aux: true
+  recycle: false
+  side_split: true
+
+ppo:
+  clip_eps: 0.2
+  ppo_epochs: 2
+  minibatch_size: 1024
+  grad_accum_steps: 1
+  target_kl: 0.03
+  value_loss_coef: 0.5
+  hl_value_loss_coef: 0.25
+  opp_hand_aux_coef: 0.25
+  ent_coef_macro: 0.025
+  ent_coef_micro: 0.008
+  max_grad_norm: 1.0
+  separate_adv_norm: true
+  adam_lr: 2.0e-4
+  muon_lr: 3.0e-4
+  use_muon: true
+  ema_decay: 0.999
+  ema_warmup_steps: 100
+  use_bf16: true
+  compile_model: false
+
+train:
+  total_updates: 40000
+  decisions_per_update: 65536
+  num_envs_per_rank: 256
+  self_play_ratio: 0.70
+  pfsp_uniform_mix: 0.05
+  obs_features: 4
+  gamma: 1.0
+  gae_lambda: 0.95
+  # Phase 2: AlphaDefect Two-Timescale SMDP GAE
+  two_timescale_gae: true
+  macro_lambda: 0.95
+  cut_micro_at_macro: true
+  # Phase 2: Saved-State Mid/Late-War & DEFCON-2 Practice (25% of self-play envs)
+  practice_ratio: 0.25
+  practice_capacity: 512
+  pool_add_every: 40
+  pool_max_size: 48
+  eval_every: 200
+  eval_seed_pairs: 25
+  eval_batch_envs: 50
+  eval_opponents: ["e8_300m", "e8_1b", "e8_13b_1539", "e81_b6_1573", "e9_20b_1636"]
+  save_every: 200
+  lr_halve_updates: [4000, 8000, 14000]
+  max_decisions_per_update: 131072

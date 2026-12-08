@@ -108,3 +108,70 @@ def test_muon_newton_schulz_and_hybrid_optimizer_and_ema() -> None:
         assert not torch.allclose(ema_w, after)
     # Restored after context manager
     assert torch.allclose(net.encoder.layers[0].linear1.weight.detach(), after)
+
+
+def test_side_split_warm_start_isolation_and_muon() -> None:
+    """Verify v3 US/USSR side_split: exact 2x params, bit-exact warm-start, strict gradient isolation, and Muon."""
+    obs, masks, opp_h = _sample_real_batch(4)
+    # Force a mixed batch: rows 0, 2 -> US (global[61] == 1.0); rows 1, 3 -> USSR (global[61] == 0.0)
+    obs = obs.clone()
+    obs[0, 3724 + 61] = 1.0
+    obs[1, 3724 + 61] = 0.0
+    obs[2, 3724 + 61] = 1.0
+    obs[3, 3724 + 61] = 0.0
+
+    base_cfg = ModelConfig(d_model=64, n_layers=2, n_heads=4, ff_mult=2, side_split=False)
+    split_cfg = ModelConfig(d_model=64, n_layers=2, n_heads=4, ff_mult=2, side_split=True)
+    shared = AlphaStruggleNet(base_cfg).eval()
+    split = AlphaStruggleNet(split_cfg).eval()
+
+    n_shared = sum(p.numel() for p in shared.parameters())
+    n_split = sum(p.numel() for p in split.parameters())
+    assert n_split == 2 * n_shared
+
+    # 1. Warm-start shared -> side_split must produce identical outputs on mixed US+USSR batch
+    expanded = split.load_weights_from_shared(shared.state_dict())
+    assert expanded is True
+    with torch.no_grad():
+        out_shared = shared(obs, action_mask=masks, opp_true_hand=opp_h)
+        out_split = split(obs, action_mask=masks, opp_true_hand=opp_h)
+    assert torch.allclose(out_shared["logits"], out_split["logits"], atol=1e-5)
+    assert torch.allclose(out_shared["value"], out_split["value"], atol=1e-5)
+
+    # 2. Strict Asymmetric Critic zero-leakage still holds on side_split
+    opp_h_alt = torch.ones_like(opp_h) - opp_h
+    with torch.no_grad():
+        out_a = split(obs, action_mask=masks, opp_true_hand=opp_h)
+        out_b = split(obs, action_mask=masks, opp_true_hand=opp_h_alt)
+    assert torch.equal(out_a["logits"], out_b["logits"])
+
+    # 3. Strict gradient isolation: US-only loss must produce 0 grad on USSR tower (and still touch for DDP)
+    split.train()
+    split.zero_grad()
+    us_only_obs = obs[[0, 2]]
+    us_only_masks = masks[[0, 2]]
+    out_us = split(us_only_obs, action_mask=us_only_masks, opp_true_hand=opp_h[[0, 2]])
+    loss_us = out_us["logits"].masked_fill(us_only_masks == 0, 0.0).mean() + out_us["value_scalar"].mean()
+    loss_us.backward()
+    us_grad_norm = sum(
+        p.grad.abs().sum().item()
+        for n, p in split.named_parameters()
+        if not n.startswith("ussr_net.") and p.grad is not None
+    )
+    ussr_grad_norm = sum(
+        p.grad.abs().sum().item()
+        for p in split.ussr_net.parameters()
+        if p.grad is not None
+    )
+    assert us_grad_norm > 0.0
+    assert ussr_grad_norm == 0.0
+    # Every USSR param must still have a (zero) grad tensor for DDP allreduce safety
+    assert all(p.grad is not None for p in split.ussr_net.parameters())
+
+    # 4. Muon + AdamW cleanly covers 100% of trainable params across BOTH US & USSR towers
+    opt = HybridMuonAdam(split, adam_lr=1e-3, muon_lr=1e-3, use_muon=True)
+    assert opt.muon_param_count + opt.adam_param_count == n_split
+    opt.zero_grad()
+    out_mix = split(obs, action_mask=masks, opp_true_hand=opp_h)
+    (out_mix["logits"].masked_fill(masks == 0, 0.0).mean() + out_mix["value"].pow(2).mean()).backward()
+    opt.step()

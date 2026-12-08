@@ -22,7 +22,7 @@ Architecture mirrors AlphaDefect (arXiv:2611.31076v2):
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn as nn
@@ -50,6 +50,7 @@ from .features import (
     CARD_FEAT_DIM,
     COUNTRY_CONSEQ_DIM,
     GLOBAL_FEAT_DIM,
+    GLOBAL_SLICE,
     MAX_ATTENDED_CARDS,
     NUM_CARD_POOLS,
     POOLED_CARD_SLOTS,
@@ -135,6 +136,8 @@ class ModelConfig:
     use_opp_hand_aux: bool = True
     # Optional AlphaDefect-style recycling (second encoder pass fed first-pass policy stats)
     recycle: bool = False
+    # Dedicated US vs USSR parameter towers (E9-style side split: 2x specialized capacity, 1x FLOPs/decision)
+    side_split: bool = False
 
 
 class _CandidateScorer(nn.Module):
@@ -331,6 +334,33 @@ class AlphaStruggleNet(nn.Module):
         if self.cfg.use_opp_hand_aux:
             self.opp_hand_head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, NUM_CARDS))
 
+        # Optional dedicated USSR twin tower (`self` handles US rows, `self.ussr_net` handles USSR rows)
+        if self.cfg.side_split:
+            ussr_cfg = replace(self.cfg, side_split=False)
+            self.ussr_net: AlphaStruggleNet | None = AlphaStruggleNet(ussr_cfg, tables=tables)
+            # Clone US initial weights so step-0 US and USSR are identical functions
+            us_sd = {k: v for k, v in self.state_dict().items() if not k.startswith("ussr_net.")}
+            self.ussr_net.load_state_dict(us_sd, strict=True)
+        else:
+            self.ussr_net = None
+
+    def load_weights_from_shared(self, state_dict: dict[str, torch.Tensor]) -> bool:
+        """Load either a matching state_dict or expand a shared (`side_split=False`) checkpoint into both US & USSR towers.
+
+        Returns True if a shared checkpoint was expanded into both side towers, False for direct strict load.
+        """
+        if self.ussr_net is not None and not any(k.startswith("ussr_net.") for k in state_dict):
+            missing, unexpected = self.load_state_dict(state_dict, strict=False)
+            bad_missing = [k for k in missing if not k.startswith("ussr_net.")]
+            if bad_missing or unexpected:
+                raise RuntimeError(
+                    f"Shared->side_split warm-start key mismatch: missing={bad_missing}, unexpected={unexpected}"
+                )
+            self.ussr_net.load_state_dict(state_dict, strict=True)
+            return True
+        self.load_state_dict(state_dict, strict=True)
+        return False
+
     def _encode_public(
         self,
         obs: torch.Tensor,
@@ -503,29 +533,13 @@ class AlphaStruggleNet(nn.Module):
             priv = priv * keep
         return priv
 
-    def forward(
+    def _forward_single(
         self,
         obs: torch.Tensor,
         action_mask: torch.Tensor | None = None,
         opp_true_hand: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Forward pass.
-
-        Args:
-            obs: `(B, >=3824)` float32 public observation.
-            action_mask: `(B, >=220)` uint8/bool legal mask (optional, used to prioritize legal cards
-                into attention and mask policy logits).
-            opp_true_hand: `(B, 110)` uint8/float32 privileged opponent hand for Critic ONLY.
-                Must be `None` at inference/evaluation/search.
-
-        Returns dict with:
-            logits: `(B, 220)` masked policy logits (if mask given) or raw logits
-            value: `(B,)` scalar value estimate (canonicalized to current deciding player in [-1, 1])
-            value_scalar: `(B,)` raw regression value head output
-            value_hl_logits: `(B, hl_bins)` if `use_hl_gauss`
-            opp_hand_logits: `(B, 110)` if `use_opp_hand_aux`
-            is_macro: `(B,)` bool macro vs micro decision indicator
-        """
+        """Single-tower forward pass (used directly when `side_split=False` or on a single side's rows)."""
         base_mask = action_mask[:, :BASE_ACTION_SIZE] if action_mask is not None else None
         enc = self._encode_public(obs, base_mask)
         logits = self._score_candidates(enc)
@@ -596,6 +610,54 @@ class AlphaStruggleNet(nn.Module):
             out["opp_hand_logits"] = self.opp_hand_head(g)
 
         return out
+
+    def forward(
+        self,
+        obs: torch.Tensor,
+        action_mask: torch.Tensor | None = None,
+        opp_true_hand: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Forward pass.
+
+        When `cfg.side_split=True`, automatically routes US rows (`obs[:, 3785] > 0.5`) through `self`
+        and USSR rows (`obs[:, 3785] <= 0.5`) through `self.ussr_net` at 1.0x FLOPs per decision.
+        """
+        if self.ussr_net is None:
+            return self._forward_single(obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
+
+        is_us = obs[:, GLOBAL_SLICE.start + 61] > 0.5
+        i_us = torch.nonzero(is_us, as_tuple=False).squeeze(-1)
+        i_ussr = torch.nonzero(~is_us, as_tuple=False).squeeze(-1)
+
+        if i_ussr.numel() == 0:
+            out = self._forward_single(obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
+            if self.training:
+                zero_touch = sum(p.sum() for p in self.ussr_net.parameters()) * 0.0
+                out["value_scalar"] = out["value_scalar"] + zero_touch
+            return out
+
+        if i_us.numel() == 0:
+            out = self.ussr_net._forward_single(obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
+            if self.training:
+                zero_touch = sum(
+                    p.sum() for n, p in self.named_parameters() if not n.startswith("ussr_net.")
+                ) * 0.0
+                out["value_scalar"] = out["value_scalar"] + zero_touch
+            return out
+
+        m_us = action_mask.index_select(0, i_us) if action_mask is not None else None
+        m_ussr = action_mask.index_select(0, i_ussr) if action_mask is not None else None
+        p_us = opp_true_hand.index_select(0, i_us) if opp_true_hand is not None else None
+        p_ussr = opp_true_hand.index_select(0, i_ussr) if opp_true_hand is not None else None
+
+        out_us = self._forward_single(obs.index_select(0, i_us), action_mask=m_us, opp_true_hand=p_us)
+        out_ussr = self.ussr_net._forward_single(obs.index_select(0, i_ussr), action_mask=m_ussr, opp_true_hand=p_ussr)
+
+        order = torch.argsort(torch.cat([i_us, i_ussr], dim=0))
+        return {
+            k: torch.cat([out_us[k], out_ussr[k]], dim=0).index_select(0, order)
+            for k in out_us
+        }
 
     @torch.no_grad()
     def act(

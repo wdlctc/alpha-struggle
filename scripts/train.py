@@ -133,16 +133,21 @@ def main() -> None:
         if is_main:
             print(f"[train] Resumed from {args.resume} at update={learner.update_count}")
     elif args.init_weights:
-        payload = learner.load_checkpoint(args.init_weights, load_optimizer=False, load_ema=True, restore_counters=False)
-        # Start active weights from the source checkpoint's EMA if present (stronger warm-start)
-        if "ema" in payload:
-            learner.ema.copy_to(learner.raw_model)
+        payload = torch.load(args.init_weights, map_location=device, weights_only=False)
+        src_sd = dict(payload["model"])
+        # Prefer EMA shadow weights for a cleaner warm-start
+        if "ema" in payload and payload["ema"].get("shadow"):
+            for k, v in payload["ema"]["shadow"].items():
+                if k in src_sd:
+                    src_sd[k] = v.to(device=src_sd[k].device, dtype=src_sd[k].dtype)
+        expanded = learner.raw_model.load_weights_from_shared(src_sd)
         # Re-init fresh EMA shadow from these warm-started weights
         learner.ema = type(learner.ema)(learner.raw_model, decay=ppo_cfg.ema_decay, warmup_steps=ppo_cfg.ema_warmup_steps)
         if is_main:
             src_u = payload.get("update_count", "?")
             src_d = payload.get("total_decisions", 0)
-            print(f"[train] Warm-started weights from {args.init_weights} (src update={src_u}, src decisions={src_d:,})")
+            note = " [expanded shared -> US+USSR side_split towers]" if expanded else ""
+            print(f"[train] Warm-started weights from {args.init_weights} (src update={src_u}, src decisions={src_d:,}){note}")
 
     practice_pool = (
         SavedStatePracticePool(capacity_per_category=practice_capacity, seed=seed + rank)
