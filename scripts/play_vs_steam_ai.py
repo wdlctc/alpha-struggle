@@ -1403,7 +1403,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             if d_fast is not None:
                 last_hud["defcon"] = d_fast
         hud = last_hud
-        _sync_live_hud_scalars(engine_url, hud, shadow)
+        if not has_center_card_preview(frame):
+            _sync_live_hud_scalars(engine_url, hud, shadow)
 
         # 0b. Ensure PLAYER HAND tab is selected — EXCEPT when Star Wars* (#85) or SALT Negotiations* (#43)
         # intentionally opened the DISCARD tab to select a card from the Discard Pile!
@@ -1512,6 +1513,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 shadow["decision_player"] == "US"
                 and shadow["decision_type"] in ("SELECT_PLAY_MODE", "SELECT_OP_MODE", "CHOOSE_TIMING_BRANCH", "CONFIRM_DONE")
             ):
+                if has_center_card_preview(frame):
+                    print(f"[vs_ai] Closing zoomed card preview before banner '{opt_hit[0]}' -> (0.500, 0.450)", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": f"Close Preview Before {opt_hit[0]}"})
+                    time.sleep(0.50)
+                    f_new = _capture_raw(hud_url)
+                    if f_new is not None:
+                        frame = f_new
                 print(f"[vs_ai] Right-bottom action banner '{opt_hit[0]}' -> clicking {opt_hit[1]}", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": opt_hit[1][0], "ny": opt_hit[1][1], "label": f"Banner {opt_hit[0]}"})
                 waits = 0
@@ -1618,7 +1626,23 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
                     shadow = _req(f"{engine_url}/summary")
             fx, fy = find_floating_event_card_xy(frame)
+            _skip_floating_for_done = False
             if shadow["decision_player"] == "US" and shadow["decision_type"] == "CONFIRM_DONE":
+                _skip_floating_for_done = True
+            elif (
+                shadow["decision_player"] == "US"
+                and shadow["decision_type"] in ("SELECT_PLAY_MODE", "SELECT_OP_MODE", "CHOOSE_TIMING_BRANCH")
+                and shadow.get("allow_early_stop")
+            ):
+                # e.g. Junta with zero USSR influence in CA/SA: shadow is SELECT_OP_MODE with allow_early_stop=True,
+                # and model chooses CONFIRM_DONE (Pass) -> do NOT click the floating card (which just opens a zoomed preview)!
+                try:
+                    _p_check = _req(f"{engine_url}/propose")
+                    if _p_check.get("ui_intent") == "confirm_done":
+                        _skip_floating_for_done = True
+                except Exception:
+                    pass
+            if _skip_floating_for_done:
                 # Model explicitly chose to Pass/Done on the optional floating Ops (e.g. Junta) -> fall through to Section 5 confirm_done!
                 pass
             elif (
@@ -1652,17 +1676,21 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             and shadow["decision_type"] not in ("SELECT_PLAY_MODE", "SELECT_OP_MODE")
         ):
             if (_has_glowing_right_circle(frame) or has_modal_confirm_circle(frame)) and not any(k in top_flat for k in ("playyouraction", "selectacard", "headline")):
-                if has_center_card_preview(frame):
-                    # A zoomed center card preview physically obscures the underlying modal's title/body text
-                    # (e.g. Independent Reds* hiding "REALIGNMENT IN JORDAN") -> uncover it BEFORE classifying!
+                center_items = ocr_roi(perceptor, frame, [0.12, 0.14, 0.90, 0.72])
+                m_kind = classify_playdek_modal([t for t, _, _ in center_items])
+                if m_kind is None and has_center_card_preview(frame):
+                    # A zoomed center card preview physically obscures an unclassified underlying modal's title/body text
+                    # (e.g. Independent Reds* hiding "REALIGNMENT IN JORDAN") -> uncover it BEFORE re-classifying!
+                    # Note: if `m_kind` is already classified (e.g. 'scoring_result' whose bright center panel mimics a card
+                    # preview), do NOT click center (0.500, 0.450) in a loop!
                     print("[vs_ai] Uncovering center card preview hiding modal confirm circle -> clicking center (0.500, 0.450)", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Uncover Hidden Modal"})
                     time.sleep(0.50)
                     f_unc = _capture_raw(hud_url)
                     if f_unc is not None:
                         frame = f_unc
-                center_items = ocr_roi(perceptor, frame, [0.12, 0.14, 0.90, 0.72])
-                m_kind = classify_playdek_modal([t for t, _, _ in center_items])
+                        center_items = ocr_roi(perceptor, frame, [0.12, 0.14, 0.90, 0.72])
+                        m_kind = classify_playdek_modal([t for t, _, _ in center_items])
                 if m_kind == "view_hand":
                     # Remember revealed opponent cards (e.g. CIA Created* / Lone Gunman / Aldrich Ames)!
                     rev_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.08, 0.20, 0.92, 0.72])])
@@ -1671,7 +1699,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": rev_ids, "mark_known": True})
                         print(f"[vs_ai] Remembered USSR revealed hand ({len(rev_ids)} cards, mark_known=True): {[c['name'] for c in rev_cards if c['card_id'] != 6]}", flush=True)
                 if m_kind in ("view_hand", "defcon_change", "turn_summary", "generic_summary", "scoring_result", "coup_result", "war_result", "realign_result", "space_result", "olympic_result", "summit_result", "trap_result"):
-                    if has_center_card_preview(frame):
+                    if m_kind != "scoring_result" and has_center_card_preview(frame):
                         print(f"[vs_ai] Clearing center card preview covering modal '{m_kind}' -> clicking center (0.500, 0.450)", flush=True)
                         _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": f"Uncover {m_kind}"})
                         time.sleep(0.5)
@@ -2811,6 +2839,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             continue
 
         if intent == "confirm_done":
+            if has_center_card_preview(frame):
+                print("[vs_ai] Closing zoomed card preview before Confirm Done -> (0.500, 0.450)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Confirm Done"})
+                time.sleep(0.50)
+                f_new = _capture_raw(hud_url)
+                if f_new is not None:
+                    frame = f_new
             done_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
             done_hit = next(
                 (cxy for t, _, cxy in done_items if any(k in t.lower() for k in ("done", "decline", "skip", "pass", "cancel", "continue"))),
