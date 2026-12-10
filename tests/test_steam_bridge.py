@@ -543,6 +543,42 @@ def test_ussr_gamelog_event_vs_influence_classification():
     assert classify(["Turn1,USSRAR4", "Vietnam Revolts", "Place Influence(2Ops):", "USSR+1inThailand[0][2]"]) == "influence"
 
 
+def test_olympic_card_prose_vs_choice_buttons_and_turn_cleanup_hud_guard(monkeypatch):
+    from alpha_struggle.steam_bridge.playdek_ui import has_olympic_choice_buttons, match_event_choice_button
+    import scripts.play_vs_steam_ai as pvs
+
+    # 1. Zoomed Olympic Games card preview text ("must participate or boycott.") MUST NOT trigger choice modal or match buttons!
+    card_prose = [
+        ("OLYMPIC GAMES", 0.99, [0.50, 0.35]),
+        ("This player sponsors the Olympics. Opponent", 0.96, [0.50, 0.45]),
+        ("must participate or boycott.", 0.95, [0.4995, 0.4906]),
+    ]
+    assert has_olympic_choice_buttons(card_prose) is False
+    assert match_event_choice_button(card_prose, "olympic_boycott") is None
+    assert match_event_choice_button(card_prose, "olympic_participate") is None
+
+    # 2. Genuine Playdek Olympic Games choice dialog with separate Participate / Boycott buttons MUST trigger and match!
+    dialog_items = [
+        ("Participate in Olympic Games?", 0.98, [0.50, 0.32]),
+        ("Participate", 0.99, [0.355, 0.580]),
+        ("Boycott", 0.99, [0.645, 0.580]),
+    ]
+    assert has_olympic_choice_buttons(dialog_items) is True
+    assert match_event_choice_button(dialog_items, "olympic_participate") == ("Participate", [0.355, 0.580])
+    assert match_event_choice_button(dialog_items, "olympic_boycott") == ("Boycott", [0.645, 0.580])
+
+    # 3. _sync_live_hud_scalars MUST skip while shadow awaits TURN_CLEANUP die (prevents DEFCON 2->3->4->3 double bump)
+    called = []
+    monkeypatch.setattr(pvs, "_req", lambda url, body=None, method="POST": called.append((url, body)) or {"changed": {}})
+    pvs._sync_live_hud_scalars(
+        "http://127.0.0.1:8771",
+        {"vp": 11, "defcon": 3},
+        {"decision_player": "US", "vp": 11, "defcon": 2, "waiting_for_die": {"roll_type": "TURN_CLEANUP", "actor": "NONE"}},
+    )
+    assert called == []
+
+
+
 
 
 

@@ -44,6 +44,7 @@ from alpha_struggle.steam_bridge.playdek_ui import (
     get_event_candidate_countries,
     has_center_card_preview,
     has_modal_confirm_circle,
+    has_olympic_choice_buttons,
     is_map_influence_prompt,
     is_player_hand_tab_active,
     match_event_choice_button,
@@ -209,7 +210,7 @@ def _sync_live_hud_scalars(engine_url: str, hud: dict[str, Any], shadow: dict[st
     global _PENDING_DEFCON_JUMP, _PENDING_VP_JUMP
     # Never prematurely sync VP/DEFCON while shadow awaits USSR's card replay (HEADLINE or ACTION_ROUND):
     # otherwise cards like Duck and Cover / Nuclear Test Ban / Scoring get double-counted when replayed!
-    if shadow.get("decision_player") == "USSR":
+    if shadow.get("decision_player") == "USSR" or (shadow.get("waiting_for_die") or {}).get("roll_type") == "TURN_CLEANUP":
         _PENDING_DEFCON_JUMP = None
         _PENDING_VP_JUMP = None
         return
@@ -1383,6 +1384,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
     last_board_sync_key: tuple[int, int] | None = None
     effect_icon_cache: dict[str, int] = {}
     last_effect_sigs: list[str] = []
+    last_ussr_floating_cid: tuple[int, int, int] | None = None  # (turn, ar, card_id)
 
     while steps < max_steps:
         loop_idx += 1
@@ -1573,15 +1575,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 # First verify it is NOT an interactive US choice dialog (e.g. Olympic Games Participate/Boycott,
                 # Summit DEFCON, Chernobyl Region, Wargames) before dismissing! Never click (0.645, 0.580) which
                 # sits directly on the second choice button ('Boycott')!
-                c_probe_flat = re.sub(
-                    r"[^a-z]",
-                    "",
-                    " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.18, 0.18, 0.85, 0.68])),
-                )
-                if ("participate" in c_probe_flat and "boycott" in c_probe_flat) or any(
+                c_probe_items = ocr_roi(perceptor, frame, [0.18, 0.18, 0.85, 0.68])
+                c_probe_flat = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in c_probe_items))
+                is_olympic_dialog = has_olympic_choice_buttons(c_probe_items)
+                if is_olympic_dialog or any(
                     k in c_probe_flat for k in ("selectaregion", "improvedefcon", "degradedefcon", "endthegame")
                 ):
-                    ev_hint = 20 if ("participate" in c_probe_flat and "boycott" in c_probe_flat) else (94 if "selectaregion" in c_probe_flat else None)
+                    ev_hint = 20 if is_olympic_dialog else (94 if "selectaregion" in c_probe_flat else None)
                     print(
                         f"[vs_ai] Interactive US choice modal detected during wait (hint=#{ev_hint}) -> handing off to model!",
                         flush=True,
@@ -1600,6 +1600,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if waits >= 8 and waits % 8 == 0:
                     fc_wait = read_floating_event_card(perceptor, frame)
                     if fc_wait is not None:
+                        last_ussr_floating_cid = (int(shadow["turn"]), int(shadow["ar"]), int(fc_wait[0]))
                         fx_w, fy_w = find_floating_event_card_xy(frame)
                         print(
                             f"[vs_ai] Still waiting ({waits}x) with floating card #{fc_wait[0]} ({fc_wait[1]}) -> clicking ({fx_w:.3f}, {fy_w:.3f})",
@@ -1870,6 +1871,20 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     time.sleep(0.9)
                     continue
 
+                if modal_card_id is None:
+                    # Fallback to Playdek's floating card dock (e.g. Che #107 Coup modal omits card title!)
+                    fc_mod = read_floating_event_card(perceptor, frame)
+                    if fc_mod is not None and int(fc_mod[0]) not in us_hand_ids:
+                        modal_card_id = int(fc_mod[0])
+                        last_ussr_floating_cid = (int(shadow["turn"]), int(shadow["ar"]), modal_card_id)
+                    elif (
+                        last_ussr_floating_cid is not None
+                        and last_ussr_floating_cid[0] == int(shadow["turn"])
+                        and last_ussr_floating_cid[1] == int(shadow["ar"])
+                        and last_ussr_floating_cid[2] not in us_hand_ids
+                    ):
+                        modal_card_id = int(last_ussr_floating_cid[2])
+
                 print(
                     f"[vs_ai] Observed USSR modal '{modal_kind}': card=#{modal_card_id}, country=#{modal_country_id}, die={modal_die}/{modal_opp_die}",
                     flush=True,
@@ -1966,7 +1981,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=94):
                     waits = 0
                     continue
-            if any(k in modal_low for k in ("participate", "boycott")):
+            if has_olympic_choice_buttons(modal_items):
                 if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=20):
                     waits = 0
                     continue
@@ -2001,7 +2016,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             last_hud = hud
             _sync_live_hud_scalars(engine_url, hud, shadow)
             m_top_ar = re.search(r"ar\s*(\d+)", top_txt)
-            live_turn = int(hud["turn"]) if hud.get("turn") else int(shadow["turn"])
+            # Guard against single-frame Top-HUD turn OCR jumps (e.g. "04" -> "7") when querying bottom Game Log
+            sh_turn = int(shadow["turn"])
+            hud_turn = int(hud["turn"]) if hud.get("turn") else sh_turn
+            live_turn = hud_turn if abs(hud_turn - sh_turn) <= 1 else sh_turn
             if hud.get("ar") is not None:
                 live_ar = int(hud["ar"])
             elif m_top_ar is not None:
@@ -2303,6 +2321,16 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
 
         # Auto-sync US hand at start of any new turn
         if int(shadow.get("synced_turns", {}).get("US", 0)) < turn:
+            # If a zoomed card preview is open (e.g. clicking a Headline card right before Playdek finished
+            # entering Headline popped it out of the hand tray into center preview!), close it first so
+            # the card returns to the hand tray before scanning!
+            if has_center_card_preview(frame) and not is_trap_modal:
+                print("[vs_ai] Closing zoomed card preview before scanning US hand -> (0.500, 0.450)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Hand Scan"})
+                time.sleep(0.45)
+                f_unzoom = _capture_raw(hud_url)
+                if f_unzoom is not None:
+                    frame = f_unzoom
             raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
             clean_cards = _dedup_cards(raw_cards)
             dealt_ids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
@@ -2385,6 +2413,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 waits += 1
                 time.sleep(0.5)
                 continue
+            # During SETUP (especially transitioning from 7 Western Europe -> +2 US handicap), wait until
+            # Playdek explicitly shows "Place ... Influence" so click #8 (e.g. Iran) is never dropped during transition!
+            if prop.get("phase") == "SETUP" and not is_map_influence_prompt(top_txt) and waits < 10:
+                waits += 1
+                time.sleep(0.35)
+                continue
             burst = 0
             cam_dy = detect_camera_dy(frame)
             last_pan_dir: str | None = None
@@ -2424,12 +2458,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 cur_rem = int(sh_now.get("remaining_steps", 0))
                 if sh_now.get("waiting_for_die") or sh_now.get("is_terminal") or sh_now["decision_player"] != "US":
                     break
-                # Pause between Setup sub-phases (7 Western Europe -> Commit -> +2 US handicap)
+                # Pause cleanly between Setup sub-phases (7 Western Europe -> +2 US handicap transition)
                 if sh_now.get("phase") == "SETUP" and cur_rem > prev_rem:
+                    time.sleep(0.55)
                     break
                 prev_rem = cur_rem
                 prop = _req(f"{engine_url}/propose_action")["proposal"]
-                time.sleep(0.14 if int(prop.get("resolving_card_id", 0) if prop else 0) else 0.10)
+                time.sleep(0.20 if sh_now.get("phase") == "SETUP" else (0.14 if int(prop.get("resolving_card_id", 0) if prop else 0) else 0.10))
             if last_pan_dir is not None:
                 time.sleep(0.25)
                 _restore_map_pan(hud_url, last_pan_dir)
@@ -2500,6 +2535,16 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         print(f"[vs_ai] Timed out waiting for US card prompt (top='{top_txt}'). Stopping.", flush=True)
                         break
                     continue
+            # If a zoomed card preview is open (e.g. clicking a Headline card right before Playdek finished
+            # entering Headline popped it out of the hand tray into center preview!), close it first so
+            # the card returns to the hand tray before scanning!
+            if has_center_card_preview(frame) and not is_trap_modal:
+                print("[vs_ai] Closing zoomed card preview before scanning US hand -> (0.500, 0.450)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Hand Scan"})
+                time.sleep(0.45)
+                f_unzoom = _capture_raw(hud_url)
+                if f_unzoom is not None:
+                    frame = f_unzoom
             raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
             clean_cards = _dedup_cards(raw_cards)
             visible_ids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
@@ -2686,7 +2731,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Confirm Headline Modal"})
                         time.sleep(1.0)
                     else:
-                        print("[vs_ai] Headline confirm button did not appear -> NOT committing shadow Headline; retrying cleanly", flush=True)
+                        if f_hl is not None and has_center_card_preview(f_hl):
+                            print("[vs_ai] Headline card zoomed instead of opening menu -> closing preview (0.500, 0.450) & retrying", flush=True)
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Zoomed Headline Preview"})
+                            time.sleep(0.45)
+                        else:
+                            print("[vs_ai] Headline confirm button did not appear -> NOT committing shadow Headline; retrying cleanly", flush=True)
                         waits += 1
                         time.sleep(0.6)
                 continue

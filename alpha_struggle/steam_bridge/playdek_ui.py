@@ -619,6 +619,25 @@ def classify_playdek_modal(modal_lines: list[str]) -> str | None:
     return None
 
 
+def has_olympic_choice_buttons(items: list[tuple[str, float, list[float]]]) -> bool:
+    """Return True ONLY when Playdek shows separate short Participate & Boycott choice buttons
+    (never on the Olympic Games zoomed card preview whose description reads 'must participate or boycott.').
+    """
+    has_part = False
+    has_boyc = False
+    for text, _sc, cxy in items:
+        if float(cxy[1]) < 0.34:
+            continue
+        tflat = re.sub(r"[^a-z]", "", text.lower())
+        if not tflat or len(tflat) > 20:
+            continue
+        if "participate" in tflat and "boycott" not in tflat:
+            has_part = True
+        elif "boycott" in tflat and "participate" not in tflat:
+            has_boyc = True
+    return has_part and has_boyc
+
+
 def match_event_choice_button(
     items: list[tuple[str, float, list[float]]],
     semantic_key: str,
@@ -668,7 +687,8 @@ def match_event_choice_button(
         return None
 
     wanted = branch_patterns.get(semantic_key, ())
-    # Prefer exact/short button labels and skip header questions (e.g. "Participate in Olympic Games?")
+    # Prefer exact/short button labels and skip header questions / card body prose
+    # (e.g. "Participate in Olympic Games?" or "must participate or boycott.")
     candidates: list[tuple[int, int, str, list[float]]] = []
     for kw in wanted:
         kw_flat = kw.replace(" ", "")
@@ -678,6 +698,9 @@ def match_event_choice_button(
                 continue
             tl = t_strip.lower()
             tflat = re.sub(r"[^a-z0-9]", "", tl)
+            if semantic_key in ("olympic_participate", "olympic_boycott"):
+                if ("participate" in tflat and "boycott" in tflat) or len(tflat) > 20 or float(cxy[1]) < 0.34:
+                    continue
             if tflat == kw_flat or tl == kw:
                 candidates.append((0, len(tflat), text, cxy))
             elif kw in tl or kw_flat in tflat:
