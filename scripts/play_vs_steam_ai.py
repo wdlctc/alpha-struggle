@@ -1383,9 +1383,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         # 0b. Ensure PLAYER HAND tab is selected — EXCEPT when Star Wars* (#85) or SALT Negotiations* (#43)
         # intentionally opened the DISCARD tab to select a card from the Discard Pile!
         top_probe_items = ocr_roi(perceptor, frame, [0.24, 0.06, 0.76, 0.13])
-        top_probe_flat = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in top_probe_items))
+        top_probe_txt = " ".join(t.lower() for t, _, _ in top_probe_items)
+        top_probe_flat = re.sub(r"[^a-z]", "", top_probe_txt)
         fl_ev = read_floating_event_card(perceptor, frame) if (not is_player_hand_tab_active(frame) or has_center_card_preview(frame)) else None
-        is_discard_pile_pick = (
+        is_discard_pile_pick = (not is_map_influence_prompt(top_probe_txt)) and (
             any(k in top_probe_flat for k in ("discardpile", "fromthediscard", "eventcardfrom", "selectaneventcard"))
             or (int(shadow.get("resolving_card_id") or 0) in (43, 85) and shadow.get("decision_type") == "SELECT_CARD")
             or (fl_ev is not None and int(fl_ev[0]) in (43, 85))
@@ -1603,6 +1604,15 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             and shadow["decision_type"] not in ("SELECT_PLAY_MODE", "SELECT_OP_MODE")
         ):
             if (_has_glowing_right_circle(frame) or has_modal_confirm_circle(frame)) and not any(k in top_flat for k in ("playyouraction", "selectacard", "headline")):
+                if has_center_card_preview(frame):
+                    # A zoomed center card preview physically obscures the underlying modal's title/body text
+                    # (e.g. Independent Reds* hiding "REALIGNMENT IN JORDAN") -> uncover it BEFORE classifying!
+                    print("[vs_ai] Uncovering center card preview hiding modal confirm circle -> clicking center (0.500, 0.450)", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Uncover Hidden Modal"})
+                    time.sleep(0.50)
+                    f_unc = _capture_raw(hud_url)
+                    if f_unc is not None:
+                        frame = f_unc
                 center_items = ocr_roi(perceptor, frame, [0.12, 0.14, 0.90, 0.72])
                 m_kind = classify_playdek_modal([t for t, _, _ in center_items])
                 if m_kind == "view_hand":
