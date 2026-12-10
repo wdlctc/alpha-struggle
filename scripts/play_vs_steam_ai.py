@@ -1511,6 +1511,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
 
         if ("waiting" in top_txt or "waitingforopponent" in top_flat or "resolving" in top_txt) and not _has_glowing_right_circle(frame):
             waits += 1
+            is_us_choice_wait = False
             if waits >= 3 and waits % 3 == 0 and has_center_card_preview(frame):
                 # First verify it is NOT an interactive US choice dialog (e.g. Olympic Games Participate/Boycott,
                 # Summit DEFCON, Chernobyl Region, Wargames) before dismissing! Never click (0.645, 0.580) which
@@ -1530,33 +1531,35 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     )
                     if shadow["decision_player"] == "USSR":
                         _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=ev_hint)
+                    shadow = _req(f"{engine_url}/summary")
                     waits = 0
-                    # Fall through to Section 5 so the model executes the choice cleanly
+                    is_us_choice_wait = True
                 else:
                     print("[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Card Preview"})
                     time.sleep(0.85)
                     continue
-            if waits >= 8 and waits % 8 == 0:
-                fc_wait = read_floating_event_card(perceptor, frame)
-                if fc_wait is not None:
-                    fx_w, fy_w = find_floating_event_card_xy(frame)
-                    print(
-                        f"[vs_ai] Still waiting ({waits}x) with floating card #{fc_wait[0]} ({fc_wait[1]}) -> clicking ({fx_w:.3f}, {fy_w:.3f})",
-                        flush=True,
-                    )
-                    _req(f"{hud_url}/api/click_norm", {"nx": fx_w, "ny": fy_w, "label": f"Advance Floating {fc_wait[1]}"})
+            if not is_us_choice_wait:
+                if waits >= 8 and waits % 8 == 0:
+                    fc_wait = read_floating_event_card(perceptor, frame)
+                    if fc_wait is not None:
+                        fx_w, fy_w = find_floating_event_card_xy(frame)
+                        print(
+                            f"[vs_ai] Still waiting ({waits}x) with floating card #{fc_wait[0]} ({fc_wait[1]}) -> clicking ({fx_w:.3f}, {fy_w:.3f})",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": fx_w, "ny": fy_w, "label": f"Advance Floating {fc_wait[1]}"})
+                        time.sleep(0.85)
+                        continue
+                if waits >= 12 and waits % 12 == 0:
+                    print(f"[vs_ai] Still waiting ({waits}x) on '{top_txt}' -> clicking neutral (0.500, 0.450) to advance popup", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Advance Waiting Popup"})
                     time.sleep(0.85)
                     continue
-            if waits >= 12 and waits % 12 == 0:
-                print(f"[vs_ai] Still waiting ({waits}x) on '{top_txt}' -> clicking neutral (0.500, 0.450) to advance popup", flush=True)
-                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Advance Waiting Popup"})
-                time.sleep(0.85)
+                if waits == 1 or waits % 8 == 0:
+                    print(f"[vs_ai] Waiting on Steam ('{top_txt}')...", flush=True)
+                time.sleep(0.75)
                 continue
-            if waits == 1 or waits % 8 == 0:
-                print(f"[vs_ai] Waiting on Steam ('{top_txt}')...", flush=True)
-            time.sleep(0.75)
-            continue
 
         if "commit" in top_txt:
             print("[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)", flush=True)
