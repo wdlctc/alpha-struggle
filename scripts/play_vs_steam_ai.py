@@ -1512,11 +1512,31 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         if ("waiting" in top_txt or "waitingforopponent" in top_flat or "resolving" in top_txt) and not _has_glowing_right_circle(frame):
             waits += 1
             if waits >= 3 and waits % 3 == 0 and has_center_card_preview(frame):
-                tx, ty = (0.645, 0.580) if (waits // 3) % 2 == 0 else (0.500, 0.450)
-                print(f"[vs_ai] Dismissing opponent card preview -> clicking ({tx:.3f}, {ty:.3f})", flush=True)
-                _req(f"{hud_url}/api/click_norm", {"nx": tx, "ny": ty, "label": "Dismiss Card Preview"})
-                time.sleep(0.85)
-                continue
+                # First verify it is NOT an interactive US choice dialog (e.g. Olympic Games Participate/Boycott,
+                # Summit DEFCON, Chernobyl Region, Wargames) before dismissing! Never click (0.645, 0.580) which
+                # sits directly on the second choice button ('Boycott')!
+                c_probe_flat = re.sub(
+                    r"[^a-z]",
+                    "",
+                    " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.18, 0.18, 0.85, 0.68])),
+                )
+                if ("participate" in c_probe_flat and "boycott" in c_probe_flat) or any(
+                    k in c_probe_flat for k in ("selectaregion", "improvedefcon", "degradedefcon", "endthegame")
+                ):
+                    ev_hint = 20 if ("participate" in c_probe_flat and "boycott" in c_probe_flat) else (94 if "selectaregion" in c_probe_flat else None)
+                    print(
+                        f"[vs_ai] Interactive US choice modal detected during wait (hint=#{ev_hint}) -> handing off to model!",
+                        flush=True,
+                    )
+                    if shadow["decision_player"] == "USSR":
+                        _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=ev_hint)
+                    waits = 0
+                    # Fall through to Section 5 so the model executes the choice cleanly
+                else:
+                    print("[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Card Preview"})
+                    time.sleep(0.85)
+                    continue
             if waits >= 8 and waits % 8 == 0:
                 fc_wait = read_floating_event_card(perceptor, frame)
                 if fc_wait is not None:
