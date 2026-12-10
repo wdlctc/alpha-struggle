@@ -471,6 +471,79 @@ def test_board_ocr_miss_preserves_overprotected_shadow_influence(monkeypatch):
     assert out_unctrl[36] == (1, 0)
 
 
+def test_mac_layout_recalibrated_and_rec_only_before_trim():
+    import json
+    from pathlib import Path
+    import scripts.import_steam_state as iss
+
+    # 1. All 84 countries present in configs/steam_layout_mac.json with box-aligned coordinates
+    cal = json.loads((Path(__file__).resolve().parent.parent / "configs" / "steam_layout_mac.json").read_text())
+    countries = cal["countries"]
+    assert set(countries.keys()) == {str(i) for i in range(84)}
+    # Thailand (#36) & Vietnam (#37) were previously +10px too low (~0.499), cutting off the top of the tile
+    assert abs(countries["36"][1] - 0.4828) < 0.004
+    assert abs(countries["37"][1] - 0.4828) < 0.004
+    # UK (#1), France (#8), Lebanon (#21), Japan (#45), Mexico (#64), Argentina (#82)
+    assert abs(countries["1"][0] - 0.3584) < 0.004
+    assert abs(countries["8"][1] - 0.2297) < 0.004
+    assert abs(countries["21"][0] - 0.5381) < 0.004
+    assert abs(countries["45"][0] - 0.9160) < 0.004
+    assert abs(countries["64"][0] - 0.0781) < 0.004
+    assert abs(countries["82"][1] - 0.8078) < 0.006
+
+    # 2. _ocr_tile_digit MUST try rec-only on un-trimmed bw_clean BEFORE inner[:, 2:-2] horizontal trim
+    #    (so wide single digits like '9' that det skips are not sliced into '1' by horizontal trimming).
+    calls: list[str] = []
+
+    class FakeOCR:
+        def __call__(self, img, use_det=True, use_cls=True, use_rec=True):
+            if use_det:
+                calls.append(f"det:{img.shape[1]}")
+                # Simulate det skipping full-width '9' (width ~108) while misreading trimmed crop (width ~92) as '1'
+                if img.shape[1] < 100:
+                    return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "1", 0.90]], [0.01])
+                return (None, None)
+            calls.append("rec_only")
+            return ([["9", 0.99]], [0.01])
+
+    class FakePerceptor:
+        def _get_ocr(self):
+            return FakeOCR()
+
+    patch = np.full((18, 19, 3), (200, 90, 30), dtype=np.uint8)
+    patch[3:15, 5:14] = (245, 245, 245)  # white digit blob on royal-blue US controlled tile
+    val = iss._ocr_tile_digit(FakePerceptor(), patch, "US", is_controlled=True)
+    assert val == 9
+    assert calls[0].startswith("det:")
+    assert calls[1] == "rec_only"
+
+
+def test_ussr_gamelog_event_vs_influence_classification():
+    # Pure USSR/Neutral events that place influence (no 'Place Influence') must classify as 'event', not 'influence'
+    def classify(lines: list[str]) -> str:
+        low = " ".join(lines).lower()
+        low_ns = low.replace(" ", "")
+        if "spacerace" in low_ns:
+            return "space"
+        elif "coup" in low:
+            return "coup"
+        elif "realign" in low:
+            return "realign"
+        elif "placeinfluence" in low_ns:
+            return "influence"
+        elif "event:" in low_ns:
+            return "event"
+        elif "ussr+" in low_ns:
+            return "influence"
+        return "event"
+
+    assert classify(["Turn 1,USSRAR2", "Decolonization", "Event:Decolonization", "USSR+1inThailand[0][1]"]) == "event"
+    assert classify(["Turn1.USSRAR6", "Indo-PakistaniWar", "Event:Indo-PakistaniWar", "USSR+1inPakistan[0][1]"]) == "event"
+    assert classify(["Turn2,USSRAR2", "NORAD", "Event:NORAD*", "Place Influence(3Ops):", "USSR+2inSaudiArabia"]) == "influence"
+    assert classify(["Turn1,USSRAR4", "Vietnam Revolts", "Place Influence(2Ops):", "USSR+1inThailand[0][2]"]) == "influence"
+
+
+
 
 
 

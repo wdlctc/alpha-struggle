@@ -180,15 +180,10 @@ def _ocr_tile_digit(perceptor: ScreenPerceptor, patch_bgr: np.ndarray, side: str
     bw_clean = _strip_tile_border_bars(bw_raw)
     val = _ocr_bw_digit(ocr, bw_clean)
 
-    # Re-verify >=10 readings (which are almost always residual divider bars '1'+digit) or misses on a tighter horizontal crop
-    if (val is None or val >= 10) and inner.shape[1] > 6:
-        trim = inner[:, 2:-2]
-        bw_trim = _strip_tile_border_bars(_tile_to_bw(trim, side, is_controlled))
-        val_trim = _ocr_bw_digit(ocr, bw_trim)
-        if val_trim is not None and (val is None or (val >= 10 and val_trim < 10)):
-            return val_trim
-
-    # Tight glyph rec-only fallback (bypasses text-line detector which frequently skips isolated single digits)
+    # Tight glyph rec-only fallback BEFORE horizontal trimming: when `bw_clean` has a complete
+    # single-digit glyph (e.g. '9' on Thailand), RapidOCR's text-line detector can skip it while
+    # rec-only reads it at ~99% confidence; running `inner[:, 2:-2]` first can slice off the left
+    # loop of '9' and misread it as '1'.
     if val is None:
         ys, xs = np.where(bw_clean < 128)
         if len(xs) >= 15:
@@ -221,6 +216,14 @@ def _ocr_tile_digit(perceptor: ScreenPerceptor, patch_bgr: np.ndarray, side: str
             except Exception:
                 pass
 
+    # Re-verify >=10 readings (which are almost always residual divider bars '1'+digit) or remaining misses on a tighter horizontal crop
+    if (val is None or val >= 10) and inner.shape[1] > 6:
+        trim = inner[:, 2:-2]
+        bw_trim = _strip_tile_border_bars(_tile_to_bw(trim, side, is_controlled))
+        val_trim = _ocr_bw_digit(ocr, bw_trim)
+        if val_trim is not None and (val is None or (val >= 10 and val_trim < 10)):
+            return val_trim
+
     # If border stripping over-erased a genuine single-digit glyph (e.g. '6' touching top), fall back to raw bw ONLY if < 10
     if val is None:
         val_raw = _ocr_bw_digit(ocr, bw_raw)
@@ -237,7 +240,7 @@ def _count_detected_tiles(frame: np.ndarray, countries: dict[str, list[float]], 
         ny_adj = ny + dy
         if not (0.01 <= nx <= 0.99 and 0.11 <= ny_adj <= 0.77):
             continue
-        px, py = int(nx * w), int(ny_adj * h)
+        px, py = int(round(nx * w)), int(round(ny_adj * h))
         u_pres, _ = _detect_influence_tile(frame[max(0, py - 3) : min(h, py + 15), max(0, px - 19) : max(1, px)], "US")
         r_pres, _ = _detect_influence_tile(frame[max(0, py - 3) : min(h, py + 15), max(0, px) : min(w, px + 19)], "USSR")
         if u_pres or r_pres:
@@ -273,7 +276,7 @@ def read_board_countries_from_frame(
         if not (0.01 <= nx <= 0.99 and 0.11 <= ny_adj <= 0.77):
             continue
         stab = int(COUNTRIES_BY_ID.get(cid, {}).get("stability", 1))
-        px, py = int(nx * w), int(ny_adj * h)
+        px, py = int(round(nx * w)), int(round(ny_adj * h))
         # Left half = US influence tile; right half = USSR influence tile
         us_patch = frame[max(0, py - 3) : min(h, py + 15), max(0, px - 19) : max(1, px)]
         ussr_patch = frame[max(0, py - 3) : min(h, py + 15), max(0, px) : min(w, px + 19)]
@@ -417,7 +420,7 @@ def import_live_steam_state(
     hud = read_top_hud(perceptor, frame)
     cc = read_china_card_and_hand_counts(perceptor, frame)
     board = read_board_countries_from_frame(perceptor, frame, countries_xy, existing_board=existing_board or None)
-    raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.81, 0.94, 0.95])]
+    raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
     clean_cards = _dedup_cards(raw_cards)
     us_hand = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
 

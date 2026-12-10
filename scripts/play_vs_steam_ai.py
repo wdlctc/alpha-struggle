@@ -343,13 +343,18 @@ def _sync_ussr_from_gamelog_lines(
     # 2. Select Play Mode / Op Mode AND Timing Branch (e.g. USSR plays US-event Containment* / Independent Reds* for Ops -> EVENT_FIRST or OPS_FIRST!)
     mode = modal_mode
     if mode is None:
-        if "space race" in low or "spacerace" in low.replace(" ", ""):
+        low_ns = low.replace(" ", "")
+        if "spacerace" in low_ns:
             mode = "space"
         elif "coup" in low:
             mode = "coup"
         elif "realign" in low:
             mode = "realign"
-        elif "place influence" in low or "placeinfluence" in low.replace(" ", "") or "ussr +" in low or "ussr+" in low.replace(" ", ""):
+        elif "placeinfluence" in low_ns:
+            mode = "influence"
+        elif "event:" in low_ns:
+            mode = "event"
+        elif "ussr+" in low_ns:
             mode = "influence"
         else:
             mode = "event"
@@ -1339,7 +1344,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
 
     countries: dict[str, list[float]] = _load_countries_profile(hud_url, profile_path)
 
-    print(f"[vs_ai] Connected to HUD={hud_url} Engine={engine_url} — playing US (1573 Elo) vs Steam AI (USSR)!", flush=True)
+    try:
+        _init_meta = _req(f"{engine_url}/summary")
+        _model_tag = str(_init_meta.get("model_label") or "AlphaStruggle")
+    except Exception:
+        _model_tag = "AlphaStruggle"
+    print(f"[vs_ai] Connected to HUD={hud_url} Engine={engine_url} — playing US ({_model_tag}) vs Steam AI (USSR)!", flush=True)
     steps = 0
     waits = 0
     loop_idx = 0
@@ -2241,7 +2251,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
 
         # Auto-sync US hand at start of any new turn
         if int(shadow.get("synced_turns", {}).get("US", 0)) < turn:
-            raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.81, 0.94, 0.95])]
+            raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
             clean_cards = _dedup_cards(raw_cards)
             dealt_ids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
             if len(dealt_ids) >= 6:
@@ -2438,7 +2448,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         print(f"[vs_ai] Timed out waiting for US card prompt (top='{top_txt}'). Stopping.", flush=True)
                         break
                     continue
-            raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.81, 0.94, 0.95])]
+            raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
             clean_cards = _dedup_cards(raw_cards)
             visible_ids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
             # During Turn-start HEADLINE, wait for the card-dealing animation to finish (>= 6 cards visible)
@@ -2746,7 +2756,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         m = re.search(r"SelectCard #(\d+)", str(rec.get("action_name", "")))
                         if m and rec.get("side") == "US":
                             cid_need = int(m.group(1))
-                            raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.81, 0.94, 0.95])]
+                            raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
                             hit = next((c for c in _dedup_cards(raw_cards) if int(c["card_id"]) == cid_need), None)
                             if hit is not None:
                                 cx, cy = float(hit["click_norm"][0]), min(float(hit["click_norm"][1]), 0.888)
