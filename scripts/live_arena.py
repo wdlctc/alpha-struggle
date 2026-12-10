@@ -93,6 +93,7 @@ class ArenaController:
         self.alpha_meta = {
             "update": int(payload.get("update_count", 0)),
             "decisions": int(payload.get("total_decisions", 0)),
+            "version": "v3 Side-Split" if mcfg.side_split else "v2",
         }
 
         self._ladder_cache: dict[str, DeepStruggleLadderOpponent] = {}
@@ -121,9 +122,10 @@ class ArenaController:
         self._thread.start()
 
     def available_agents(self) -> list[dict[str, str]]:
+        ver = self.alpha_meta.get("version", "v2")
         agents = [
-            {"id": "alpha_v2", "label": f"AlphaStruggle v2 (u={self.alpha_meta['update']}, Greedy)"},
-            {"id": "alpha_v2_mcts", "label": f"AlphaStruggle v2 (IS-MCTS 16 sims)"},
+            {"id": "alpha_v2", "label": f"AlphaStruggle {ver} (u={self.alpha_meta['update']}, Greedy)"},
+            {"id": "alpha_v2_mcts", "label": f"AlphaStruggle {ver} (IS-MCTS 16 sims)"},
             {"id": "heuristic", "label": "HeuristicBot (Rule)"},
             {"id": "strategic", "label": "StrategicBot (Rule)"},
         ]
