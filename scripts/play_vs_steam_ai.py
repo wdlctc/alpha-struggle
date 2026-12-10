@@ -848,6 +848,12 @@ def _align_shadow_to_us_event(
 
     # 3b. ACTION_ROUND: identify USSR's played card from floating card dock or bottom Game Log tab, then play EVENT_FIRST into shadow!
     if phase == "ACTION_ROUND" and shadow.get("decision_player") == "USSR":
+        # Guard: if Steam's top HUD is STILL on US's own active AR (e.g. a leftover Op click from US's own card
+        # like Marshall Plan), NEVER misread US's floating card as USSR playing that same card on the next AR!
+        if hud.get("active_side") == "US" or (
+            hud.get("ar") is not None and int(hud["ar"]) < int(shadow.get("ar", 1))
+        ):
+            return False
         ev_cid = ev_cid_hint
         if ev_cid is None:
             ev_info = read_floating_event_card(perceptor, frame)
@@ -868,6 +874,15 @@ def _align_shadow_to_us_event(
                             break
                     break
         if ev_cid is None or ev_cid in us_hand_ids:
+            return False
+        # Never attribute a card that US literally just played in recent history to USSR!
+        cur_turn_num = int(shadow.get("turn", 1))
+        if any(
+            rec.get("side") == "US"
+            and int(rec.get("turn", -1)) == cur_turn_num
+            and f"SelectCard #{ev_cid}" in str(rec.get("action_name", ""))
+            for rec in (shadow.get("history") or [])[-12:]
+        ):
             return False
 
         sh_now = _req(f"{engine_url}/summary")
@@ -2311,6 +2326,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             burst = 0
             cam_dy = detect_camera_dy(frame)
             last_pan_dir: str | None = None
+            last_clicked_cid: str | None = None
             prev_rem = int(shadow.get("remaining_steps", 0))
             while (
                 prop is not None
@@ -2320,6 +2336,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 and steps < max_steps
             ):
                 cid = str(int(prop["target_country_id"]))
+                if last_clicked_cid == cid:
+                    # Avoid Unity/macOS coalescing rapid consecutive clicks on the SAME country into a single click!
+                    time.sleep(0.22)
                 nx, ny = countries[cid]
                 cam_dy, p_dir = _pan_map_for_country(hud_url, ny, cam_dy)
                 if p_dir is not None:
@@ -2333,7 +2352,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 for _ in range(n_clicks):
                     _req(f"{hud_url}/api/click_norm", {"nx": nx, "ny": ny_adj, "label": prop["target_country_name"]})
                     if n_clicks > 1:
-                        time.sleep(0.10)
+                        time.sleep(0.22)
+                last_clicked_cid = cid
                 _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
                 steps += 1
                 burst += 1
@@ -2347,7 +2367,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     break
                 prev_rem = cur_rem
                 prop = _req(f"{engine_url}/propose_action")["proposal"]
-                time.sleep(0.14 if int(prop.get("resolving_card_id", 0) if prop else 0) else 0.06)
+                time.sleep(0.14 if int(prop.get("resolving_card_id", 0) if prop else 0) else 0.10)
             if last_pan_dir is not None:
                 time.sleep(0.25)
                 _restore_map_pan(hud_url, last_pan_dir)
