@@ -342,6 +342,34 @@ class ShadowEngineBridge:
         self.history = list(payload.get("history", []))
         return {"ok": True, "path": str(inp), "summary": self.summary()}
 
+    def sync_board_countries(
+        self,
+        countries_map: dict[str, Any],
+        china_card_holder: str | None = None,
+        china_card_playable: bool | None = None,
+    ) -> dict[str, Any]:
+        """Overwrite all observed country influence counts in place WITHOUT resetting deck/flags/Space/MilOps."""
+        ts = _get_ts()
+        cur = self.state.to_save_dict()
+        us_arr = cur.get("us_influence") or [0] * 84
+        ussr_arr = cur.get("ussr_influence") or [0] * 84
+        changed = 0
+        for cid_k, pair in (countries_map or {}).items():
+            cid = int(cid_k)
+            if 0 <= cid < 84 and isinstance(pair, (list, tuple)) and len(pair) == 2:
+                u_new = max(0, int(pair[0]))
+                r_new = max(0, int(pair[1]))
+                if int(us_arr[cid]) != u_new or int(ussr_arr[cid]) != r_new:
+                    self.state.set_country(cid, u_new, r_new)
+                    changed += 1
+        if china_card_holder is not None:
+            self.state.china_card_holder = ts.Player.US if str(china_card_holder).upper() == "US" else ts.Player.USSR
+        if china_card_playable is not None:
+            self.state.china_card_playable = 1 if bool(china_card_playable) else 0
+        if changed:
+            self._autosave()
+        return {"ok": True, "changed_countries": changed}
+
     def import_board_state(self, data: dict[str, Any]) -> dict[str, Any]:
         """Construct a live mid-game ts_engine.GameState directly from observed Steam board state.
 
@@ -368,41 +396,111 @@ class ShadowEngineBridge:
                 if st.get_card_location(cid) == ts.CardLocation.UNAVAILABLE:
                     st.set_card_location(cid, ts.CardLocation.DRAW_DECK)
 
+        # Optionally preserve prior turn-local & permanent state (Space Track, permanent EffectBits,
+        # discard/removed piles, same-turn MilOps/Space attempts, and existing 84 countries when a
+        # darkening modal like Quagmire hides the map so OCR sees <8 countries!).
+        prev_st = getattr(self, "state", None)
+        preserve_any = bool(data.get("preserve_existing", True)) and prev_st is not None and int(prev_st.turn) <= turn
+        preserve_prev = preserve_any and int(prev_st.turn) == turn
+
         # Apply all observed country influence values {cid: [us_inf, ussr_inf]}
         countries_map = data.get("countries") or {}
-        for cid_k, pair in countries_map.items():
-            cid = int(cid_k)
-            if 0 <= cid < 84 and isinstance(pair, (list, tuple)) and len(pair) == 2:
-                st.set_country(cid, max(0, int(pair[0])), max(0, int(pair[1])))
+        pop_in_payload = sum(
+            1
+            for pair in countries_map.values()
+            if isinstance(pair, (list, tuple)) and len(pair) == 2 and (int(pair[0]) > 0 or int(pair[1]) > 0)
+        )
+        if pop_in_payload >= 8:
+            for cid_k, pair in countries_map.items():
+                cid = int(cid_k)
+                if 0 <= cid < 84 and isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    st.set_country(cid, max(0, int(pair[0])), max(0, int(pair[1])))
+        elif prev_st is not None:
+            prev_d = prev_st.to_save_dict()
+            prev_us = prev_d.get("us_influence") or []
+            prev_ussr = prev_d.get("ussr_influence") or []
+            for cid in range(min(84, len(prev_us), len(prev_ussr))):
+                st.set_country(cid, max(0, int(prev_us[cid])), max(0, int(prev_ussr[cid])))
+        else:
+            for cid_k, pair in countries_map.items():
+                cid = int(cid_k)
+                if 0 <= cid < 84 and isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    st.set_country(cid, max(0, int(pair[0])), max(0, int(pair[1])))
 
-        # Apply scalars
+        # Apply scalars (Space Track persists across turns; MilOps persists within the same turn)
         st.turn = turn
         st.action_round = ar
         st.current_phase = phase_enum
         st.phasing_player = player_enum
+        # Natural ACTION_ROUND states always have headline_stage == 3 (DONE); leaving it 0 corrupts obs features!
+        st.headline_stage = 3 if phase_str == "ACTION_ROUND" else 0
         st.victory_points = max(-19, min(19, int(data.get("vp", 0))))
         st.defcon = max(2, min(5, int(data.get("defcon", 5))))
-        st.us_mil_ops = max(0, min(5, int(data.get("us_mil_ops", 0))))
-        st.ussr_mil_ops = max(0, min(5, int(data.get("ussr_mil_ops", 0))))
-        st.us_space_track = max(0, min(8, int(data.get("us_space", 0))))
-        st.ussr_space_track = max(0, min(8, int(data.get("ussr_space", 0))))
+        st.us_mil_ops = max(0, min(5, int(data["us_mil_ops"]) if "us_mil_ops" in data and data["us_mil_ops"] is not None else (int(prev_st.us_mil_ops) if preserve_prev else 0)))
+        st.ussr_mil_ops = max(0, min(5, int(data["ussr_mil_ops"]) if "ussr_mil_ops" in data and data["ussr_mil_ops"] is not None else (int(prev_st.ussr_mil_ops) if preserve_prev else 0)))
+        st.us_space_track = max(0, min(8, int(data["us_space"]) if "us_space" in data and data["us_space"] is not None else (int(prev_st.us_space_track) if preserve_any else 0)))
+        st.ussr_space_track = max(0, min(8, int(data["ussr_space"]) if "ussr_space" in data and data["ussr_space"] is not None else (int(prev_st.ussr_space_track) if preserve_any else 0)))
 
         cc_holder = str(data.get("china_card_holder", "USSR")).upper()
         st.china_card_holder = ts.Player.US if cc_holder == "US" else ts.Player.USSR
         st.china_card_playable = 1 if bool(data.get("china_card_playable", True)) else 0
 
-        # Apply persistent effect flags (e.g. MARSHALL_PLAN_PLAYED, NATO_CANCELED_FRANCE, PURGE_US_ACTIVE)
-        st.persistent_effects = 0
+        # Apply persistent effect flags (keep all flags within same turn; across turn boundary keep permanent flags & clear turn-local ones)
+        if preserve_prev and not data.get("flags"):
+            st.persistent_effects = int(prev_st.persistent_effects)
+        elif preserve_any and not data.get("flags"):
+            st.persistent_effects = int(prev_st.persistent_effects)
+            eb = ts.EffectBits
+            for turn_local_name in (
+                "CONTAINMENT_ACTIVE",
+                "VIETNAM_REVOLTS_ACTIVE",
+                "NUCLEAR_SUBS_ACTIVE",
+                "SALT_ACTIVE",
+                "BREZHNEV_DOCTRINE_ACTIVE",
+                "U2_INCIDENT_ACTIVE",
+                "NORTH_SEA_OIL_ACTIVE",
+                "IRAN_CONTRA_ACTIVE",
+                "CHERNOBYL_ACTIVE",
+                "YURI_AND_SAMANTHA_ACTIVE",
+                "PURGE_US_ACTIVE",
+                "PURGE_USSR_ACTIVE",
+                "SPACE_US_ATTEMPT_1",
+                "SPACE_US_ATTEMPT_2",
+                "SPACE_USSR_ATTEMPT_1",
+                "SPACE_USSR_ATTEMPT_2",
+                "CMC_ACTIVE_US",
+                "CMC_ACTIVE_USSR",
+                "DEATH_SQUADS_US",
+                "DEATH_SQUADS_USSR",
+            ):
+                bit = getattr(eb, turn_local_name, None)
+                if bit is not None and st.has_flag(bit):
+                    st.clear_flag(bit)
+        else:
+            st.persistent_effects = 0
         for fname in data.get("flags", []):
             bit = getattr(ts.EffectBits, str(fname), None)
             if bit is not None:
                 st.set_flag(int(bit))
 
-        # Apply discard & removed piles
-        for cid in data.get("discard_pile", []):
+        # Apply discard & removed piles (preserve prior discard/removed history on re-import so Star Wars / SALT / deck tracking stay accurate!)
+        explicit_discard = data.get("discard_pile")
+        explicit_removed = data.get("removed_pile")
+        obs_us_set = {int(c) for c in (data.get("us_hand") or []) if int(c) != 6}
+        if preserve_any and not explicit_discard and not explicit_removed:
+            for cid in range(1, 111):
+                if cid == 6 or cid in obs_us_set:
+                    continue
+                prev_loc = prev_st.get_card_location(cid)
+                if prev_loc == ts.CardLocation.REMOVED_FROM_GAME:
+                    st.set_card_location(cid, ts.CardLocation.REMOVED_FROM_GAME)
+                elif prev_loc == ts.CardLocation.DISCARD_PILE:
+                    # Only preserve discard if we didn't cross a deck-reshuffle turn with previously discarded cards re-entering US hand
+                    st.set_card_location(cid, ts.CardLocation.DISCARD_PILE)
+        for cid in explicit_discard or []:
             if 1 <= int(cid) <= 110 and int(cid) != 6:
                 st.set_card_location(int(cid), ts.CardLocation.DISCARD_PILE)
-        for cid in data.get("removed_pile", []):
+        for cid in explicit_removed or []:
             if 1 <= int(cid) <= 110 and int(cid) != 6:
                 st.set_card_location(int(cid), ts.CardLocation.REMOVED_FROM_GAME)
 
@@ -848,6 +946,134 @@ class ShadowEngineBridge:
             self._autosave()
         return {"ok": True, "changed": changed, "vp": int(st.victory_points), "defcon": int(st.defcon)}
 
+    # Unambiguous mapping from Twilight Struggle card_id -> tuple of ts_engine.EffectBits attribute names
+    _CARD_ID_TO_EFFECT_FLAGS: dict[int, tuple[str, ...]] = {
+        9: ("VIETNAM_REVOLTS_ACTIVE",),
+        16: ("WARSAW_PACT_PLAYED",),
+        17: ("NATO_CANCELED_FRANCE",),
+        21: ("NATO_ACTIVE",),
+        23: ("MARSHALL_PLAN_PLAYED",),
+        25: ("CONTAINMENT_ACTIVE",),
+        27: ("US_JAPAN_PACT_ACTIVE",),
+        35: ("FORMOSAN_RESOLUTION_ACTIVE",),
+        41: ("NUCLEAR_SUBS_ACTIVE",),
+        42: ("QUAGMIRE_ACTIVE",),
+        43: ("SALT_ACTIVE",),
+        44: ("BEAR_TRAP_ACTIVE",),
+        50: ("WE_WILL_BURY_YOU_PENDING",),
+        51: ("BREZHNEV_DOCTRINE_ACTIVE",),
+        55: ("WILLY_BRANDT_PLAYED", "NATO_CANCELED_WEST_GERMANY"),
+        59: ("FLOWER_POWER_ACTIVE",),
+        60: ("U2_INCIDENT_ACTIVE",),
+        65: ("CAMP_DAVID_PLAYED",),
+        68: ("JOHN_PAUL_II_PLAYED",),
+        73: ("SHUTTLE_DIPLOMACY_ACTIVE",),
+        82: ("IRANIAN_HOSTAGE_CRISIS_PLAY",),
+        83: ("IRON_LADY_PLAYED",),
+        86: ("NORTH_SEA_OIL_ACTIVE", "NORTH_SEA_OIL_PLAYED"),
+        87: ("THE_REFORMER_PLAYED",),
+        93: ("IRAN_CONTRA_ACTIVE",),
+        94: ("CHERNOBYL_ACTIVE",),
+        96: ("TEAR_DOWN_THIS_WALL_PLAYED",),
+        97: ("EVIL_EMPIRE_PLAYED",),
+        98: ("ALDRICH_AMES_ACTIVE",),
+        106: ("NORAD_ACTIVE",),
+        109: ("YURI_AND_SAMANTHA_ACTIVE",),
+        110: ("AWACS_PLAYED",),
+    }
+
+    # Turn-long / removable effect flags that should be cleared when their icon disappears from Steam's active tray
+    _CLEARABLE_ICON_FLAGS: tuple[str, ...] = (
+        "CONTAINMENT_ACTIVE",
+        "VIETNAM_REVOLTS_ACTIVE",
+        "FORMOSAN_RESOLUTION_ACTIVE",
+        "NUCLEAR_SUBS_ACTIVE",
+        "QUAGMIRE_ACTIVE",
+        "SALT_ACTIVE",
+        "BEAR_TRAP_ACTIVE",
+        "WE_WILL_BURY_YOU_PENDING",
+        "BREZHNEV_DOCTRINE_ACTIVE",
+        "FLOWER_POWER_ACTIVE",
+        "U2_INCIDENT_ACTIVE",
+        "SHUTTLE_DIPLOMACY_ACTIVE",
+        "NORTH_SEA_OIL_ACTIVE",
+        "IRAN_CONTRA_ACTIVE",
+        "CHERNOBYL_ACTIVE",
+        "ALDRICH_AMES_ACTIVE",
+        "YURI_AND_SAMANTHA_ACTIVE",
+    )
+
+    def sync_active_effects(
+        self,
+        active_card_ids: list[int],
+        purge_us: bool | None = None,
+        purge_ussr: bool | None = None,
+        clear_missing: bool = True,
+    ) -> dict[str, Any]:
+        """Synchronize live Steam active-effect icons directly into ts_engine EffectBits."""
+        ts = _get_ts()
+        st = self.state
+        eb = ts.EffectBits
+        wanted_flags: set[str] = set()
+        for cid in active_card_ids:
+            for fname in self._CARD_ID_TO_EFFECT_FLAGS.get(int(cid), ()):
+                wanted_flags.add(fname)
+
+        added: list[str] = []
+        cleared: list[str] = []
+
+        for fname in sorted(wanted_flags):
+            bit = getattr(eb, fname, None)
+            if bit is not None and not st.has_flag(bit):
+                st.set_flag(bit)
+                added.append(fname)
+
+        if purge_us is not None:
+            bit = getattr(eb, "PURGE_US_ACTIVE", None)
+            if bit is not None:
+                if purge_us and not st.has_flag(bit):
+                    st.set_flag(bit)
+                    added.append("PURGE_US_ACTIVE")
+                elif not purge_us and st.has_flag(bit):
+                    st.clear_flag(bit)
+                    cleared.append("PURGE_US_ACTIVE")
+        if purge_ussr is not None:
+            bit = getattr(eb, "PURGE_USSR_ACTIVE", None)
+            if bit is not None:
+                if purge_ussr and not st.has_flag(bit):
+                    st.set_flag(bit)
+                    added.append("PURGE_USSR_ACTIVE")
+                elif not purge_ussr and st.has_flag(bit):
+                    st.clear_flag(bit)
+                    cleared.append("PURGE_USSR_ACTIVE")
+
+        if clear_missing:
+            for fname in self._CLEARABLE_ICON_FLAGS:
+                if fname not in wanted_flags:
+                    bit = getattr(eb, fname, None)
+                    if bit is not None and st.has_flag(bit):
+                        st.clear_flag(bit)
+                        cleared.append(fname)
+            if 31 not in {int(c) for c in active_card_ids}:
+                for fname in ("PURGE_US_ACTIVE", "PURGE_USSR_ACTIVE"):
+                    bit = getattr(eb, fname, None)
+                    if bit is not None and st.has_flag(bit):
+                        st.clear_flag(bit)
+                        cleared.append(fname)
+
+        if added or cleared:
+            self._autosave()
+
+        active_now = [
+            fname
+            for fname in sorted(
+                {f for fs in self._CARD_ID_TO_EFFECT_FLAGS.values() for f in fs}
+                | {"PURGE_US_ACTIVE", "PURGE_USSR_ACTIVE", "CMC_ACTIVE_US", "CMC_ACTIVE_USSR", "DEATH_SQUADS_US", "DEATH_SQUADS_USSR"}
+            )
+            if getattr(eb, fname, None) is not None and st.has_flag(getattr(eb, fname))
+        ]
+        return {"ok": True, "added": added, "cleared": cleared, "active_effects": active_now}
+
     def summary(self) -> dict[str, Any]:
         ts = _get_ts()
         st = self.state
@@ -855,6 +1081,23 @@ class ShadowEngineBridge:
         is_term = bool(ts.Engine.is_terminal(st))
         rcid = int(ctx.resolving_card)
         pcid = int(ctx.pending_op_card)
+        eb = ts.EffectBits
+        active_effects = [
+            fname
+            for fname in sorted(
+                {f for fs in self._CARD_ID_TO_EFFECT_FLAGS.values() for f in fs}
+                | {"PURGE_US_ACTIVE", "PURGE_USSR_ACTIVE", "CMC_ACTIVE_US", "CMC_ACTIVE_USSR", "DEATH_SQUADS_US", "DEATH_SQUADS_USSR"}
+            )
+            if getattr(eb, fname, None) is not None and st.has_flag(getattr(eb, fname))
+        ]
+        cur_d = st.to_save_dict()
+        us_arr = cur_d.get("us_influence") or []
+        ussr_arr = cur_d.get("ussr_influence") or []
+        non_zero_countries = {
+            str(cid): [int(us_arr[cid]), int(ussr_arr[cid])]
+            for cid in range(min(84, len(us_arr), len(ussr_arr)))
+            if int(us_arr[cid]) > 0 or int(ussr_arr[cid]) > 0
+        }
         return {
             "model_update": self.model_update,
             "model_label": self.model_label,
@@ -880,6 +1123,8 @@ class ShadowEngineBridge:
             "ussr_mil_ops": int(st.ussr_mil_ops),
             "us_space": int(st.us_space_track),
             "ussr_space": int(st.ussr_space_track),
+            "active_effects": active_effects,
+            "countries": non_zero_countries,
             "us_hand": [{"id": c, "name": CARDS_BY_ID[c]["name"]} for c in self.get_hand_ids("US")],
             "ussr_hand": [{"id": c, "name": CARDS_BY_ID[c]["name"]} for c in self.get_hand_ids("USSR")],
             "synced_turns": dict(self.synced_turns),

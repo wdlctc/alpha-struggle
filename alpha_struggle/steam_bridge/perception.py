@@ -168,8 +168,8 @@ def parse_die_rolls_from_text(lines: list[str], needs_two_dice: bool = False) ->
             needs_human_assist=True,
         )
 
-    # Single die roll (Coup / Space / War / Trap) — also handles Playdek Game Log "SUCCESS:1[+4-2x2=1]"
-    m_gl = re.search(r"(?:success|fail(?:ed|ure)?)\s*:\s*([1-6])(?:\s*\[|\b)", low)
+    # Single die roll (Coup / Space / War / Trap) — also handles Playdek Game Log "SUCCESS:1[+4-2x2=1]" and "Dieroll:1--Success!"
+    m_gl = re.search(r"(?:success|fail(?:ed|ure)?|defeat|victory)\s*:\s*([1-6])(?:\s*[\[\(]|\b)", low)
     if m_gl:
         return DieRollReading(
             roller_die=int(m_gl.group(1)),
@@ -178,8 +178,8 @@ def parse_die_rolls_from_text(lines: list[str], needs_two_dice: bool = False) ->
             raw_text=joined,
             needs_human_assist=False,
         )
-    # Negative lookahead (?!\s*-) prevents matching rules like "Roll 1-3"
-    rolls = [int(m) for m in re.findall(r"(?:roll(?:s|ed)?\s*(?:a\s*)?|die\s*[:=]?\s*|result\s*[:=]?\s*)([1-6])(?!\s*[-–])\b", low)]
+    # Negative lookahead (?!\s*[-–]\s*\d) prevents matching range rules like "Roll 1-3" while allowing "Dieroll:1--Success!"
+    rolls = [int(m) for m in re.findall(r"(?:roll(?:s|ed)?\s*[:=]?\s*(?:a\s*)?|die\s*[:=]?\s*|result\s*[:=]?\s*)([1-6])(?!\s*[-–]\s*\d)\b", low)]
     if rolls:
         return DieRollReading(
             roller_die=rolls[-1],

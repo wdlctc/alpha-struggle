@@ -116,7 +116,18 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
         # Right half (cx >= split_x): Turn digits (top) & AR / Headline label (bottom)
         else:
             if cy < 0.055:
-                m_t = re.search(r"\b(\d{1,2})\b", t_clean)
+                t_norm = (
+                    t_clean.replace("O", "0")
+                    .replace("o", "0")
+                    .replace("Q", "0")
+                    .replace("D", "0")
+                    .replace("I", "1")
+                    .replace("l", "1")
+                    .replace("|", "1")
+                    .replace("g", "9")
+                    .replace("q", "9")
+                )
+                m_t = re.search(r"\b(\d{1,2})\b", t_norm)
                 if m_t:
                     tv = int(m_t.group(1))
                     if 1 <= tv <= 10:
@@ -133,6 +144,38 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                 elif "us" in tflat:
                     active_side = "US"
 
+    # Dedicated high-contrast Turn-digit fallback when the wide strip missed or misread bold "09"/"10"
+    if turn_val is None or turn_val == 1:
+        t_x0 = _scale_center_x(0.492, w, h)
+        t_x1 = _scale_center_x(0.556, w, h)
+        t_crop = frame[int(0.006 * h) : int(0.052 * h), int(t_x0 * w) : int(t_x1 * w)]
+        if t_crop.size > 0:
+            up_t = cv2.resize(t_crop, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+            gray_t = cv2.cvtColor(up_t, cv2.COLOR_BGR2GRAY)
+            _, bw_t = cv2.threshold(gray_t, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            pad_t = cv2.copyMakeBorder(bw_t, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+            ocr_fn = perceptor._get_ocr()
+            t_res, _ = ocr_fn(cv2.cvtColor(pad_t, cv2.COLOR_GRAY2BGR))
+            if t_res:
+                for item in t_res:
+                    t_norm = (
+                        str(item[1])
+                        .strip()
+                        .replace("O", "0")
+                        .replace("o", "0")
+                        .replace("Q", "0")
+                        .replace("I", "1")
+                        .replace("l", "1")
+                        .replace("g", "9")
+                        .replace("q", "9")
+                    )
+                    m_t2 = re.search(r"(\d{1,2})", t_norm)
+                    if m_t2:
+                        tv2 = int(m_t2.group(1))
+                        if 1 <= tv2 <= 10 and (turn_val is None or tv2 > 1):
+                            turn_val = tv2
+                            break
+
     # Re-apply vp_sign if US/USSR text box came after digit box
     if vp_val is None and vp_sign != 0:
         for text, _sc, cxy in hud_boxes:
@@ -143,6 +186,33 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                     if 0 <= v <= 20:
                         vp_val = 0 if v == 0 else vp_sign * v
                         break
+
+    # Dedicated high-contrast VP-digit fallback when wide strip dropped leading '1' (e.g. bold "14" -> "4")
+    if vp_sign != 0 and (vp_val is None or abs(vp_val) < 10):
+        vp_d_crop = frame[int(0.006 * h) : int(0.052 * h), int(vp_x0 * w) : int(vp_x1 * w)]
+        if vp_d_crop.size > 0:
+            up_v = cv2.resize(vp_d_crop, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+            gray_v = cv2.cvtColor(up_v, cv2.COLOR_BGR2GRAY)
+            _, bw_v = cv2.threshold(gray_v, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            pad_v = cv2.copyMakeBorder(bw_v, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+            ocr_fn_v = perceptor._get_ocr()
+            v_res, _ = ocr_fn_v(cv2.cvtColor(pad_v, cv2.COLOR_GRAY2BGR))
+            if v_res:
+                for item in v_res:
+                    v_norm = (
+                        str(item[1])
+                        .strip()
+                        .replace("O", "0")
+                        .replace("o", "0")
+                        .replace("I", "1")
+                        .replace("l", "1")
+                    )
+                    m_v2 = re.search(r"(\d{1,2})", v_norm)
+                    if m_v2:
+                        vv2 = int(m_v2.group(1))
+                        if 0 <= vv2 <= 20 and (vp_val is None or (vv2 >= 10 and vv2 % 10 == abs(vp_val))):
+                            vp_val = 0 if vv2 == 0 else vp_sign * vv2
+                            break
 
     return {
         "vp": vp_val,
@@ -170,12 +240,15 @@ def detect_camera_dy(frame: np.ndarray, reference_eu_flag_y: float | None = None
     eu_x0 = _scale_center_x(0.255, w, h)
     eu_x1 = _scale_center_x(0.320, w, h)
     y0_px = int(0.10 * h)
-    y1_px = int(0.33 * h)
+    y1_px = int(0.37 * h)
     strip = frame[y0_px:y1_px, int(eu_x0 * w) : int(eu_x1 * w)]
     if strip.size == 0:
         return 0.0
+    # Darkened modal overlays suppress map contrast and corrupt Europe-banner vertical tracking
+    if float(cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY).mean()) < 58.0:
+        return 0.0
     hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
-    sat_row = (hsv[:, :, 1] > 100).mean(axis=1)
+    sat_row = ((hsv[:, :, 1] > 100) & (hsv[:, :, 2] > 75)).mean(axis=1)
     k_len = max(6, int(round(12 * h / 768.0)))
     kernel = np.ones(k_len, dtype=np.float32) / float(k_len)
     sm = np.convolve(sat_row, kernel, mode="same")
@@ -183,8 +256,8 @@ def detect_camera_dy(frame: np.ndarray, reference_eu_flag_y: float | None = None
         return 0.0
     best_y = (y0_px + int(np.argmax(sm))) / float(h)
     dy = best_y - reference_eu_flag_y
-    # Clamp to plausible Playdek camera scroll range [-0.11, +0.08]
-    if abs(dy) < 0.012 or not (-0.11 <= dy <= 0.08):
+    # Clamp to plausible Playdek camera scroll range [-0.12, +0.13] (covers full top Nordics +0.103 & bottom Argentina -0.083)
+    if abs(dy) < 0.012 or not (-0.12 <= dy <= 0.13):
         return 0.0
     return round(float(dy), 4)
 
@@ -224,11 +297,27 @@ def read_floating_event_card(perceptor: ScreenPerceptor, frame: np.ndarray) -> t
 
 
 def is_map_influence_prompt(top_txt: str) -> bool:
-    """Robustly detect Playdek map influence/country prompts even with RapidOCR typos like 'place7lnfluence' or 'place6moreinfluence'."""
+    """Robustly detect Playdek map influence/country prompts even with RapidOCR typos like 'place7lnfluence' or 'selectcountrytomatchopponentinfluence'."""
     low = top_txt.lower()
+    flat = re.sub(r"[^a-z]", "", low)
     if re.search(r"(?:place|add|remove)\s*\d*\s*(?:more\s*)?[il1]nf", low):
         return True
-    if any(k in low for k in ("remove influence", "removeinfluence", "place influence", "placeinfluence", "more influence", "moreinfluence", "select a country", "select countries", "choose a country")):
+    if any(
+        k in flat
+        for k in (
+            "removeinfluence",
+            "placeinfluence",
+            "addinfluence",
+            "moreinfluence",
+            "matchopponent",
+            "selectcountry",
+            "selectacountry",
+            "selectcountries",
+            "choosecountry",
+            "chooseacountry",
+            "relocate",
+        )
+    ):
         return True
     return False
 
@@ -379,6 +468,10 @@ def has_center_card_preview(frame: np.ndarray) -> bool:
     top_border = frame[int(0.105 * h) : int(0.145 * h), int(0.38 * w) : int(0.62 * w)]
     if top_border.size > 0 and float((cv2.cvtColor(top_border, cv2.COLOR_BGR2GRAY) > 215).mean()) >= 0.70:
         return True
+    # Right-offset discarded/revealed card popups (e.g. Five Year Plan, Terrorism, Grain Sales) sit at [0.58..0.71, 0.45..0.74]
+    right_card = frame[int(0.45 * h) : int(0.74 * h), int(0.58 * w) : int(0.71 * w)]
+    if right_card.size > 0 and float((cv2.cvtColor(right_card, cv2.COLOR_BGR2GRAY) > 200).mean()) >= 0.55:
+        return True
     return False
 
 
@@ -519,7 +612,7 @@ def classify_playdek_modal(modal_lines: list[str]) -> str | None:
         return "trap_result"
     if any(k in flat for k in ("opponentshand", "ussrhand", "ushand", "revealedhand", "soviethand", "americanhand")):
         return "view_hand"
-    if any(k in flat for k in ("militaryoperations", "requiredmilitary", "endofturn", "turnsummary")):
+    if any(k in flat for k in ("militaryoperations", "requiredmilitary", "endofturn", "turnsummary", "turnactiontrack")):
         return "turn_summary"
     if any(k in flat for k in ("resultsummary", "eventcancelled", "eventcanceled", "noeffect")):
         return "generic_summary"
@@ -604,3 +697,111 @@ def match_event_choice_button(
         if 0 <= idx < len(ordered):
             return ordered[idx][0], ordered[idx][2]
     return None
+
+
+def detect_active_effect_icon_slots(frame: np.ndarray) -> list[dict[str, Any]]:
+    """Detect occupied active-effect dashed-border icons beneath the top US/USSR HUD bars (<0.2ms, zero OCR).
+
+    Playdek renders active persistent & turn-long effects (Containment*, Red Scare/Purge,
+    US/Japan Mutual Defense Pact*, Formosan Resolution*, Warsaw Pact*, NATO*, NORAD*,
+    Brezhnev Doctrine*, Vietnam Revolts*, De Gaulle*, Willy Brandt*, Quagmire*, Bear Trap*, etc.)
+    left-to-right at y=0.135, x=0.0165 + i*0.0285 (and optionally right-to-left under the USSR bar).
+    Each slot carries a deterministic perceptual hash (`sig`) so callers only need to click each
+    newly-appeared icon once to identify its exact Card ID.
+    """
+    if frame is None or frame.size == 0:
+        return []
+    h, w = frame.shape[:2]
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    slots: list[dict[str, Any]] = []
+
+    def _scan_row(side: str, row_idx: int, yc: float, start_x: float, step_x: float, max_slots: int) -> None:
+        for i in range(max_slots):
+            xc = start_x + i * step_x
+            x0 = max(0, int((xc - 0.0135) * w))
+            x1 = min(w, int((xc + 0.0135) * w))
+            y0 = max(0, int((yc - 0.022) * h))
+            y1 = min(h, int((yc + 0.022) * h))
+            patch = gray[y0:y1, x0:x1]
+            if patch.shape[0] < 10 or patch.shape[1] < 10:
+                break
+            border = np.concatenate([patch[:2, :].ravel(), patch[-2:, :].ravel(), patch[:, :2].ravel(), patch[:, -2:].ravel()])
+            b_hi = float((border > 175).mean())
+            b_std = float(border.std())
+            inner = patch[3:-3, 3:-3]
+            in_hi = float((inner > 170).mean())
+            in_std = float(inner.std())
+            if row_idx == 0:
+                # Row 0 (permanent rest-of-game effects): dashed white border + bright glyph
+                if b_hi < 0.08 or b_std < 35.0 or in_hi < 0.10:
+                    break
+            else:
+                # Row 1 (turn-long effects like Containment*, Red Scare/Purge, Brezhnev*, North Sea Oil*, Chernobyl*):
+                # solid blue/red bordered square with crisp high-contrast white glyph inside
+                if in_hi < 0.12 or in_std < 48.0:
+                    break
+            small = cv2.resize(inner, (8, 8), interpolation=cv2.INTER_AREA)
+            med = float(np.median(small))
+            bits = (small > med).astype(np.uint8).ravel()
+            sig_int = 0
+            for bit in bits:
+                sig_int = (sig_int << 1) | int(bit)
+            slots.append(
+                {
+                    "side": side,
+                    "row": row_idx,
+                    "slot": i,
+                    "click_xy": [round(xc, 4), round(yc, 4)],
+                    "sig": f"{side}:r{row_idx}:{sig_int:016x}",
+                }
+            )
+
+    # Row 0: permanent / rest-of-game effects (y=0.135); Row 1: turn-long effects (y=0.181)
+    _scan_row("left", 0, 0.135, 0.0165, 0.0285, 12)
+    _scan_row("left", 1, 0.181, 0.0165, 0.0285, 8)
+    _scan_row("right", 0, 0.135, 0.9835, -0.0285, 8)
+    _scan_row("right", 1, 0.181, 0.9835, -0.0285, 6)
+    return slots
+
+
+_VALID_EFFECT_ICON_CARD_IDS: frozenset[int] = frozenset(
+    {
+        9, 16, 17, 21, 23, 25, 27, 31, 35, 40, 41, 42, 43, 44, 50, 51,
+        55, 59, 60, 65, 68, 69, 73, 82, 83, 86, 87, 93, 94, 96, 97, 98,
+        106, 109, 110,
+    }
+)
+
+
+def parse_effect_card_popup(ocr_lines: list[str]) -> int | None:
+    """Parse exact Twilight Struggle active-effect Card ID from a clicked active-effect card popup.
+
+    Restricts matches strictly to valid persistent/turn-long effect cards so map labels ('Middle East')
+    or rules-text mentions ('The China Card') behind/inside the popup are never mis-parsed as effect icons.
+    """
+    from alpha_struggle.steam_bridge.perception import match_card_title
+
+    header_lines = [ln.strip() for ln in ocr_lines[:6] if ln.strip()]
+    numeric_cid: int | None = None
+    for ln in header_lines[:3]:
+        m_num = re.fullmatch(r"\s*#?(\d{1,3})\s*", ln)
+        if m_num:
+            cand = int(m_num.group(1))
+            if cand in _VALID_EFFECT_ICON_CARD_IDS:
+                numeric_cid = cand
+                break
+
+    title_parts = [
+        ln
+        for ln in header_lines
+        if not re.fullmatch(r"#?\d{1,3}", ln)
+        and re.sub(r"[^a-z]", "", ln.lower()) not in ("earlywar", "midwar", "latewar", "optional", "event")
+    ]
+    for cand_txt in ([" ".join(title_parts[:2]), " ".join(title_parts[:3])] + title_parts[:3]):
+        if not cand_txt.strip():
+            continue
+        m = match_card_title(cand_txt, min_score=0.72)
+        if m is not None and int(m[0]) in _VALID_EFFECT_ICON_CARD_IDS:
+            return int(m[0])
+
+    return numeric_cid

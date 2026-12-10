@@ -100,8 +100,25 @@ def classify_playdek_screen(lines: list[str]) -> str:
             "playyouraction",
         )
     )
-    is_card_preview = any(k in flat for k in ("earlywar", "midwar", "latewar")) and any(
-        k in flat for k in ("influence", "opponentevent", "event", "coup", "spacerace")
+    is_card_preview = (
+        any(k in flat for k in ("earlywar", "midwar", "latewar"))
+        and any(k in flat for k in ("influence", "opponentevent", "event", "coup", "spacerace"))
+    ) or any(
+        k in flat
+        for k in (
+            "removefromplayifused",
+            "subtract1fromthedieroll",
+            "koreanwar",
+            "arabisraeliwar",
+            "indopakistaniwar",
+            "iraniraqwar",
+            "brushwar",
+            "northkoreainvades",
+            "olympicgames",
+            "resolvingcard",
+            "gains2vp",
+            "summit",
+        )
     )
     if not has_live_hud and not is_card_preview:
         if any(
@@ -122,12 +139,26 @@ def classify_playdek_screen(lines: list[str]) -> str:
             )
         ):
             return "game_over"
-    # Even if top bar remains visible behind an end-of-game banner, require explicit terminal banner text without card preview
-    if not is_card_preview and any(
-        k in flat for k in ("usvictory", "ussrvictory", "uswins", "ussrwins", "thermonuclearwar", "gameover")
+    # Even if top bar remains visible behind an end-of-game banner, require explicit terminal banner text without card preview or active waiting prompt
+    if (
+        not is_card_preview
+        and "waitingforopponent" not in flat
+        and any(
+            k in flat
+            for k in (
+                "gameresults",
+                "thegamewasendedby",
+                "usvictory",
+                "ussrvictory",
+                "uswins",
+                "ussrwins",
+                "thermonuclearwar",
+                "gameover",
+            )
+        )
     ):
         return "game_over"
-    if has_live_hud:
+    if has_live_hud or is_card_preview:
         return "in_game"
     return "unknown"
 

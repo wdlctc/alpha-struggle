@@ -110,15 +110,20 @@ CAMERA_SUBVIEW_COUNTRIES: dict[int, tuple[tuple[float, float], tuple[float, floa
 
 
 def _has_colored_continue_btn(frame: np.ndarray) -> bool:
-    """Fast ~0.1ms pixel check for Playdek's bright red/blue Continue button at [0.86..0.98, 0.705..0.740]."""
+    """Fast ~0.1ms pixel check for Playdek's bright crimson-red / royal-blue Continue/Done/Pass button at [0.86..0.98, 0.705..0.740].
+
+    Specifically checks red/blue Hue ranges so Australia's orange/tan landmass (H≈20) never false-triggers!
+    """
     h, w = frame.shape[:2]
     crop = frame[int(0.705 * h) : int(0.740 * h), int(0.86 * w) : int(0.98 * w)]
     if crop.size == 0:
         return False
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    # Bright saturated red or blue button banner (even when black/white card art peeks behind edges)
-    sat_frac = float((hsv[:, :, 1] > 95).mean())
-    return sat_frac > 0.22
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    is_blue = (H >= 96) & (H <= 128) & (S > 110) & (V > 90)
+    is_red = ((H <= 8) | (H >= 168)) & (S > 120) & (V > 90)
+    rb_frac = float((is_blue | is_red).mean())
+    return rb_frac > 0.22
 
 
 def _has_dark_handoff_bar(frame: np.ndarray) -> bool:
@@ -190,8 +195,12 @@ def _match_right_button(items: list[tuple[str, float, list[float]]], semantic_ke
     for kw in wanted:
         kw_flat = kw.replace(" ", "")
         for text, conf, cxy in items:
+            if float(cxy[0]) < 0.76:
+                continue
             tl = text.lower()
             tflat = re.sub(r"[^a-z0-9]", "", tl)
+            if any(bad in tflat for bad in ("defense", "summary", "result", "failed", "success", "military")):
+                continue
             if kw in tl or kw_flat in tflat:
                 return text, cxy
     return None

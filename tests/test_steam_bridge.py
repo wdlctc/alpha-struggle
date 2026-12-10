@@ -176,6 +176,7 @@ def test_playdek_ui_modal_classification_and_event_choices() -> None:
     assert classify_playdek_modal(["OLYMPIC GAMES", "Participate in Olympic Games?", "OPTIONS", "Participate", "Boycott"]) is None
     assert classify_playdek_modal(["20", "EARLY WAR", "OLYMPIC GAMES", "Player sponsors Olympics. Opponent must participate or boycott."]) is None
     assert classify_playdek_modal(["QUAGMIRE", "Escaped!"]) == "trap_result"
+    assert classify_playdek_modal(["TURN & ACTION TRACK", "CURRENT TURN: 03"]) == "turn_summary"
     assert classify_playdek_modal(["Play Your Action Round"]) is None
 
     # Event branch / DEFCON / Region matching (must skip header question line)
@@ -228,6 +229,13 @@ def test_playdek_top_bar_defcon_and_floating_card_detection() -> None:
 
     gl_die = parse_die_rolls_from_text(["Coup(4Ops):", "Target:Iran", "SUCCESS:1[+4-2x2=1]"], needs_two_dice=False)
     assert gl_die.roller_die == 1 and not gl_die.needs_human_assist
+    sp_die = parse_die_rolls_from_text(["Space Race(2Ops):", "Dieroll:1--Success!(Needed", "4orless)"], needs_two_dice=False)
+    assert sp_die.roller_die == 1 and not sp_die.needs_human_assist
+    war_die = parse_die_rolls_from_text(["Event:KoreanWar*", "DEFEAT:1(-1)<4"], needs_two_dice=False)
+    assert war_die.roller_die == 1 and not war_die.needs_human_assist
+    # Rules text "Roll 1-3" must NOT be mistaken for an actual rolled die
+    rule_die = parse_die_rolls_from_text(["NEXT PROJECT:", "2 OPS: Roll 1-3"], needs_two_dice=False)
+    assert rule_die.roller_die is None
 
     # Marshall Plan (#23) candidates must all be Western Europe with battlegrounds first
     dummy_coords = {str(cid): [0.4, 0.3] for cid in range(84)}
@@ -281,7 +289,189 @@ def test_playdek_menu_screen_classification():
     assert classify_playdek_screen(["NEXT PROJECT:", "Place 7 Influence", "PLAYER HAND", "Game Log"]) == "in_game"
     # Card preview text containing "Final Scoring" / "Victory" during a live turn must NOT trigger game_over
     assert classify_playdek_screen(["Waiting for Opponent to decide.", "EARLY WAR", "INFLUENCE", "FORMOSAN RESOLUTION*", "Final Scoring"]) == "in_game"
+    assert classify_playdek_screen(["USSR", "AR6:USSR", "WaitingforOpponenttodecide.", "EARLY", "EVENT", "KOREANWAR*", "NorthKorea invades SouthKorea.", "USSR wins"]) == "in_game"
+    assert classify_playdek_screen(["US", "AR3:USSR", "OLYMPIC", "GAMES", "USSR Gains2VP", "RESOLVING CARD:", "RESULT", "OLYMPIC", "GAMES", "USSR WINS!"]) == "in_game"
     assert classify_playdek_screen(["US VICTORY!", "20 Victory Points", "MAIN MENU"]) == "game_over"
+    assert classify_playdek_screen(["GAME RESULTS:", "AI Player has overwhelmingly crushed", "The Game was Ended by DEFCON 1!", "PLAYER HAND"]) == "game_over"
+
+
+def test_active_effect_icon_parsing_and_sync():
+    from alpha_struggle.steam_bridge.playdek_ui import detect_active_effect_icon_slots, parse_effect_card_popup
+    from scripts.play_vs_steam_ai import _normalize_gamelog_digits
+
+    assert parse_effect_card_popup(["27", "EARLY WAR", "US/JAPAN MUTUAL", "DEFENSE PACT*"]) == 27
+    assert parse_effect_card_popup(["35", "EARLYWAR", "FORMOSAN", "RESOLUTION*"]) == 35
+    assert parse_effect_card_popup(["16", "EARLYWAR", "WARSAWPACT", "FORMED*"]) == 16
+    assert parse_effect_card_popup(["25", "EARLY WAR", "CONTAINMENT*", "All Operations values of cards played by US"]) == 25
+    assert parse_effect_card_popup(["31", "EARLY WAR", "RED SCARE/PURGE"]) == 31
+    # Non-effect cards (e.g. map labels or rules text mentions like Middle East Scoring / The China Card) must return None
+    assert parse_effect_card_popup(["Middle East Scoring", "Middle East"]) is None
+    assert parse_effect_card_popup(["6", "THE CHINA CARD"]) is None
+
+    assert _normalize_gamelog_digits("turn2ussrars") == "turn2ussrar5"
+    assert _normalize_gamelog_digits("turn3ussrari") == "turn3ussrar1"
+    assert _normalize_gamelog_digits("turn2ussrar3") == "turn2ussrar3"
+
+    # Synthetic 1024x640 frame with 2 left-side dashed active-effect icons
+    frame = np.full((640, 1024, 3), (45, 50, 65), dtype=np.uint8)
+    for i in range(2):
+        xc = 0.0165 + i * 0.0285
+        yc = 0.135
+        x0, x1 = int((xc - 0.0135) * 1024), int((xc + 0.0135) * 1024)
+        y0, y1 = int((yc - 0.022) * 640), int((yc + 0.022) * 640)
+        # Dashed white border + bright interior pattern
+        frame[y0 : y0 + 2, x0:x1:2] = (240, 240, 240)
+        frame[y1 - 2 : y1, x0:x1:2] = (240, 240, 240)
+        frame[y0:y1:2, x0 : x0 + 2] = (240, 240, 240)
+        frame[y0:y1:2, x1 - 2 : x1] = (240, 240, 240)
+        frame[y0 + 5 : y1 - 5, x0 + 5 + i * 2 : x1 - 5] = (230, 230, 230)
+    # Also add 1 Row-1 (turn-long) icon at y=0.181 (solid blue border + crisp white glyph)
+    xc1, yc1 = 0.0165, 0.181
+    x0, x1 = int((xc1 - 0.0135) * 1024), int((xc1 + 0.0135) * 1024)
+    y0, y1 = int((yc1 - 0.022) * 640), int((yc1 + 0.022) * 640)
+    frame[y0:y1, x0:x1] = (145, 95, 65)
+    frame[y0 + 5 : y1 - 5, x0 + 6 : x1 - 6 : 2] = (240, 240, 240)
+    slots = detect_active_effect_icon_slots(frame)
+    assert len(slots) == 3
+    assert slots[0]["side"] == "left" and slots[0]["row"] == 0 and slots[0]["slot"] == 0
+    assert slots[1]["side"] == "left" and slots[1]["row"] == 0 and slots[1]["slot"] == 1
+    assert slots[2]["side"] == "left" and slots[2]["row"] == 1 and slots[2]["slot"] == 0
+    assert len({s["sig"] for s in slots}) == 3
+
+    # Verify ShadowEngineBridge.sync_active_effects sets & clears CONTAINMENT_ACTIVE cleanly
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    res_on = bridge.sync_active_effects([25, 27, 35, 16])
+    assert "CONTAINMENT_ACTIVE" in res_on["active_effects"]
+    assert "US_JAPAN_PACT_ACTIVE" in res_on["active_effects"]
+    assert "FORMOSAN_RESOLUTION_ACTIVE" in res_on["active_effects"]
+    assert "WARSAW_PACT_PLAYED" in res_on["active_effects"]
+    # When Containment expires at turn end (no longer in icon tray), clear_missing clears it while keeping US/Japan!
+    res_off = bridge.sync_active_effects([27, 35, 16], clear_missing=True)
+    assert "CONTAINMENT_ACTIVE" not in res_off["active_effects"]
+    assert "CONTAINMENT_ACTIVE" in res_off["cleared"]
+    assert "US_JAPAN_PACT_ACTIVE" in res_off["active_effects"]
+
+
+def test_continue_btn_hue_filter_and_import_board_state_preservation():
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+    from scripts.auto_play_steam import _has_colored_continue_btn
+    from scripts.import_steam_state import _strip_tile_border_bars
+
+    # 1. Australia's orange/tan landmass (BGR ~(40, 125, 180), H≈18) must NOT false-trigger Continue button
+    aus_frame = np.full((640, 1024, 3), (40, 125, 180), dtype=np.uint8)
+    assert _has_colored_continue_btn(aus_frame) is False
+    # Royal-blue Continue banner (BGR ~(210, 95, 25)) -> True
+    blue_frame = aus_frame.copy()
+    blue_frame[int(0.705 * 640) : int(0.740 * 640), int(0.86 * 1024) : int(0.98 * 1024)] = (210, 95, 25)
+    assert _has_colored_continue_btn(blue_frame) is True
+    # Crimson-red Continue banner (BGR ~(25, 25, 210)) -> True
+    red_frame = aus_frame.copy()
+    red_frame[int(0.705 * 640) : int(0.740 * 640), int(0.86 * 1024) : int(0.98 * 1024)] = (25, 25, 210)
+    assert _has_colored_continue_btn(red_frame) is True
+
+    # 2. Tile border-bar stripping removes a left divider bar while preserving a centered glyph
+    bw = np.full((64, 68), 255, dtype=np.uint8)
+    bw[2:62, 0:6] = 0       # left box divider bar
+    bw[14:50, 26:46] = 0    # centered digit glyph
+    cleaned = _strip_tile_border_bars(bw)
+    assert int((cleaned[2:62, 0:6] < 128).sum()) == 0
+    assert int((cleaned[14:50, 26:46] < 128).sum()) == 36 * 20
+
+    # 3. import_board_state preserves discard/removed piles, space track, and permanent flags across turns
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 99)
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+    bridge.step_count = 0
+    bridge.history = []
+    bridge.synced_turns = {"US": 0, "USSR": 0}
+
+    bridge.state.turn = 8
+    bridge.state.us_space_track = 4
+    bridge.state.ussr_space_track = 2
+    bridge.state.us_mil_ops = 3
+    bridge.state.set_flag(ts.EffectBits.NATO_ACTIVE)
+    bridge.state.set_flag(ts.EffectBits.US_JAPAN_PACT_ACTIVE)
+    bridge.state.set_flag(ts.EffectBits.CONTAINMENT_ACTIVE)
+    bridge.state.set_flag(ts.EffectBits.PURGE_US_ACTIVE)
+    bridge.state.set_card_location(23, ts.CardLocation.REMOVED_FROM_GAME)
+    bridge.state.set_card_location(31, ts.CardLocation.DISCARD_PILE)
+    bridge.state.set_country(7, 4, 0)  # West Germany 4/0
+
+    # Re-import within same turn with darkened modal (<8 countries) -> preserves 84 countries, mil_ops, turn-local flags, discard/removed
+    bridge.import_board_state({"turn": 8, "ar": 3, "phase": "ACTION_ROUND", "decision_player": "US", "vp": 2, "defcon": 2, "countries": {"23": [1, 0]}, "us_hand": [25]})
+    assert int(bridge.state.us_mil_ops) == 3
+    assert int(bridge.state.us_space_track) == 4
+    assert bridge.state.has_flag(ts.EffectBits.CONTAINMENT_ACTIVE)
+    assert bridge.state.has_flag(ts.EffectBits.NATO_ACTIVE)
+    assert bridge.state.get_card_location(23) == ts.CardLocation.REMOVED_FROM_GAME
+    assert bridge.state.get_card_location(31) == ts.CardLocation.DISCARD_PILE
+    assert int(bridge.state.to_save_dict()["us_influence"][7]) == 4
+
+    # Re-import across turn boundary T8 -> T9 -> keeps permanent flags, space track, discard/removed; clears turn-local flags & mil_ops
+    bridge.import_board_state({"turn": 9, "ar": 0, "phase": "HEADLINE", "decision_player": "US", "vp": 2, "defcon": 3, "countries": {}, "us_hand": [31]})
+    assert int(bridge.state.us_mil_ops) == 0
+    assert int(bridge.state.us_space_track) == 4
+    assert int(bridge.state.ussr_space_track) == 2
+    assert bridge.state.has_flag(ts.EffectBits.NATO_ACTIVE)
+    assert bridge.state.has_flag(ts.EffectBits.US_JAPAN_PACT_ACTIVE)
+    assert not bridge.state.has_flag(ts.EffectBits.CONTAINMENT_ACTIVE)
+    assert not bridge.state.has_flag(ts.EffectBits.PURGE_US_ACTIVE)
+    assert bridge.state.get_card_location(23) == ts.CardLocation.REMOVED_FROM_GAME
+    # Card #31 entered observed US hand on T9 -> must be in US hand, not stuck in DISCARD_PILE
+    assert 31 in bridge.get_hand_ids("US")
+    # summary() exposes non-zero countries for OCR-miss preservation during Pre-AR board alignment
+    assert bridge.summary()["countries"]["7"] == [4, 0]
+
+
+def test_board_ocr_miss_preserves_overprotected_shadow_influence(monkeypatch):
+    import scripts.import_steam_state as iss
+
+    # Synthetic 640x1024 frame with a royal-blue US-controlled tile at Thailand (#36, stab=2, pos=(0.783, 0.499))
+    frame = np.full((640, 1024, 3), (60, 80, 90), dtype=np.uint8)
+    nx, ny = 0.783, 0.499
+    px, py = int(nx * 1024), int(ny * 640)
+    # US left half-box: royal blue background + small white glyph blob (controlled US tile)
+    frame[py - 2 : py + 14, px - 18 : px - 1] = (200, 90, 30)
+    frame[py + 2 : py + 10, px - 12 : px - 6] = (240, 240, 240)
+
+    # Simulate digit OCR returning None on the tile
+    monkeypatch.setattr(iss, "_ocr_tile_digit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(iss, "detect_camera_dy", lambda *args, **kwargs: 0.0)
+
+    # 1. With existing_board={36: (3, 0)}, OCR miss MUST preserve overprotected 3/0 instead of downgrading to stab=2!
+    out = iss.read_board_countries_from_frame(None, frame, {"36": [nx, ny]}, existing_board={36: (3, 0)})
+    assert out[36] == (3, 0)
+
+    # 2. If tile disappears (empty ocean), it MUST drop to (0, 0) even with existing_board={36: (3, 0)}
+    empty = np.full((640, 1024, 3), (60, 80, 90), dtype=np.uint8)
+    out_empty = iss.read_board_countries_from_frame(None, empty, {"36": [nx, ny]}, existing_board={36: (3, 0)})
+    assert out_empty[36] == (0, 0)
+
+    # 3. If tile turns uncontrolled (white box + blue ink) while existing_board had 4/0, invariant clamps to stab-1 = 1/0
+    unctrl = np.full((640, 1024, 3), (60, 80, 90), dtype=np.uint8)
+    unctrl[py - 2 : py + 14, px - 18 : px - 1] = (235, 235, 235)
+    unctrl[py + 2 : py + 10, px - 12 : px - 8] = (200, 90, 30)
+    out_unctrl = iss.read_board_countries_from_frame(None, unctrl, {"36": [nx, ny]}, existing_board={36: (4, 0)})
+    assert out_unctrl[36] == (1, 0)
+
+
+
 
 
 

@@ -96,6 +96,21 @@ def make_handler(bridge: ShadowEngineBridge, lock: threading.Lock):
                             ussr_space=data.get("ussr_space"),
                         )
                         self._send_json(res)
+                    elif parsed.path == "/sync_board_countries":
+                        res = bridge.sync_board_countries(
+                            countries_map=data.get("countries") or {},
+                            china_card_holder=data.get("china_card_holder"),
+                            china_card_playable=data.get("china_card_playable"),
+                        )
+                        self._send_json(res)
+                    elif parsed.path == "/sync_active_effects":
+                        res = bridge.sync_active_effects(
+                            active_card_ids=list(data.get("active_card_ids") or []),
+                            purge_us=data.get("purge_us"),
+                            purge_ussr=data.get("purge_ussr"),
+                            clear_missing=bool(data.get("clear_missing", True)),
+                        )
+                        self._send_json(res)
                     elif parsed.path == "/import_board_state":
                         res = bridge.import_board_state(data)
                         self._send_json(res)

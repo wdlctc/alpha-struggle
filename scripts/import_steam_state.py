@@ -30,7 +30,9 @@ if str(ROOT) not in sys.path:
 from alpha_struggle.steam_bridge.perception import ScreenPerceptor
 from alpha_struggle.steam_bridge.playdek_ui import (
     detect_camera_dy,
+    find_modal_confirm_xy,
     has_center_card_preview,
+    has_modal_confirm_circle,
     is_player_hand_tab_active,
     ocr_roi,
     read_top_hud,
@@ -57,80 +59,256 @@ def _capture_raw(hud_url: str) -> np.ndarray:
     return img
 
 
-def _has_influence_tile(patch_bgr: np.ndarray, side: str) -> bool:
-    """Detect whether a country half-box contains a Playdek US/USSR influence tile (white, solid blue, or solid red)."""
+def _detect_influence_tile(patch_bgr: np.ndarray, side: str) -> tuple[bool, bool]:
+    """Detect whether a country half-box has a Playdek influence tile and whether it is controlled.
+
+    Returns (present, is_controlled):
+      - US controlled: royal blue tile + crisp white digit
+      - US uncontrolled: bright white tile + blue digit ink
+      - USSR controlled: crimson red tile (R>140, G<88, B<88 — excludes orange Asia / tan Africa / green Americas) + yellow digit
+      - USSR uncontrolled: bright white tile + crimson red digit ink
+    """
     if patch_bgr.size == 0:
-        return False
-    b, g, r = patch_bgr[:, :, 0].astype(np.float32), patch_bgr[:, :, 1].astype(np.float32), patch_bgr[:, :, 2].astype(np.float32)
-    # Uncontrolled influence tile: crisp bright white square (>215) WITH colored US blue / USSR red digit ink
-    white_frac = float(((b > 215) & (g > 215) & (r > 215)).mean())
-    if white_frac >= 0.22:
-        if side == "US":
-            if float(((b > 110) & (b - r > 32)).mean()) >= 0.025:
-                return True
-        else:
-            if float(((r > 110) & (r - b > 32)).mean()) >= 0.025:
-                return True
+        return False, False
+    b = patch_bgr[:, :, 0].astype(np.int32)
+    g = patch_bgr[:, :, 1].astype(np.int32)
+    r = patch_bgr[:, :, 2].astype(np.int32)
+    w_px = float(((b > 200) & (g > 200) & (r > 200)).mean())
     if side == "US":
-        # Controlled US tile: saturated royal blue (B >> R)
-        blue_frac = float(((b > 135) & (b - r > 55)).mean())
-        return blue_frac >= 0.28
+        b_ink = float(((b > 110) & (r < 105) & (b - r > 50)).mean())
+        if w_px >= 0.04 and b_ink >= 0.05:
+            us_bg = float(((b > 130) & (r < 105) & (b - r > 65)).mean())
+            is_ctrl = us_bg >= 0.17 and w_px < 0.35
+            return True, is_ctrl
+        return False, False
     else:
-        # Controlled USSR tile: saturated crimson red (R >> B)
-        red_frac = float(((r > 135) & (r - b > 55)).mean())
-        return red_frac >= 0.28
+        r_bg = float(((r > 140) & (g < 88) & (b < 88)).mean())
+        y_px = float(((r > 190) & (g > 170) & (b < 135)).mean())
+        if r_bg >= 0.12 and y_px >= 0.04:
+            return True, True
+        r_ink = float(((r > 125) & (g < 88) & (b < 88)).mean())
+        if w_px >= 0.16 and r_ink >= 0.045:
+            return True, False
+        return False, False
 
 
-def _ocr_tile_digit(perceptor: ScreenPerceptor, patch_bgr: np.ndarray, side: str) -> int:
-    """Read influence integer (1..15) from a single Playdek country half-box tile."""
-    if patch_bgr.size == 0:
-        return 1
-    # Upscale 3x with white border so RapidOCR reliably reads single bold digits
-    up = cv2.resize(patch_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-    gray = cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)
-    # If dark/colored background (controlled tile with white text), invert so text is dark on white
-    if float(gray.mean()) < 165.0:
-        proc = cv2.bitwise_not(gray)
-    else:
-        proc = gray
-    _, bw = cv2.threshold(proc, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    padded = cv2.copyMakeBorder(bw, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+def _has_influence_tile(patch_bgr: np.ndarray, side: str) -> bool:
+    """Backward-compatible wrapper returning whether a country half-box contains an influence tile."""
+    return _detect_influence_tile(patch_bgr, side)[0]
+
+
+def _ocr_bw_digit(ocr: Any, bw: np.ndarray) -> int | None:
+    """Run RapidOCR on a preprocessed binary tile digit image and parse an influence integer 1..15."""
+    if bw.size == 0 or float((bw < 128).mean()) < 0.012:
+        return None
+    padded = cv2.copyMakeBorder(bw, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
     bgr_pad = cv2.cvtColor(padded, cv2.COLOR_GRAY2BGR)
-    ocr = perceptor._get_ocr()
     res, _ = ocr(bgr_pad)
     if res:
         for item in res:
             txt = str(item[1]).strip()
             # Common single-digit OCR confusions on bold condensed fonts
-            txt = txt.replace("I", "1").replace("l", "1").replace("|", "1").replace("O", "0").replace("o", "0").replace("S", "5").replace("B", "8")
+            txt = (
+                txt.replace("I", "1")
+                .replace("l", "1")
+                .replace("|", "1")
+                .replace("O", "0")
+                .replace("o", "0")
+                .replace("S", "5")
+                .replace("B", "8")
+                .replace("Z", "2")
+            )
             m = re.search(r"(\d{1,2})", txt)
             if m:
                 val = int(m.group(1))
                 if 1 <= val <= 15:
                     return val
-    return 1
+    return None
+
+
+def _tile_to_bw(patch_bgr: np.ndarray, side: str, is_controlled: bool) -> np.ndarray:
+    """Upscale a Playdek influence tile crop and isolate the digit glyph as black-on-white."""
+    up = cv2.resize(patch_bgr, None, fx=4.0, fy=4.0, interpolation=cv2.INTER_CUBIC)
+    b, g, r = up[:, :, 0].astype(np.int32), up[:, :, 1].astype(np.int32), up[:, :, 2].astype(np.int32)
+    if is_controlled:
+        if side == "US":
+            # White digit on blue tile -> minimum RGB channel isolates white glyph cleanly
+            score = np.minimum(np.minimum(b, g), r).astype(np.uint8)
+        else:
+            # Yellow digit on crimson red tile -> green channel cleanly separates yellow (G~220) from red (G~45)
+            score = g.astype(np.uint8)
+        proc = cv2.bitwise_not(score)
+    else:
+        # Colored digit on white tile -> red channel isolates blue ink; green channel isolates red ink
+        proc = r.astype(np.uint8) if side == "US" else g.astype(np.uint8)
+    _, bw = cv2.threshold(proc, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    return bw
+
+
+def _strip_tile_border_bars(bw: np.ndarray) -> np.ndarray:
+    """Erase outer box-divider bars touching the frame edge (prevents '3'->'13', '5'->'15', '1'->'11' artifacts)."""
+    bh, bw_w = bw.shape
+    inv = (bw < 128).astype(np.uint8)
+    n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
+    bw_clean = bw.copy()
+    for lbl in range(1, n_lbl):
+        x, y, cw, ch, _area = stats[lbl]
+        # Left/right divider bars sit in outer margin or span >=78% of full tile height
+        is_left_border = (x == 0 and (x + cw <= int(bw_w * 0.28) or ch >= int(bh * 0.78))) or (
+            x <= int(bw_w * 0.14) and cw <= int(bw_w * 0.18) and ch >= int(bh * 0.65)
+        )
+        is_right_border = (x + cw >= bw_w and (x >= int(bw_w * 0.72) or ch >= int(bh * 0.78))) or (
+            x + cw >= int(bw_w * 0.86) and cw <= int(bw_w * 0.18) and ch >= int(bh * 0.65)
+        )
+        # Top/bottom divider bars are very flat or full-width horizontal lines (never chop rounded tops like '6')
+        is_tb_border = ((y == 0) or (y + ch >= bh)) and (ch <= int(bh * 0.14) or cw >= int(bw_w * 0.78))
+        if is_left_border or is_right_border or is_tb_border:
+            bw_clean[labels == lbl] = 255
+    return bw_clean
+
+
+def _ocr_tile_digit(perceptor: ScreenPerceptor, patch_bgr: np.ndarray, side: str, is_controlled: bool | None = None) -> int | None:
+    """Read influence integer (1..15) from a single Playdek country half-box tile using channel isolation."""
+    if patch_bgr.size == 0:
+        return None
+    if is_controlled is None:
+        _pres, is_controlled = _detect_influence_tile(patch_bgr, side)
+    ocr = perceptor._get_ocr()
+    # Trim 1px outer frame to remove dark box divider lines (prevents "1" -> "11" OCR artifacts)
+    inner = patch_bgr[1:-1, 1:-1] if (patch_bgr.shape[0] > 4 and patch_bgr.shape[1] > 4) else patch_bgr
+    bw_raw = _tile_to_bw(inner, side, is_controlled)
+    bw_clean = _strip_tile_border_bars(bw_raw)
+    val = _ocr_bw_digit(ocr, bw_clean)
+
+    # Re-verify >=10 readings (which are almost always residual divider bars '1'+digit) or misses on a tighter horizontal crop
+    if (val is None or val >= 10) and inner.shape[1] > 6:
+        trim = inner[:, 2:-2]
+        bw_trim = _strip_tile_border_bars(_tile_to_bw(trim, side, is_controlled))
+        val_trim = _ocr_bw_digit(ocr, bw_trim)
+        if val_trim is not None and (val is None or (val >= 10 and val_trim < 10)):
+            return val_trim
+
+    # Tight glyph rec-only fallback (bypasses text-line detector which frequently skips isolated single digits)
+    if val is None:
+        ys, xs = np.where(bw_clean < 128)
+        if len(xs) >= 15:
+            crop_g = bw_clean[
+                max(0, int(ys.min()) - 4) : min(bw_clean.shape[0], int(ys.max()) + 5),
+                max(0, int(xs.min()) - 6) : min(bw_clean.shape[1], int(xs.max()) + 7),
+            ]
+            pad_g = cv2.copyMakeBorder(crop_g, 8, 8, 12, 12, cv2.BORDER_CONSTANT, value=255)
+            try:
+                rec_res, _ = ocr(cv2.cvtColor(pad_g, cv2.COLOR_GRAY2BGR), use_det=False, use_cls=False, use_rec=True)
+                if rec_res:
+                    rtxt = (
+                        str(rec_res[0][0])
+                        .strip()
+                        .replace("I", "1")
+                        .replace("l", "1")
+                        .replace("|", "1")
+                        .replace("O", "0")
+                        .replace("o", "0")
+                        .replace("S", "5")
+                        .replace("B", "8")
+                        .replace("Z", "2")
+                    )
+                    rsc = float(rec_res[0][1])
+                    rm = re.search(r"(\d{1,2})", rtxt)
+                    if rm and rsc >= 0.55:
+                        rval = int(rm.group(1))
+                        if 1 <= rval <= 9:
+                            return rval
+            except Exception:
+                pass
+
+    # If border stripping over-erased a genuine single-digit glyph (e.g. '6' touching top), fall back to raw bw ONLY if < 10
+    if val is None:
+        val_raw = _ocr_bw_digit(ocr, bw_raw)
+        if val_raw is not None and val_raw < 10:
+            return val_raw
+    return val
+
+
+def _count_detected_tiles(frame: np.ndarray, countries: dict[str, list[float]], dy: float) -> int:
+    """Fast (<2ms) count of populated countries at vertical camera offset `dy`."""
+    h, w = frame.shape[:2]
+    cnt = 0
+    for _cid_str, (nx, ny) in countries.items():
+        ny_adj = ny + dy
+        if not (0.01 <= nx <= 0.99 and 0.11 <= ny_adj <= 0.77):
+            continue
+        px, py = int(nx * w), int(ny_adj * h)
+        u_pres, _ = _detect_influence_tile(frame[max(0, py - 3) : min(h, py + 15), max(0, px - 19) : max(1, px)], "US")
+        r_pres, _ = _detect_influence_tile(frame[max(0, py - 3) : min(h, py + 15), max(0, px) : min(w, px + 19)], "USSR")
+        if u_pres or r_pres:
+            cnt += 1
+    return cnt
 
 
 def read_board_countries_from_frame(
     perceptor: ScreenPerceptor,
     frame: np.ndarray,
     countries: dict[str, list[float]],
+    existing_board: dict[int, tuple[int, int]] | None = None,
 ) -> dict[int, tuple[int, int]]:
-    """Read (us_influence, ussr_influence) for all visible calibrated countries on Playdek's map."""
+    """Read (us_influence, ussr_influence) for all visible calibrated countries on Playdek's map.
+
+    When `existing_board` is supplied and digit OCR returns `None` on a present tile, preserves the
+    existing shadow influence value (rather than downgrading overprotected countries like Thailand 3/0
+    or France 5/0 down to `stability`) whenever it remains consistent with observed presence & control.
+    """
     h, w = frame.shape[:2]
     cam_dy = detect_camera_dy(frame)
+    # Cross-validate non-zero camera dy against unshifted dy=0.0 in <2ms so a false Europe-banner
+    # shift (e.g. dy=+0.019 on 16:10 macOS) can never blind the 84-country scanner!
+    if cam_dy != 0.0:
+        hits_shifted = _count_detected_tiles(frame, countries, cam_dy)
+        hits_zero = _count_detected_tiles(frame, countries, 0.0)
+        if hits_zero >= hits_shifted:
+            cam_dy = 0.0
     out: dict[int, tuple[int, int]] = {}
     for cid_str, (nx, ny) in countries.items():
         cid = int(cid_str)
         ny_adj = ny + cam_dy
         if not (0.01 <= nx <= 0.99 and 0.11 <= ny_adj <= 0.77):
             continue
+        stab = int(COUNTRIES_BY_ID.get(cid, {}).get("stability", 1))
         px, py = int(nx * w), int(ny_adj * h)
         # Left half = US influence tile; right half = USSR influence tile
-        us_patch = frame[max(0, py - 5) : min(h, py + 15), max(0, px - 21) : max(1, px - 1)]
-        ussr_patch = frame[max(0, py - 5) : min(h, py + 15), min(w - 1, px + 1) : min(w, px + 21)]
-        us_val = _ocr_tile_digit(perceptor, us_patch, "US") if _has_influence_tile(us_patch, "US") else 0
-        ussr_val = _ocr_tile_digit(perceptor, ussr_patch, "USSR") if _has_influence_tile(ussr_patch, "USSR") else 0
+        us_patch = frame[max(0, py - 3) : min(h, py + 15), max(0, px - 19) : max(1, px)]
+        ussr_patch = frame[max(0, py - 3) : min(h, py + 15), max(0, px) : min(w, px + 19)]
+        u_pres, u_ctrl = _detect_influence_tile(us_patch, "US")
+        r_pres, r_ctrl = _detect_influence_tile(ussr_patch, "USSR")
+        us_raw = _ocr_tile_digit(perceptor, us_patch, "US", is_controlled=u_ctrl) if u_pres else 0
+        ur_raw = _ocr_tile_digit(perceptor, ussr_patch, "USSR", is_controlled=r_ctrl) if r_pres else 0
+        prev_u, prev_r = (existing_board.get(cid, (0, 0)) if existing_board else (0, 0))
+        if u_pres:
+            if us_raw is not None:
+                us_val = us_raw
+            elif prev_u > 0:
+                us_val = int(prev_u)
+            else:
+                us_val = stab if u_ctrl else 1
+        else:
+            us_val = 0
+        if r_pres:
+            if ur_raw is not None:
+                ussr_val = ur_raw
+            elif prev_r > 0:
+                ussr_val = int(prev_r)
+            else:
+                ussr_val = stab if r_ctrl else 1
+        else:
+            ussr_val = 0
+        # Enforce Twilight Struggle control-vs-stability invariants to eliminate single-digit OCR outliers (e.g. "11" on uncontrolled)
+        if u_pres and not u_ctrl and us_val >= ussr_val + stab:
+            us_val = max(1, ussr_val + stab - 1)
+        if r_pres and not r_ctrl and ussr_val >= us_val + stab:
+            ussr_val = max(1, us_val + stab - 1)
+        if u_ctrl and us_val < ussr_val + stab:
+            us_val = ussr_val + stab
+        if r_ctrl and ussr_val < us_val + stab:
+            ussr_val = us_val + stab
         out[cid] = (us_val, ussr_val)
     return out
 
@@ -138,8 +316,8 @@ def read_board_countries_from_frame(
 def read_china_card_and_hand_counts(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any]:
     """Read China Card holder/playable status and US/USSR hand counts from Playdek's top bar."""
     h, w = frame.shape[:2]
-    # US China Card icon sits on US's blue top-left bar [0.134..0.167, 0.028..0.068] — unambiguous red-on-blue!
-    us_cc = frame[int(0.028 * h) : int(0.068 * h), int(0.134 * w) : int(0.167 * w)]
+    # US China Card icon sits on US's blue top-left bar [0.110..0.145, 0.028..0.068] (16:10 & 4:3) — unambiguous red-on-blue!
+    us_cc = frame[int(0.028 * h) : int(0.068 * h), int(0.110 * w) : int(0.145 * w)]
     hsv = cv2.cvtColor(us_cc, cv2.COLOR_BGR2HSV) if us_cc.size > 0 else np.zeros((1, 1, 3), dtype=np.uint8)
     # Red hue in OpenCV HSV is H < 15 or H > 165
     is_red = ((hsv[:, :, 0] < 15) | (hsv[:, :, 0] > 165)) & (hsv[:, :, 1] > 75) & (hsv[:, :, 2] > 75)
@@ -171,10 +349,24 @@ def import_live_steam_state(
     override_phase: str | None = None,
     override_player: str | None = None,
     override_ar: int | None = None,
+    min_turn: int | None = None,
+    allow_turn_regression: bool = False,
 ) -> dict[str, Any]:
     perceptor = ScreenPerceptor()
     frame = _capture_raw(hud_url)
-    # Clear any zoomed card preview and ensure PLAYER HAND tab is selected before scanning board & hand!
+    # Dismiss any Round/Turn Continue banner or open info/scoring modal covering the map before scanning!
+    cont_items = ocr_roi(perceptor, frame, [0.80, 0.67, 0.99, 0.78])
+    cont_hit = next((cxy for t, _, cxy in cont_items if "continue" in t.lower()), None)
+    if cont_hit is not None:
+        _req(f"{hud_url}/api/click_norm", {"nx": cont_hit[0], "ny": cont_hit[1], "label": "Dismiss Banner Before Import"})
+        time.sleep(0.55)
+        frame = _capture_raw(hud_url)
+    if has_modal_confirm_circle(frame):
+        mx, my = find_modal_confirm_xy(frame)
+        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Modal Before Import"})
+        time.sleep(0.55)
+        frame = _capture_raw(hud_url)
+    # Clear any zoomed card preview, Game Log tooltip, and ensure PLAYER HAND tab is selected before scanning board & hand!
     changed = False
     if has_center_card_preview(frame):
         _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Clear Preview Before Import"})
@@ -186,6 +378,10 @@ def import_live_steam_state(
         time.sleep(0.45)
         frame = _capture_raw(hud_url)
         changed = True
+    # Click empty Pacific ocean (0.120, 0.700) to clear any hovering Game Log tooltip (which otherwise covers Australia/SE Asia!)
+    _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": "Clear Tooltip Before Import"})
+    time.sleep(0.25)
+    frame = _capture_raw(hud_url)
     if changed and has_center_card_preview(frame):
         _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Clear Second Preview"})
         time.sleep(0.4)
@@ -208,14 +404,34 @@ def import_live_steam_state(
                 break
     assert countries_xy is not None, "No calibrated steam_layout_*.json profile found"
 
+    cur_sh_meta: dict[str, Any] = {}
+    existing_board: dict[int, tuple[int, int]] = {}
+    try:
+        cur_sh_meta = _req(f"{engine_url}/summary", method="POST")
+        for cid_k, pair in (cur_sh_meta.get("countries") or {}).items():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                existing_board[int(cid_k)] = (int(pair[0]), int(pair[1]))
+    except Exception:
+        pass
+
     hud = read_top_hud(perceptor, frame)
     cc = read_china_card_and_hand_counts(perceptor, frame)
-    board = read_board_countries_from_frame(perceptor, frame, countries_xy)
+    board = read_board_countries_from_frame(perceptor, frame, countries_xy, existing_board=existing_board or None)
     raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.81, 0.94, 0.95])]
     clean_cards = _dedup_cards(raw_cards)
     us_hand = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
 
     turn = int(hud["turn"]) if hud.get("turn") else 1
+    # Monotonic Turn guard: never let a single-frame OCR misread (e.g. bold '09' -> '1' or '7')
+    # regress shadow engine back to an earlier Era and wipe MilOps/Space/Effects!
+    if not allow_turn_regression:
+        floor_turn = int(min_turn) if min_turn is not None else max(1, int(cur_sh_meta.get("turn") or 1))
+        if floor_turn > 1 and turn < floor_turn:
+            print(
+                f"[import_steam] Ignoring regressive Turn OCR T{turn} < shadow T{floor_turn} -> keeping T{floor_turn}",
+                flush=True,
+            )
+            turn = floor_turn
     is_hl = bool(hud.get("is_headline", False))
     ar = int(override_ar) if override_ar is not None else (0 if is_hl else int(hud.get("ar") or 1))
     phase = override_phase or ("HEADLINE" if is_hl else "ACTION_ROUND")
