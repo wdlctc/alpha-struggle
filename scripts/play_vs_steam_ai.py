@@ -936,7 +936,28 @@ def _resolve_unexpected_floating_ops(
     fx: float,
     fy: float,
 ) -> None:
-    """Resolve an unexpected opponent-triggered floating card prompt (e.g. CIA Created* via Five Year Plan)."""
+    """Resolve an unexpected opponent-triggered floating card prompt (e.g. CIA Created* via Five Year Plan, or leftover Junta Pass)."""
+    f_init = _capture_raw(hud_url)
+    if f_init is not None:
+        if has_center_card_preview(f_init):
+            _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Floating Ops"})
+            time.sleep(0.45)
+            f_init = _capture_raw(hud_url) or f_init
+        pass_items = ocr_roi(perceptor, f_init, [0.80, 0.67, 0.99, 0.78])
+        pass_hit = next(
+            (
+                (t, cxy)
+                for t, _, cxy in pass_items
+                if float(cxy[0]) >= 0.87 and re.sub(r"[^a-z]", "", t.lower()) in ("pass", "done", "skip", "decline")
+            ),
+            None,
+        )
+        if pass_hit is not None:
+            print(f"[vs_ai] Unexpected floating card has right-bottom '{pass_hit[0]}' -> clicking {pass_hit[1]}", flush=True)
+            _req(f"{hud_url}/api/click_norm", {"nx": pass_hit[1][0], "ny": pass_hit[1][1], "label": f"Floating {pass_hit[0]}"})
+            time.sleep(0.85)
+            return
+
     print(f"[vs_ai] Resolving unexpected floating card at ({fx:.3f}, {fy:.3f})", flush=True)
     _req(f"{hud_url}/api/click_norm", {"nx": fx, "ny": fy, "label": "Open Floating Ops/Event Card"})
     time.sleep(0.55)
@@ -953,6 +974,9 @@ def _resolve_unexpected_floating_ops(
             _req(f"{hud_url}/api/click_norm", {"nx": btn[1][0], "ny": btn[1][1], "label": f"Floating {btn[0]}"})
             time.sleep(0.55)
         else:
+            if has_center_card_preview(f_menu):
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Zoomed Floating Preview"})
+                time.sleep(0.45)
             # Fallback to standard Place Influence y-coordinate
             _req(f"{hud_url}/api/click_norm", {"nx": 0.850, "ny": 0.356, "label": "Fallback Place Influence"})
             time.sleep(0.55)
