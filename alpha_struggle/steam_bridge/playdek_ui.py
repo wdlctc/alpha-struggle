@@ -828,3 +828,36 @@ def parse_effect_card_popup(ocr_lines: list[str]) -> int | None:
             return int(m[0])
 
     return numeric_cid
+
+
+def find_open_gamelog_popups(frame: np.ndarray) -> list[float]:
+    """Return normalized x centers of genuinely OPEN Playdek Game Log popups covering the bottom bar.
+
+    An open Game Log popup is a neutral dark-charcoal vertical panel spanning y=0.70..0.995
+    (covering BOTH the hand tray y=0.76..0.92 AND the bottom tab strip y=0.945..0.990 with
+    low-saturation dark pixels: gray < 65 and |B-R| <= 15 and |B-G| <= 15). By contrast, an
+    empty dark-navy Player Hand tray has strong blue channel excess (B - R ~ 40, neutral_dark
+    <= 0.15) and stops above the bottom tab strip.
+    """
+    h, w = frame.shape[:2]
+    if h < 100 or w < 200:
+        return []
+
+    def _neutral_dark_frac(patch: np.ndarray) -> float:
+        if patch.size == 0:
+            return 0.0
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        b = patch[:, :, 0].astype(np.int16)
+        g = patch[:, :, 1].astype(np.int16)
+        r = patch[:, :, 2].astype(np.int16)
+        return float(((gray < 65) & (np.abs(b - r) <= 15) & (np.abs(b - g) <= 15)).mean())
+
+    hits: list[float] = []
+    for sx in (0.20, 0.40, 0.59, 0.78):
+        x0 = max(0, int((sx - 0.06) * w))
+        x1 = min(w, int((sx + 0.06) * w))
+        p_mid = frame[int(0.76 * h) : int(0.92 * h), x0:x1]
+        p_bot = frame[int(0.945 * h) : int(0.990 * h), x0:x1]
+        if _neutral_dark_frac(p_mid) >= 0.55 and _neutral_dark_frac(p_bot) >= 0.70:
+            hits.append(sx)
+    return hits

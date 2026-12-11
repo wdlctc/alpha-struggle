@@ -626,8 +626,9 @@ def _read_latest_ussr_gamelog(
     target_xy: list[float] | None = None
     target_hdr: str = ""
     log_tabs: list[tuple[str, float, list[float]]] = []
-    max_attempts = max(4, retries + 2)
+    max_attempts = max(5, retries + 3)
     last_rightmost_sig: str | None = None
+    closed_open_once = False
 
     for attempt in range(max_attempts):
         cur_f = frame if attempt == 0 else _capture_raw(hud_url)
@@ -677,21 +678,21 @@ def _read_latest_ussr_gamelog(
         if target_xy is not None:
             break
         if attempt + 1 < max_attempts:
-            # First check if one or more ALREADY-OPEN Game Log popups (dark panels spanning y=0.70..0.99)
-            # are physically covering the bottom tab strip! Close them by clicking their headers (y=0.715)
-            # before scrolling — dragging across an open popup does nothing!
-            h_gl, w_gl = cur_f.shape[:2]
-            closed_any_open = False
-            for sx_open in (0.20, 0.40, 0.59, 0.78):
-                p_open = cur_f[int(0.75 * h_gl) : int(0.92 * h_gl), int((sx_open - 0.06) * w_gl) : int((sx_open + 0.06) * w_gl)]
-                if p_open.size > 0 and float((cv2.cvtColor(p_open, cv2.COLOR_BGR2GRAY) < 65).mean()) >= 0.45:
-                    print(f"[vs_ai] Closing open Game Log popup covering bottom bar near x={sx_open:.2f} -> ({sx_open:.2f}, 0.715)", flush=True)
-                    _req(f"{hud_url}/api/click_norm", {"nx": sx_open, "ny": 0.715, "label": "Close Covering Game Log Popup"})
-                    closed_any_open = True
-                    time.sleep(0.32)
-            if closed_any_open:
-                time.sleep(0.25)
-                continue
+            # First check (at most once) if one or more GENUINELY OPEN neutral-charcoal Game Log popups
+            # (spanning y=0.70..0.995) are physically covering the bottom tab strip! Never mistake the
+            # dark-navy empty Player Hand tray (B - R ~ 40) for an open popup or starve scrolling!
+            if not closed_open_once:
+                from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popups
+
+                open_gl_xs = find_open_gamelog_popups(cur_f)
+                if open_gl_xs:
+                    closed_open_once = True
+                    for sx_open in open_gl_xs:
+                        print(f"[vs_ai] Closing open Game Log popup covering bottom bar near x={sx_open:.2f} -> ({sx_open:.2f}, 0.715)", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": sx_open, "ny": 0.715, "label": "Close Covering Game Log Popup"})
+                        time.sleep(0.32)
+                    time.sleep(0.25)
+                    continue
             # Playdek's bottom Game Log bar only shows ~5 tabs at once and frequently hides the newest
             # USSR AR tab off the right edge! Scroll all the way right (wide drag left on bottom strip)
             # until the target tab appears or the far-right end is reached.
@@ -703,10 +704,11 @@ def _read_latest_ussr_gamelog(
 
                     win_gl = find_twilight_window()
                     if win_gl is not None:
+                        print(f"[vs_ai] Scrolling bottom Game Log bar right (attempt {attempt + 1}) -> drag (0.86->0.14, 0.972)", flush=True)
                         SafeActuator(dry_run=False).drag_norm(
-                            win_gl, 0.86, 0.972, 0.14, 0.972, label="Scroll Game Log Far Right", duration=0.30
+                            win_gl, 0.86, 0.972, 0.14, 0.972, label="Scroll Game Log Far Right", duration=0.35
                         )
-                        time.sleep(0.32)
+                        time.sleep(0.35)
                         continue
                 except Exception:
                     pass
@@ -729,6 +731,10 @@ def _read_latest_ussr_gamelog(
         for t, _sc, cxy in log_tabs
         if float(cxy[1]) >= 0.974 and abs(float(cxy[0]) - float(target_xy[0])) < 0.105 and t != target_hdr
     ]
+    # Playdek creates an EMPTY in-progress tab ('Turn X, USSR AR Y' with no card subtitle) the instant USSR's AR
+    # begins, BEFORE USSR plays its card -> return None immediately without clicking to open an empty popup!
+    if ar > 0 and not subtitle_lines:
+        return None
 
     def _read_popup_page(f_img: np.ndarray, x0_p: float, x1_p: float) -> tuple[list[str], float]:
         hh, ww = f_img.shape[:2]
@@ -814,7 +820,7 @@ def _read_latest_ussr_gamelog(
                 time.sleep(0.30)
     if len(lines) < 2 and subtitle_lines:
         lines = [target_hdr] + subtitle_lines
-    return lines if lines else None
+    return lines if len(lines) >= 2 else None
 
 
 def _sync_active_effect_icons(
@@ -1880,55 +1886,70 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         top_flat = re.sub(r"[^a-z]", "", top_txt)
 
         if ("waiting" in top_txt or "waitingforopponent" in top_flat or "resolving" in top_txt) and not _has_glowing_right_circle(frame):
-            waits += 1
-            is_us_choice_wait = False
-            if waits >= 2 and waits % 2 == 0 and has_center_card_preview(frame):
-                # First verify it is NOT an interactive US choice dialog (e.g. Olympic Games Participate/Boycott,
-                # Summit DEFCON, Chernobyl Region, Wargames) before dismissing! Never click (0.645, 0.580) which
-                # sits directly on the second choice button ('Boycott')!
-                c_probe_items = ocr_roi(perceptor, frame, [0.18, 0.18, 0.85, 0.68])
-                c_probe_flat = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in c_probe_items))
-                is_olympic_dialog = has_olympic_choice_buttons(c_probe_items)
-                if is_olympic_dialog or any(
-                    k in c_probe_flat for k in ("selectaregion", "improvedefcon", "degradedefcon", "endthegame")
-                ):
-                    ev_hint = 20 if is_olympic_dialog else (94 if "selectaregion" in c_probe_flat else None)
-                    print(
-                        f"[vs_ai] Interactive US choice modal detected during wait (hint=#{ev_hint}) -> handing off to model!",
-                        flush=True,
-                    )
-                    if shadow["decision_player"] == "USSR":
-                        _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=ev_hint)
-                    shadow = _req(f"{engine_url}/summary")
-                    waits = 0
-                    is_us_choice_wait = True
-                else:
-                    print("[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)", flush=True)
-                    _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Card Preview"})
-                    time.sleep(0.85)
-                    continue
-            if not is_us_choice_wait:
-                if waits >= 8 and waits % 8 == 0:
-                    fc_wait = read_floating_event_card(perceptor, frame)
-                    if fc_wait is not None:
-                        last_ussr_floating_cid = (int(shadow["turn"]), int(shadow["ar"]), int(fc_wait[0]))
-                        fx_w, fy_w = find_floating_event_card_xy(frame)
+            # If US already opened a card/floating-card OpMode menu (e.g. Nasser ResolveEventFirst -> floating card
+            # clicked -> Place Influence/Coup/Realignment buttons visible on the right), NEVER dismiss our own card
+            # preview or stall on transient 'Waiting...' top-bar text — fall straight through to click the button!
+            _us_op_menu_open = False
+            if shadow["decision_player"] == "US" and shadow["decision_type"] in (
+                "SELECT_PLAY_MODE",
+                "SELECT_OP_MODE",
+                "CHOOSE_TIMING_BRANCH",
+            ):
+                _rt_wait = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.76, 0.22, 0.99, 0.65]))
+                if any(k in _rt_wait for k in ("influence", "coup", "realign", "space", "resolve")):
+                    _us_op_menu_open = True
+            if _us_op_menu_open:
+                waits = 0
+            else:
+                waits += 1
+                is_us_choice_wait = False
+                if waits >= 2 and waits % 2 == 0 and has_center_card_preview(frame):
+                    # First verify it is NOT an interactive US choice dialog (e.g. Olympic Games Participate/Boycott,
+                    # Summit DEFCON, Chernobyl Region, Wargames) before dismissing! Never click (0.645, 0.580) which
+                    # sits directly on the second choice button ('Boycott')!
+                    c_probe_items = ocr_roi(perceptor, frame, [0.18, 0.18, 0.85, 0.68])
+                    c_probe_flat = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in c_probe_items))
+                    is_olympic_dialog = has_olympic_choice_buttons(c_probe_items)
+                    if is_olympic_dialog or any(
+                        k in c_probe_flat for k in ("selectaregion", "improvedefcon", "degradedefcon", "endthegame")
+                    ):
+                        ev_hint = 20 if is_olympic_dialog else (94 if "selectaregion" in c_probe_flat else None)
                         print(
-                            f"[vs_ai] Still waiting ({waits}x) with floating card #{fc_wait[0]} ({fc_wait[1]}) -> clicking ({fx_w:.3f}, {fy_w:.3f})",
+                            f"[vs_ai] Interactive US choice modal detected during wait (hint=#{ev_hint}) -> handing off to model!",
                             flush=True,
                         )
-                        _req(f"{hud_url}/api/click_norm", {"nx": fx_w, "ny": fy_w, "label": f"Advance Floating {fc_wait[1]}"})
+                        if shadow["decision_player"] == "USSR":
+                            _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=ev_hint)
+                        shadow = _req(f"{engine_url}/summary")
+                        waits = 0
+                        is_us_choice_wait = True
+                    else:
+                        print("[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Card Preview"})
                         time.sleep(0.85)
                         continue
-                if waits >= 12 and waits % 12 == 0:
-                    print(f"[vs_ai] Still waiting ({waits}x) on '{top_txt}' -> clicking neutral (0.500, 0.450) to advance popup", flush=True)
-                    _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Advance Waiting Popup"})
-                    time.sleep(0.85)
+                if not is_us_choice_wait:
+                    if waits >= 8 and waits % 8 == 0:
+                        fc_wait = read_floating_event_card(perceptor, frame)
+                        if fc_wait is not None:
+                            last_ussr_floating_cid = (int(shadow["turn"]), int(shadow["ar"]), int(fc_wait[0]))
+                            fx_w, fy_w = find_floating_event_card_xy(frame)
+                            print(
+                                f"[vs_ai] Still waiting ({waits}x) with floating card #{fc_wait[0]} ({fc_wait[1]}) -> clicking ({fx_w:.3f}, {fy_w:.3f})",
+                                flush=True,
+                            )
+                            _req(f"{hud_url}/api/click_norm", {"nx": fx_w, "ny": fy_w, "label": f"Advance Floating {fc_wait[1]}"})
+                            time.sleep(0.85)
+                            continue
+                    if waits >= 12 and waits % 12 == 0:
+                        print(f"[vs_ai] Still waiting ({waits}x) on '{top_txt}' -> clicking neutral (0.500, 0.450) to advance popup", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Advance Waiting Popup"})
+                        time.sleep(0.85)
+                        continue
+                    if waits == 1 or waits % 8 == 0:
+                        print(f"[vs_ai] Waiting on Steam ('{top_txt}')...", flush=True)
+                    time.sleep(0.35)
                     continue
-                if waits == 1 or waits % 8 == 0:
-                    print(f"[vs_ai] Waiting on Steam ('{top_txt}')...", flush=True)
-                time.sleep(0.35)
-                continue
 
         if "commit" in top_txt:
             print("[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)", flush=True)
@@ -1950,13 +1971,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 continue
 
         if any(k in top_flat for k in ("selectuse", "foroperations", "useforevent")) or "select use" in top_txt:
-            if has_center_card_preview(frame):
+            # First check if the right-side OpMode/PlayMode buttons are ALREADY open (alongside the zoomed card preview)!
+            # Never close the card preview if clicking the floating card already opened the OpMode buttons!
+            cur_right_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.76, 0.22, 0.99, 0.65]))
+            _right_menu_ready = any(k in cur_right_txt for k in ("influence", "coup", "realign", "space", "resolve"))
+            if not _right_menu_ready and has_center_card_preview(frame):
                 print("[vs_ai] Closing zoomed card preview before 'Select Use' floating card -> (0.500, 0.450)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview For Floating Card"})
                 time.sleep(0.4)
                 f_new = _capture_raw(hud_url)
                 if f_new is not None:
                     frame = f_new
+                    cur_right_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.76, 0.22, 0.99, 0.65]))
+                    _right_menu_ready = any(k in cur_right_txt for k in ("influence", "coup", "realign", "space", "resolve"))
             # If USSR played a card granting US free Ops (e.g. CIA Created* #26), hand off to shadow US SELECT_OP_MODE first!
             if shadow["decision_player"] == "USSR":
                 if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
@@ -1985,8 +2012,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 shadow["decision_player"] == "US"
                 and shadow["decision_type"] in ("SELECT_PLAY_MODE", "SELECT_OP_MODE", "CHOOSE_TIMING_BRANCH")
             ):
-                cur_right_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.76, 0.22, 0.99, 0.65]))
-                if not any(k in cur_right_txt for k in ("influence", "coup", "realign", "space", "resolve")):
+                if not _right_menu_ready:
                     # If a Game Log tooltip popup is covering the floating card dock (e.g. from hovering bottom bar),
                     # click neutral empty ocean (0.12, 0.70) to dismiss the tooltip first!
                     if waits >= 1:
@@ -2433,9 +2459,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 waits = 0
                 time.sleep(0.35)
                 continue
-            # If the Headline/AR tab had not populated USSR's card yet (e.g. ['Turn 1,Headline Phase', 'TS']), do NOT lock last_read_log_key; wait briefly and retry!
+            # If the Headline/AR tab had not populated USSR's card yet (e.g. ['Turn 1,Headline Phase', 'TS'] or
+            # an empty in-progress tab), do NOT lock last_read_log_key; wait briefly and retry!
             sh_after = _req(f"{engine_url}/summary")
-            if sh_after.get("decision_type") == "SELECT_CARD":
+            if sh_after.get("decision_type") == "SELECT_CARD" or len(log_lines) < 2:
                 waits += 1
                 time.sleep(0.9)
                 continue

@@ -775,6 +775,24 @@ def test_scrolled_gamelog_merge_and_cia_revealed_hand_extraction():
     assert rev_cids == [8, 33, 81, 10, 16, 15, 9]
 
 
+def test_find_open_gamelog_popups_ignores_dark_navy_hand_tray():
+    from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popups
+
+    # Simulate Playdek frame: dark-navy empty Player Hand tray (BGR ~(70, 38, 22)) across y=0.76..0.93
+    # and light-gray/red/blue bottom Game Log tab bar at y=0.94..0.999 -> must return ZERO open popups!
+    frame = np.full((640, 1024, 3), (120, 110, 100), dtype=np.uint8)
+    frame[int(0.76 * 640) : int(0.935 * 640), :] = (70, 38, 22)
+    frame[int(0.94 * 640) : 640, :] = (160, 158, 156)
+    assert find_open_gamelog_popups(frame) == []
+
+    # Now paint genuine neutral-charcoal open Game Log popups at x=0.40 and x=0.59 spanning y=0.70..0.995
+    for sx in (0.40, 0.59):
+        x0, x1 = int((sx - 0.08) * 1024), int((sx + 0.08) * 1024)
+        frame[int(0.74 * 640) : int(0.995 * 640), x0:x1] = (28, 28, 28)
+    assert find_open_gamelog_popups(frame) == [0.40, 0.59]
+
+
+
 
 
 
