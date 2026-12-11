@@ -10,18 +10,17 @@ All evaluations below use **paired seeds** (playing both US and USSR on every se
 
 ### 1. External Strong-Opponent Elo Ladder (`mihaild/deepstruggle` HF Checkpoints)
 
-Trained **100% from pure self-play (zero human data, zero external teacher/sparring)** on 8× NVIDIA H100 80GB. `v3` introduces **E9-style Side-Split Dedicated US/USSR Towers** (`7.68M × 2 = 15.37M` total params at `1.0×` FLOPs/decision, warm-started bit-for-bit from `v2 u=3000`) and reaches **`1,716 Elo` pure Greedy (zero search)** at only **~2.08B cumulative decisions (~10× fewer steps than `Ames 20B`)**:
+Trained **100% from pure self-play (zero human data, zero external teacher/sparring)** on 8× NVIDIA H100 80GB. `v3` introduces **E9-style Side-Split Dedicated US/USSR Towers** (`7.68M × 2 = 15.37M` total params at `1.0×` FLOPs/decision, warm-started bit-for-bit from `v2 u=3000`) and reaches **`1,747 Elo` pure Greedy (zero search)** at **~2.87B cumulative decisions (~7× fewer steps than `Ames 20B`)**:
 
-| External Opponent (`mihaild/deepstruggle`) | `v1 u=400`<br>(26.5M, baseline) | `v2 u=2200`<br>(179M, shared) | `v3 SWA (u=8600..9600)`<br>(1.24B, `n=200`) | **`v3 SWA (u=14600..16000)`**<br>**(2.08B, `n=200` unseen seeds)** | Est. Elo / Key Milestone |
+| External Opponent (`mihaild/deepstruggle`) | `v2 u=2200`<br>(179M, shared) | `v3 SWA (u=8.6k..9.6k)`<br>(1.24B, `n=200`) | `v3 SWA (u=14.6k..16k)`<br>(2.08B, `n=200`) | **`v3 Wide SWA (u=19k..22k)`**<br>**(2.87B, `n=200` unseen seeds)** | Est. Elo / Key Milestone |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| `HeuristicBot` / `StrategicBot` (Rule) | **100% / 98%** | — | — | — | Saturated by `v1 u=100` |
-| **`E8-R102 @ 300M`** | 7.0% | 51.0% | 100.0% (`u=9600`) | **100.0%** (`u=15000/15200`) | 50-0 shutout |
-| **`E8-R102 @ 1.0B`** | 4.0% | 50.0% | 86.0% (`u=9400`) | **96.0%–98.0%** (`u=14800..15600`) | Total dominance over 1B |
-| **`E8-R102 SWA @ 13.6B` (Harding, 1539 Elo)** | 2.0% | 29.5% | 62.3% (1626 Elo) | **70.2%** (140.5/200, US 71.5 / USSR 69.0) | **1688 Elo** (95% CI 63.6–76.2%) |
-| **`E8.1 B6 Soup @ 11.6B` (Allende, 1573 Elo)** | 0.0% | 17.5% | 49.8% (1571 Elo) | **71.2%** (142.5/200, US 67.0 / USSR 75.5) | **1731 Elo** (95% CI 64.6–77.1%) |
-| **`E9-R185 SWA @ 20B` (Ames, ~1636 Elo)** | — | 16.0% | 50.0% (1636 Elo) | **63.2%** (126.5/200, US **60.0** / USSR **66.5**) | **1730 Elo** (95% CI 56.4–69.6%, `p < 0.0002`!) |
+| **`E8-R102 @ 300M`** | 51.0% | 100.0% (`u=9600`) | 100.0% (`u=15000`) | **100.0%** (`u=21200..22000`) | 5 consecutive 50-0 shutouts |
+| **`E8-R102 @ 1.0B`** | 50.0% | 86.0% (`u=9400`) | 96.0%–98.0% | **98.0%** (`u=22000`, US 100%) | Total dominance over 1B |
+| **`E8-R102 SWA @ 13.6B` (Harding, 1539 Elo)** | 29.5% | 62.3% (1626) | 70.2% (1688) | **73.2%** (146.5/200, US 69.5 / USSR 77.0) | **1,714 Elo** (95% CI 66.7–78.9%) |
+| **`E8.1 B6 Soup @ 11.6B` (Allende, 1573 Elo)** | 17.5% | 49.8% (1571) | 71.2% (1731) | **75.5%** (151.0/200, US 73.0 / USSR 78.0) | **1,769 Elo** (95% CI 69.1–80.9%) |
+| **`E9-R185 SWA @ 20B` (Ames, ~1636 Elo)** | 16.0% | 50.0% (1636) | 63.2% (1730) | **66.8%** (133.5/200, US **65.5** / USSR **68.0**) | **1,757 Elo** (95% CI 60.0–72.9%, `p < 2e-6`!) |
 
-> **Key takeaway (`v3` Side-Split + LR Decay + 8-ckpt SWA):** On **600 completely unseen championship games** (`seed_offset=888000`, `n=200` per champion, pure Greedy policy with **zero test-time search**), `AlphaStruggle v3 SWA (u=14600..16000)` averages **`1,716 Elo`** and decisively defeats ALL THREE top Hugging Face champions on **both US and USSR sides** — including **`63.2%` over 20B-step `Ames`** (`+94 Elo` using **10× fewer decisions**) and **`71.2%` over 11.6B `Allende`** (`+158 Elo`).
+> **Key takeaway (`v3` Side-Split + 16-ckpt Wide SWA):** On **600 completely unseen championship games** (`seed_offset=888000`, `n=200` per champion, pure Greedy policy with **zero test-time search**), `AlphaStruggle v3 Wide SWA (u=19000..22000)` reaches **`1,747 Elo`**, defeating **20B-step `Ames` 2-to-1 (`66.8%`, `+111 Elo`)**, **11.6B `Allende` 3-to-1 (`75.5%`, `+196 Elo`)**, and **13.6B `Harding` (`73.2%`, `+175 Elo`)** across both US and USSR sides using ~7× fewer decisions. Private model weights and full `v1/v2/v3` training logs are archived at `https://huggingface.co/wdlctc/alpha-struggle`.
 
 ### 2. Generational Self-Play & Test-Time IS-MCTS Search Gain
 
