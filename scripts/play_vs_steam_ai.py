@@ -1920,6 +1920,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             cont_items = ocr_roi(perceptor, frame, [0.80, 0.67, 0.99, 0.78])
             cont_hit = next((cxy for t, _, cxy in cont_items if "continue" in t.lower()), None)
             if cont_hit is not None:
+                if has_center_card_preview(frame):
+                    print("[vs_ai] Closing zoomed card preview before Banner Continue -> (0.500, 0.450)", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Banner Continue"})
+                    time.sleep(0.35)
                 print(f"[vs_ai] Banner Continue -> clicking {cont_hit}", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": cont_hit[0], "ny": cont_hit[1], "label": "Banner Continue"})
                 waits = 0
@@ -2798,6 +2802,26 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
             clean_cards = _dedup_cards(raw_cards)
             dealt_ids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
+            expected_deal = 8 if turn <= 3 else 9
+            if 6 <= len(dealt_ids) < expected_deal:
+                # Playdek slides dealt cards in one-by-one (~1.2s for 8-9 cards). Never sync a mid-deal
+                # 6-card snapshot whose x-coordinates will shift left when cards #7-#8 arrive!
+                time.sleep(0.45)
+                f_settle = _capture_raw(hud_url)
+                if f_settle is not None:
+                    frame = f_settle
+                    raw_cards2 = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
+                    clean_cards2 = _dedup_cards(raw_cards2)
+                    dealt_ids2 = [int(c["card_id"]) for c in clean_cards2 if int(c["card_id"]) != 6]
+                    if sorted(dealt_ids2) != sorted(dealt_ids):
+                        print(
+                            f"[vs_ai] T{turn} Headline deal still sliding in ({len(dealt_ids)} -> {len(dealt_ids2)}/{expected_deal} cards) -> waiting to settle",
+                            flush=True,
+                        )
+                        time.sleep(0.35)
+                        continue
+                    clean_cards = clean_cards2
+                    dealt_ids = dealt_ids2
             if len(dealt_ids) >= 6:
                 _req(f"{engine_url}/sync_observed_hand", {"side": "US", "card_ids": dealt_ids})
                 print(f"[vs_ai] Auto-synced T{turn} US hand ({len(dealt_ids)} cards): {[c['name'] for c in clean_cards if c['card_id'] != 6]}", flush=True)
