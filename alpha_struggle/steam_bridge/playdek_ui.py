@@ -846,11 +846,11 @@ def find_open_gamelog_popup_spans(frame: np.ndarray) -> list[tuple[float, float,
         gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
         b = band[:, :, 0].astype(np.int16)
         r = band[:, :, 2].astype(np.int16)
-        return (gray < 78) & ((b - r) <= 12)
+        return (gray < 95) & ((b - r) <= 12)
 
     m_mid = _nonblue_dark(frame[int(0.76 * hh) : int(0.92 * hh), :, :]).mean(axis=0)
     m_bot = _nonblue_dark(frame[int(0.945 * hh) : int(0.990 * hh), :, :]).mean(axis=0)
-    core = (m_mid >= 0.40) & (m_bot >= 0.70)
+    core = (m_mid >= 0.40) & (m_bot >= 0.65)
 
     runs: list[list[int]] = []
     start: int | None = None
@@ -866,9 +866,9 @@ def find_open_gamelog_popup_spans(frame: np.ndarray) -> list[tuple[float, float,
 
     spans: list[tuple[float, float, float]] = []
     for a, b in runs:
-        while a > 0 and m_bot[a - 1] >= 0.75 and (b - a) / float(ww) < 0.205:
+        while a > 0 and m_bot[a - 1] >= 0.70 and (b - a) / float(ww) < 0.205:
             a -= 1
-        while b < ww and m_bot[b] >= 0.75 and (b - a) / float(ww) < 0.205:
+        while b < ww and m_bot[b] >= 0.70 and (b - a) / float(ww) < 0.205:
             b += 1
         if (b - a) / float(ww) >= 0.13:
             x0 = round(a / float(ww), 4)
