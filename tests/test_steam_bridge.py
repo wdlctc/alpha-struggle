@@ -785,11 +785,12 @@ def test_find_open_gamelog_popups_ignores_dark_navy_hand_tray():
     frame[int(0.94 * 640) : 640, :] = (160, 158, 156)
     assert find_open_gamelog_popups(frame) == []
 
-    # Now paint genuine neutral-charcoal open Game Log popups at x=0.40 and x=0.59 spanning y=0.70..0.995
-    for sx in (0.40, 0.59):
-        x0, x1 = int((sx - 0.08) * 1024), int((sx + 0.08) * 1024)
-        frame[int(0.74 * 640) : int(0.995 * 640), x0:x1] = (28, 28, 28)
-    assert find_open_gamelog_popups(frame) == [0.40, 0.59]
+    # Paint neutral-charcoal Headline popup at x=0.40 AND warm dark-brown USSR popup (R-B ~ 22) at x=0.63!
+    frame[int(0.74 * 640) : int(0.995 * 640), int(0.31 * 1024) : int(0.495 * 1024)] = (28, 28, 28)
+    frame[int(0.74 * 640) : int(0.995 * 640), int(0.53 * 1024) : int(0.725 * 1024)] = (24, 32, 46)
+    popups = find_open_gamelog_popups(frame)
+    assert len(popups) == 2
+    assert abs(popups[0] - 0.402) < 0.015 and abs(popups[1] - 0.627) < 0.015
 
 
 def test_gamelog_popup_header_target_validation():

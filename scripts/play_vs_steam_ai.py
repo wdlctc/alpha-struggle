@@ -717,36 +717,19 @@ def _gamelog_popup_matches_target(page_lines: list[str], turn: int, ar: int) -> 
 
 
 def _find_opened_gamelog_popup_xspan(frame: np.ndarray, target_x: float) -> tuple[float, float] | None:
-    """Locate the pixel-exact horizontal span [x0, x1] of an opened neutral-charcoal Game Log popup near target_x.
+    """Locate the pixel-exact horizontal span [x0, x1] of an opened Game Log popup near target_x.
 
-    Eliminates left-edge clipping ('ence(4Ops):') and right-neighbor bleed ('Turn 1,USAF') caused by
-    fixed offsets around RapidOCR header box centers.
+    Delegates to `find_open_gamelog_popup_spans` so both neutral-charcoal Headline/US popups and
+    warm dark-brown USSR popups (e.g. De-Stalinization* with dense beige text) are detected cleanly
+    without left-edge clipping or right-neighbor bleed.
     """
-    h, w = frame.shape[:2]
-    if h < 100 or w < 200:
+    from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popup_spans
+
+    spans = find_open_gamelog_popup_spans(frame)
+    if not spans:
         return None
-    band = frame[int(0.76 * h) : int(0.92 * h), :, :]
-    gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
-    b = band[:, :, 0].astype(np.int16)
-    g = band[:, :, 1].astype(np.int16)
-    r = band[:, :, 2].astype(np.int16)
-    col_neutral_dark = ((gray < 68) & (np.abs(b - r) <= 16) & (np.abs(b - g) <= 16)).mean(axis=0)
-    mask = col_neutral_dark >= 0.50
-    runs: list[tuple[float, float]] = []
-    start: int | None = None
-    for xi in range(w):
-        if mask[xi] and start is None:
-            start = xi
-        elif not mask[xi] and start is not None:
-            if (xi - start) / float(w) >= 0.13:
-                runs.append((start / float(w), xi / float(w)))
-            start = None
-    if start is not None and (w - start) / float(w) >= 0.13:
-        runs.append((start / float(w), 1.0))
-    if not runs:
-        return None
-    best = min(runs, key=lambda ab: abs(0.5 * (ab[0] + ab[1]) - target_x))
-    if abs(0.5 * (best[0] + best[1]) - target_x) > 0.18:
+    best = min(spans, key=lambda item: abs(item[2] - target_x))
+    if abs(best[2] - target_x) > 0.20:
         return None
     return (max(0.01, best[0] - 0.004), min(0.995, best[1] + 0.004))
 
