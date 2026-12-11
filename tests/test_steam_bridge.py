@@ -835,6 +835,26 @@ def test_gamelog_popup_header_target_validation():
     assert abs(span[0] - 0.50) < 0.015 and abs(span[1] - 0.695) < 0.015
 
 
+def test_extract_paired_card_for_ussr_un_intervention():
+    from scripts import play_vs_steam_ai as pvs
+
+    # Exact OCR lines from steam_ai_live_auto.log when USSR played UN Intervention (#32) + NORAD* (#106)
+    un_lines = [
+        "Turn1,USSRAR2",
+        "UN Intervention",
+        "Event:UN Intervention",
+        "USSRplaysNORAD*",
+        "PlaceInfluence(3Ops):",
+        "USSR+3inWestGermany",
+        "[2][3]",
+    ]
+    assert pvs._extract_paired_card_from_gamelog(un_lines, excluded_ids={32}) == 106
+    # Even with left-clipped prefix 'RplaysNORAD*'
+    clipped = ["Turn 1.USSRAR2", "UN Intervention", "nt:UN Intervention", "RplaysNORAD*", "eInfluence(3Ops):"]
+    assert pvs._extract_paired_card_from_gamelog(clipped, excluded_ids={32}) == 106
+
+
+
 
 
 

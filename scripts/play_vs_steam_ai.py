@@ -378,6 +378,25 @@ def _merge_scrolled_gamelog_pages(pages: list[list[str]]) -> list[str]:
     return merged
 
 
+def _extract_paired_card_from_gamelog(lines: list[str], excluded_ids: set[int]) -> int | None:
+    """Extract the secondary/paired card from a multi-card Game Log (e.g. UN Intervention -> 'USSRplaysNORAD*')."""
+    for ln in lines:
+        low_ln = ln.strip().lower()
+        m_kw = re.search(r"(?:plays|discards?|returns?)\s*(.+)$", low_ln)
+        if m_kw:
+            cand = m_kw.group(1).strip()
+            m = _safe_match_card(cand, min_score=0.72, excluded_ids=excluded_ids)
+            if m is not None:
+                return int(m[0])
+    for ln in lines:
+        if "turn " in ln.lower() and ("ar" in ln.lower() or "headline" in ln.lower()):
+            continue
+        m = _safe_match_card(ln, min_score=0.76, excluded_ids=excluded_ids)
+        if m is not None:
+            return int(m[0])
+    return None
+
+
 def _sync_ussr_from_gamelog_lines(
     engine_url: str,
     lines: list[str],
@@ -444,15 +463,20 @@ def _sync_ussr_from_gamelog_lines(
     # Case B: USSR Action Round / Event sub-steps
     summary = _req(f"{engine_url}/summary")
     if summary["decision_player"] == "USSR" and summary["decision_type"] == "SELECT_CARD":
-        cid = modal_card_id if (modal_card_id is not None and modal_card_id not in us_hand_ids) else None
-        if cid is None:
-            for ln in lines:
-                if "turn " in ln.lower() and ("ar" in ln.lower() or "headline" in ln.lower()):
-                    continue
-                m = _safe_match_card(ln, min_score=0.76, excluded_ids=us_hand_ids)
-                if m is not None:
-                    cid = m[0]
-                    break
+        cur_rcid = int(summary.get("resolving_card_id", 0))
+        if cur_rcid != 0:
+            # Already inside a resolving USSR event asking for a secondary card (e.g. UN Intervention #32 -> NORAD*)!
+            cid = _extract_paired_card_from_gamelog(lines, us_hand_ids | {cur_rcid})
+        else:
+            cid = modal_card_id if (modal_card_id is not None and modal_card_id not in us_hand_ids) else None
+            if cid is None:
+                for ln in lines:
+                    if "turn " in ln.lower() and ("ar" in ln.lower() or "headline" in ln.lower()):
+                        continue
+                    m = _safe_match_card(ln, min_score=0.76, excluded_ids=us_hand_ids)
+                    if m is not None:
+                        cid = m[0]
+                        break
         if cid is None:
             print(f"[vs_ai] Could not identify USSR played card from lines={lines}", flush=True)
             return False
@@ -465,19 +489,19 @@ def _sync_ussr_from_gamelog_lines(
             print(f"[vs_ai] SelectCard #{cid} was not legal in shadow engine!", flush=True)
             return False
 
-    # 2. Select Play Mode / Op Mode AND Timing Branch (e.g. USSR plays US-event Containment* / Independent Reds* for Ops -> EVENT_FIRST or OPS_FIRST!)
+    # 2. Select Play Mode / Op Mode, Timing Branch, AND in-event secondary SELECT_CARD (e.g. UN Intervention #32 -> NORAD* -> Place Influence!)
+    low_ns = low.replace(" ", "")
     mode = modal_mode
     if mode is None:
-        low_ns = low.replace(" ", "")
         if "spacerace" in low_ns:
             mode = "space"
         elif "coup" in low:
             mode = "coup"
         elif "realign" in low:
             mode = "realign"
-        elif "placeinfluence" in low_ns:
+        elif "placeinfluence" in low_ns or "einfluence(" in low_ns:
             mode = "influence"
-        elif "event:" in low_ns:
+        elif "event:" in low_ns or "nt:unintervention" in low_ns:
             mode = "event"
         elif "ussr+" in low_ns:
             mode = "influence"
@@ -491,23 +515,45 @@ def _sync_ussr_from_gamelog_lines(
         "influence": ("play_mode_ops_influence", "op_mode_influence"),
         "event": ("play_mode_event", "play_mode_event_first"),
     }
-    for _ in range(3):
+    for _ in range(5):
         summary = _req(f"{engine_url}/summary")
         if summary["decision_player"] != "USSR":
             break
         dt = str(summary["decision_type"])
+        cur_rcid = int(summary.get("resolving_card_id", 0))
+        if dt == "SELECT_CARD" and cur_rcid != 0:
+            # Multi-card USSR event (e.g. UN Intervention #32 pairing with a US-event card like NORAD* #106!)
+            paired_cid = _extract_paired_card_from_gamelog(lines, us_hand_ids | {cur_rcid})
+            if paired_cid is None:
+                break
+            ens_p = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": paired_cid})
+            if not ens_p.get("ok", True):
+                break
+            rec_p = _commit_legal(engine_url, lambda a: a.get("target_card_id") == paired_cid, f"PairedCard #{paired_cid}")
+            if rec_p is None:
+                break
+            continue
         if dt in ("SELECT_PLAY_MODE", "SELECT_OP_MODE"):
-            wanted = sem_prefs.get(mode, ("play_mode_event",))
-            rec = _commit_legal(engine_url, lambda a: a.get("semantic_button") in wanted, f"Mode={mode}")
+            # For UN Intervention (#32) played as Event + paired Ops card, SELECT_PLAY_MODE must choose EVENT first,
+            # while the subsequent SELECT_OP_MODE (for the paired card's Ops) chooses `mode` (influence/coup/realign)!
+            cur_mode = mode
+            if (
+                dt == "SELECT_PLAY_MODE"
+                and int(summary.get("pending_op_card_id", 0)) == 32
+                and ("event:" in low_ns or "unintervention" in low_ns and "plays" in low_ns)
+            ):
+                cur_mode = "event"
+            wanted = sem_prefs.get(cur_mode, ("play_mode_event",))
+            rec = _commit_legal(engine_url, lambda a: a.get("semantic_button") in wanted, f"Mode={cur_mode}")
             if rec is None:
                 # Prefer OPS_INFLUENCE over SPACE/COUP/REALIGN when a non-event card (e.g. China Card #6) falls back
                 rec = _commit_legal(
                     engine_url,
                     lambda a: a.get("semantic_button") in ("play_mode_ops_influence", "op_mode_influence"),
-                    f"FallbackMode({mode})",
+                    f"FallbackMode({cur_mode})",
                 )
             if rec is None:
-                rec = _commit_legal(engine_url, lambda a: a.get("ui_intent") in ("play_mode", "op_mode"), f"FallbackMode({mode})")
+                rec = _commit_legal(engine_url, lambda a: a.get("ui_intent") in ("play_mode", "op_mode"), f"FallbackMode({cur_mode})")
             if rec is None:
                 break
         elif dt == "CHOOSE_TIMING_BRANCH":
@@ -614,8 +660,8 @@ def _finish_current_ussr_card_substeps(engine_url: str, max_steps: int = 16) -> 
             break
         if sh["decision_player"] != "USSR":
             break
-        if sh["decision_type"] == "SELECT_CARD":
-            # NEVER play a fake/placeholder card for USSR!
+        if sh["decision_type"] == "SELECT_CARD" and int(sh.get("resolving_card_id", 0)) == 0:
+            # NEVER play a fake/placeholder AR card for USSR! (In-event resolving_card_id != 0 substeps are allowed.)
             break
         p_u = _req(f"{engine_url}/propose_action")["proposal"]
         if p_u is None or p_u["side"] != "USSR":
