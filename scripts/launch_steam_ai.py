@@ -7,13 +7,16 @@ Automatically ensures both local daemons are running:
 then synchronizes the Steam board according to `--mode` and launches `scripts/play_vs_steam_ai.py`.
 
 Usage (macOS & Windows):
-  # 1. Start from a fresh Steam game already on the Setup ("Place 7 Influence") screen (default):
+  # 1. Smart auto mode (default): NEVER exits an already-open game!
+  #    - If you already opened a game on Setup -> syncs USSR Setup & plays
+  #    - If you already opened a mid-game (Offline or Online) -> imports live board & plays
+  #    - Only if Steam is at Main Menu / Game List / Game Over -> starts a fresh Offline game
   .venv/bin/python scripts/launch_steam_ai.py
 
-  # 2. Fully automatic: create a new Offline game from Steam menu, sync Setup, and play:
+  # 2. Explicitly force-exit any current game and create a brand-new Offline game:
   .venv/bin/python scripts/launch_steam_ai.py --mode new
 
-  # 3. Mid-game takeover / resume after pausing:
+  # 3. Explicitly import an already-open mid-game (Offline or Online):
   .venv/bin/python scripts/launch_steam_ai.py --mode resume
 
   # 4. Play N consecutive games automatically and save logs:
@@ -153,7 +156,39 @@ def _ensure_daemons(
     return spawned, engine_url, hud_url
 
 
+def _detect_auto_mode(hud_url: str) -> str:
+    """Inspect the live Steam screen and pick the safest non-destructive start mode.
+
+    NEVER exits an already-open game:
+      - in_game + Setup screen -> 'setup'
+      - in_game (mid-game / Headline / AR / Online) -> 'resume'
+      - main_menu / offline_game_list / create_game / game_over -> 'new'
+    """
+    from alpha_struggle.steam_bridge.perception import ScreenPerceptor
+    from alpha_struggle.steam_bridge.playdek_menu import _capture_raw, classify_playdek_screen
+    from alpha_struggle.steam_bridge.playdek_ui import ocr_roi
+
+    perceptor = ScreenPerceptor()
+    frame = _capture_raw(hud_url)
+    if frame is None:
+        return "resume"
+    full_lines = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])]
+    scr = classify_playdek_screen(full_lines)
+    if scr in ("main_menu", "offline_game_list", "create_game", "game_over"):
+        print(f"[launch] Mode=auto detected screen='{scr}' -> starting fresh Offline game (mode=new)", flush=True)
+        return "new"
+    top_lines = [t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.22, 0.01, 0.78, 0.14])]
+    top_flat = "".join(ch for ch in " ".join(top_lines) if ch.isalnum())
+    if "setup" in top_flat or "place7influence" in top_flat or "place7lnfluence" in top_flat:
+        print("[launch] Mode=auto detected live Setup screen -> syncing Setup without exiting (mode=setup)", flush=True)
+        return "setup"
+    print(f"[launch] Mode=auto detected active game (screen='{scr}') -> importing live board without exiting (mode=resume)", flush=True)
+    return "resume"
+
+
 def _sync_before_play(mode: str, py_exe: str, hud_url: str, engine_url: str) -> None:
+    if mode == "auto":
+        mode = _detect_auto_mode(hud_url)
     if mode == "attach":
         print("[launch] Mode=attach -> skipping Setup/Board sync, attaching directly to shadow state.", flush=True)
         return
@@ -234,10 +269,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--mode",
-        choices=("setup", "new", "resume", "attach"),
-        default="setup",
-        help="setup: sync current Steam Setup screen (default); new: auto-create new game from menu; "
-        "resume: import mid-game board; attach: directly resume existing shadow state.",
+        choices=("auto", "setup", "resume", "attach", "new"),
+        default="auto",
+        help="auto: smart non-destructive default (keeps open games, only creates new game from menu); "
+        "setup: sync current Steam Setup screen; resume: import open mid-game (Offline/Online); "
+        "attach: directly resume existing shadow state; new: force-exit current game & create new Offline game.",
     )
     p.add_argument(
         "--checkpoint",
