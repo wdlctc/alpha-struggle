@@ -725,6 +725,58 @@ def test_scoring_card_disambiguation_3line_merge_and_drifted_camera_pan(monkeypa
     assert len(drags) == 1
 
 
+def test_scrolled_gamelog_merge_and_cia_revealed_hand_extraction():
+    import scripts.play_vs_steam_ai as pvs
+
+    # Simulate a 3-page vertically scrolled CIA Created* Game Log popup (overflowing Playdek's fixed box)
+    page1 = [
+        "Turn 2, Headline Phase",
+        "CIA Created* & Decolonization",
+        "Event: CIA Created*",
+        "USSR reveals hand:",
+        "Fidel*",
+        "De-Stalinization*",
+        "South America",
+    ]
+    page2 = [
+        "De-Stalinization*",
+        "South America",
+        "Scoring",
+        "Blockade*",
+        "Warsaw Pact Formed*",
+        "Nasser*",
+        "Vietnam Revolts*",
+    ]
+    page3 = [
+        "Nasser*",
+        "Vietnam Revolts*",
+        "Place Influence (1 Ops):",
+        "US +1 in Thailand [1][0]",
+    ]
+    merged = pvs._merge_scrolled_gamelog_pages([page1, page2, page3])
+    assert merged == [
+        "Turn 2, Headline Phase",
+        "CIA Created* & Decolonization",
+        "Event: CIA Created*",
+        "USSR reveals hand:",
+        "Fidel*",
+        "De-Stalinization*",
+        "South America",
+        "Scoring",
+        "Blockade*",
+        "Warsaw Pact Formed*",
+        "Nasser*",
+        "Vietnam Revolts*",
+        "Place Influence (1 Ops):",
+        "US +1 in Thailand [1][0]",
+    ]
+
+    # All 7 revealed USSR cards (including 2-line wrapped South America Scoring #81) must be extracted cleanly!
+    rev_cids = pvs._extract_revealed_ussr_cards_from_gamelog(merged, us_hand_ids=set())
+    assert rev_cids == [8, 33, 81, 10, 16, 15, 9]
+
+
+
 
 
 

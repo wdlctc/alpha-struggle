@@ -265,6 +265,100 @@ def _commit_legal(engine_url: str, predicate, desc: str) -> dict[str, Any] | Non
     return rec
 
 
+def _extract_revealed_ussr_cards_from_gamelog(
+    lines: list[str],
+    us_hand_ids: set[int] | None = None,
+) -> list[int]:
+    """Parse revealed USSR hand card IDs from a (possibly scrolled) Game Log entry such as CIA Created*."""
+    joined_low = " ".join(lines).lower()
+    if not any(k in joined_low for k in ("reveal", "cia created", "ciacreated", "ussr hand", "ussrhand")):
+        return []
+    excluded = set(us_hand_ids or set()) | {6, 26, 62}
+
+    # Collect lines after the reveal/hand header until a subsequent Ops/Turn section starts
+    collecting = False
+    cand_chunks: list[str] = []
+    for ln in lines:
+        low = ln.strip().lower()
+        flat = re.sub(r"[^a-z0-9]", "", low)
+        if not flat:
+            continue
+        if not collecting:
+            if any(k in flat for k in ("reveals", "revealed", "ussrhand", "opponenthand")):
+                collecting = True
+                # Keep any inline card list after ':' on the same line
+                if ":" in ln:
+                    after = ln.split(":", 1)[1].strip()
+                    if after:
+                        cand_chunks.append(after)
+            continue
+        if any(k in flat for k in ("placeinfluence", "coup(", "realignment", "spacerace", "us+", "ussr+", "us-", "ussr-", "turn")):
+            break
+        cand_chunks.append(ln.strip())
+
+    if not cand_chunks:
+        return []
+
+    found: list[int] = []
+    seen: set[int] = set()
+    # First split comma/semicolon-separated items, plus also check 2-line wrapped titles across adjacent chunks
+    tokens: list[str] = []
+    for ch in cand_chunks:
+        parts = [p.strip() for p in re.split(r"[,;•|]", ch) if p.strip()]
+        tokens.extend(parts)
+
+    idx = 0
+    while idx < len(tokens):
+        matched_cid: int | None = None
+        # Try 2-token merge first for wrapped titles (e.g. "South America" + "Scoring", "US/Japan Mutual" + "Defense Pact")
+        if idx + 1 < len(tokens):
+            m2 = _safe_match_card(f"{tokens[idx]} {tokens[idx + 1]}", min_score=0.80, excluded_ids=excluded)
+            m1 = _safe_match_card(tokens[idx], min_score=0.80, excluded_ids=excluded)
+            if m2 is not None and (m1 is None or m2[2] > m1[2] + 0.04):
+                matched_cid = int(m2[0])
+                idx += 2
+        if matched_cid is None:
+            m1 = _safe_match_card(tokens[idx], min_score=0.76, excluded_ids=excluded)
+            if m1 is not None:
+                matched_cid = int(m1[0])
+            idx += 1
+        if matched_cid is not None and matched_cid not in seen:
+            seen.add(matched_cid)
+            found.append(matched_cid)
+    return found
+
+
+def _merge_scrolled_gamelog_pages(pages: list[list[str]]) -> list[str]:
+    """Merge lines OCR'd across top-to-bottom scroll pages of a Playdek Game Log popup without duplicating overlap."""
+    merged: list[str] = []
+    for page in pages:
+        clean_page = [ln.strip() for ln in page if ln and ln.strip()]
+        if not clean_page:
+            continue
+        if not merged:
+            merged.extend(clean_page)
+            continue
+        norm_merged = [re.sub(r"[^a-z0-9]", "", s.lower()) for s in merged]
+        norm_page = [re.sub(r"[^a-z0-9]", "", s.lower()) for s in clean_page]
+        # Find longest suffix of merged matching a prefix of page (typical scroll overlap of 1..5 lines)
+        max_ov = min(len(norm_merged), len(norm_page))
+        overlap = 0
+        for k in range(max_ov, 0, -1):
+            if norm_merged[-k:] == norm_page[:k]:
+                overlap = k
+                break
+        if overlap > 0:
+            merged.extend(clean_page[overlap:])
+        else:
+            # Fallback: skip lines already seen in the last 6 lines of merged
+            recent = set(norm_merged[-6:])
+            for raw_ln, n_ln in zip(clean_page, norm_page):
+                if n_ln and n_ln not in recent:
+                    merged.append(raw_ln)
+                    recent.add(n_ln)
+    return merged
+
+
 def _sync_ussr_from_gamelog_lines(
     engine_url: str,
     lines: list[str],
@@ -280,6 +374,17 @@ def _sync_ussr_from_gamelog_lines(
     joined = "\n".join(lines)
     low = joined.lower()
     us_hand_ids = {int(c["id"]) for c in shadow.get("us_hand", [])}
+
+    # If the (scrolled) Game Log contains revealed USSR cards (e.g. CIA Created* #26 in Headline or AR),
+    # persist ALL of them into shadow's known USSR hand right away!
+    rev_gl_cids = _extract_revealed_ussr_cards_from_gamelog(lines, us_hand_ids=us_hand_ids)
+    if rev_gl_cids:
+        try:
+            _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": rev_gl_cids, "mark_known": True})
+            rev_names = [CARDS_BY_ID.get(c, {}).get("name", f"#{c}") for c in rev_gl_cids]
+            print(f"[vs_ai] Remembered USSR hand from scrolled Game Log ({len(rev_gl_cids)} cards, mark_known=True): {rev_names}", flush=True)
+        except Exception:
+            pass
 
     # Case A: Headline Phase (only need USSR's Headline card!)
     if phase == "HEADLINE" and shadow["decision_type"] == "SELECT_CARD":
@@ -625,6 +730,18 @@ def _read_latest_ussr_gamelog(
         if float(cxy[1]) >= 0.974 and abs(float(cxy[0]) - float(target_xy[0])) < 0.105 and t != target_hdr
     ]
 
+    def _read_popup_page(f_img: np.ndarray, x0_p: float, x1_p: float) -> tuple[list[str], float]:
+        hh, ww = f_img.shape[:2]
+        boxes_p = ocr_roi(perceptor, f_img, [x0_p, 0.64, x1_p, 0.985])
+        dark_b: list[tuple[str, float, list[float]]] = []
+        for t, sc, cxy in boxes_p:
+            px, py = int(cxy[0] * ww), int(cxy[1] * hh)
+            patch = f_img[max(0, py - 10) : min(hh, py + 10), max(0, px - 18) : min(ww, px + 18)]
+            if patch.size > 0 and float(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).mean()) <= 122.0:
+                dark_b.append((t, sc, cxy))
+        max_by = max((float(cxy[1]) for _, _, cxy in dark_b), default=0.0)
+        return [t for t, _, _ in dark_b], max_by
+
     _req(f"{hud_url}/api/click_norm", {"nx": target_xy[0], "ny": 0.972, "label": "Open USSR Game Log"})
     time.sleep(0.55)
     f_open = _capture_raw(hud_url)
@@ -633,24 +750,58 @@ def _read_latest_ussr_gamelog(
         h, w = f_open.shape[:2]
         x0 = max(0.03, float(target_xy[0]) - 0.11)
         x1 = min(0.995, float(target_xy[0]) + 0.12)
+        popup_cx = min(0.95, max(0.08, 0.5 * (x0 + x1)))
         popup_crop = f_open[int(0.74 * h) : int(0.92 * h), int(x0 * w) : int(x1 * w)]
         dark_frac = float((cv2.cvtColor(popup_crop, cv2.COLOR_BGR2GRAY) < 85).mean()) if popup_crop.size > 0 else 0.0
         if dark_frac >= 0.24:
-            boxes = ocr_roi(perceptor, f_open, [x0, 0.64, x1, 0.94])
-            # Keep ONLY lines sitting on the dark Game Log background (filters out bright-white US hand cards peeking on edges!)
-            dark_boxes: list[tuple[str, float, list[float]]] = []
-            for t, sc, cxy in boxes:
-                px, py = int(cxy[0] * w), int(cxy[1] * h)
-                patch = f_open[max(0, py - 10) : min(h, py + 10), max(0, px - 18) : min(w, px + 18)]
-                if patch.size > 0 and float(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).mean()) <= 122.0:
-                    dark_boxes.append((t, sc, cxy))
-            lines = [t for t, _, _ in dark_boxes]
+            page0_lines, max_by = _read_popup_page(f_open, x0, x1)
             # Validate that an actual Game Log popup opened (not stray US hand card text behind a blocking modal!)
-            flat_lines = re.sub(r"[^a-z0-9]", "", " ".join(lines).lower())
-            if lines and not any(
+            flat_lines = re.sub(r"[^a-z0-9]", "", " ".join(page0_lines).lower())
+            if page0_lines and any(
                 k in flat_lines for k in ("turn", "headline", "ussr", "placeinfluence", "coup", "realign", "spacerace", "event")
             ):
-                lines = []
+                pages: list[list[str]] = [page0_lines]
+                # Long entries (CIA Created* revealing 7-8 USSR cards, Lone Gunman, or multi-effect Headline Phase)
+                # overflow the fixed-height Game Log box -> scroll DOWN inside the popup body to capture every line!
+                needs_scroll = (
+                    ar == 0
+                    or max_by >= 0.915
+                    or len(page0_lines) >= 6
+                    or any(k in flat_lines for k in ("cia", "reveal", "hand", "gunman", "ames", "marshall", "decolon", "destalin"))
+                )
+                if needs_scroll:
+                    try:
+                        from alpha_struggle.steam_bridge.window_io import SafeActuator, find_twilight_window
+
+                        win_pop = find_twilight_window()
+                        if win_pop is not None:
+                            act_pop = SafeActuator(dry_run=False)
+                            prev_merged_len = len(page0_lines)
+                            for _scr_i in range(3):
+                                act_pop.drag_norm(
+                                    win_pop,
+                                    popup_cx,
+                                    0.92,
+                                    popup_cx,
+                                    0.76,
+                                    label=f"Scroll Game Log Popup Down #{_scr_i + 1}",
+                                    duration=0.28,
+                                )
+                                time.sleep(0.32)
+                                f_scr = _capture_raw(hud_url)
+                                if f_scr is None:
+                                    break
+                                pg_lines, _ = _read_popup_page(f_scr, x0, x1)
+                                if not pg_lines:
+                                    break
+                                pages.append(pg_lines)
+                                merged_now = _merge_scrolled_gamelog_pages(pages)
+                                if len(merged_now) <= prev_merged_len:
+                                    break
+                                prev_merged_len = len(merged_now)
+                    except Exception:
+                        pass
+                lines = _merge_scrolled_gamelog_pages(pages)
         # Close the opened Game Log popup reliably: in Playdek, opened popups cover y=0.70..0.99 (including
         # their own bottom tab at y=0.972), so click the popup header (y=0.715) first if tall, and verify closed!
         _req(f"{hud_url}/api/click_norm", {"nx": target_xy[0], "ny": 0.715, "label": "Close Game Log Header"})
