@@ -170,9 +170,12 @@ def _detect_auto_mode(hud_url: str) -> str:
     from alpha_struggle.steam_bridge.window_io import find_twilight_window, focus_window
 
     win = find_twilight_window()
-    if win is not None:
-        focus_window(win)
-        time.sleep(0.25)
+    if win is None:
+        raise RuntimeError(
+            "Twilight Struggle window is not open! Please launch Twilight Struggle on Steam first."
+        )
+    focus_window(win)
+    time.sleep(0.25)
 
     perceptor = ScreenPerceptor()
     frame = _capture_raw(hud_url)
