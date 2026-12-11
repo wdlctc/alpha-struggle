@@ -821,6 +821,20 @@ def test_gamelog_popup_header_target_validation():
     assert pvs._gamelog_popup_matches_target(hl_popup, turn=2, ar=1) is False
     assert pvs._gamelog_popup_matches_target(hl_popup, turn=1, ar=0) is False
 
+    # Non-scrolling short popup with 1-char OCR jitter ('lraq' vs 'Iraq') must NOT be appended twice!
+    short_p1 = ["Turn1,USSRAR1", "NATO*", "Place Influence(4Ops):", "USSR+2inlraq[0][3]", "USSR+1inWestGermany", "[3][1]"]
+    short_p2 = ["Turn1,USSRAR1", "NATO*", "PlaceInfluence(4Ops):", "USSR+2inIraq[0][3]", "USSR+1inWestGermany", "[3][1]"]
+    assert pvs._merge_scrolled_gamelog_pages([short_p1, short_p2]) == short_p1
+
+    # Pixel-exact Game Log popup x-span detector finds the charcoal popup box without clipping or navy-tray bleed
+    frame = np.full((640, 1024, 3), (120, 110, 100), dtype=np.uint8)
+    frame[int(0.76 * 640) : int(0.93 * 640), :] = (70, 38, 22)  # dark-navy Player Hand tray
+    frame[int(0.74 * 640) : int(0.99 * 640), int(0.50 * 1024) : int(0.695 * 1024)] = (32, 32, 32)
+    span = pvs._find_opened_gamelog_popup_xspan(frame, target_x=0.61)
+    assert span is not None
+    assert abs(span[0] - 0.50) < 0.015 and abs(span[1] - 0.695) < 0.015
+
+
 
 
 

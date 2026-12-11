@@ -329,7 +329,20 @@ def _extract_revealed_ussr_cards_from_gamelog(
 
 
 def _merge_scrolled_gamelog_pages(pages: list[list[str]]) -> list[str]:
-    """Merge lines OCR'd across top-to-bottom scroll pages of a Playdek Game Log popup without duplicating overlap."""
+    """Merge lines OCR'd across top-to-bottom scroll pages of a Playdek Game Log popup without duplicating overlap.
+
+    Uses fuzzy line similarity (>=0.80) so single-character OCR jitter across captures (e.g. 'lraq' vs 'Iraq')
+    never causes a non-scrolling short popup to be appended twice!
+    """
+    from difflib import SequenceMatcher
+
+    def _sim(a: str, b: str) -> float:
+        if not a or not b:
+            return 0.0
+        if a == b:
+            return 1.0
+        return SequenceMatcher(None, a, b).ratio()
+
     merged: list[str] = []
     for page in pages:
         clean_page = [ln.strip() for ln in page if ln and ln.strip()]
@@ -340,22 +353,28 @@ def _merge_scrolled_gamelog_pages(pages: list[list[str]]) -> list[str]:
             continue
         norm_merged = [re.sub(r"[^a-z0-9]", "", s.lower()) for s in merged]
         norm_page = [re.sub(r"[^a-z0-9]", "", s.lower()) for s in clean_page]
-        # Find longest suffix of merged matching a prefix of page (typical scroll overlap of 1..5 lines)
+        # If the next capture starts with the exact same top header line as page 0 and has no extra tail,
+        # the popup is short and did NOT scroll -> skip it completely!
+        if len(norm_page) <= len(norm_merged) + 1 and _sim(norm_merged[0], norm_page[0]) >= 0.80:
+            matched_cnt = sum(1 for np_ln in norm_page if any(_sim(np_ln, nm_ln) >= 0.80 for nm_ln in norm_merged))
+            if matched_cnt >= max(1, len(norm_page) - 1):
+                continue
+        # Find longest suffix of merged fuzzily matching a prefix of page (typical scroll overlap of 1..5 lines)
         max_ov = min(len(norm_merged), len(norm_page))
         overlap = 0
         for k in range(max_ov, 0, -1):
-            if norm_merged[-k:] == norm_page[:k]:
+            if all(_sim(norm_merged[-k + j], norm_page[j]) >= 0.80 for j in range(k)):
                 overlap = k
                 break
         if overlap > 0:
             merged.extend(clean_page[overlap:])
         else:
-            # Fallback: skip lines already seen in the last 6 lines of merged
-            recent = set(norm_merged[-6:])
+            # Fallback: skip lines fuzzily matching any of the last 8 lines of merged
+            recent = list(norm_merged[-8:])
             for raw_ln, n_ln in zip(clean_page, norm_page):
-                if n_ln and n_ln not in recent:
+                if n_ln and not any(_sim(n_ln, r) >= 0.80 for r in recent):
                     merged.append(raw_ln)
-                    recent.add(n_ln)
+                    recent.append(n_ln)
     return merged
 
 
@@ -644,6 +663,41 @@ def _gamelog_popup_matches_target(page_lines: list[str], turn: int, ar: int) -> 
     return "headline" in body_flat or "adlinephase" in body_flat or "event" in body_flat
 
 
+def _find_opened_gamelog_popup_xspan(frame: np.ndarray, target_x: float) -> tuple[float, float] | None:
+    """Locate the pixel-exact horizontal span [x0, x1] of an opened neutral-charcoal Game Log popup near target_x.
+
+    Eliminates left-edge clipping ('ence(4Ops):') and right-neighbor bleed ('Turn 1,USAF') caused by
+    fixed offsets around RapidOCR header box centers.
+    """
+    h, w = frame.shape[:2]
+    if h < 100 or w < 200:
+        return None
+    band = frame[int(0.76 * h) : int(0.92 * h), :, :]
+    gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
+    b = band[:, :, 0].astype(np.int16)
+    g = band[:, :, 1].astype(np.int16)
+    r = band[:, :, 2].astype(np.int16)
+    col_neutral_dark = ((gray < 68) & (np.abs(b - r) <= 16) & (np.abs(b - g) <= 16)).mean(axis=0)
+    mask = col_neutral_dark >= 0.50
+    runs: list[tuple[float, float]] = []
+    start: int | None = None
+    for xi in range(w):
+        if mask[xi] and start is None:
+            start = xi
+        elif not mask[xi] and start is not None:
+            if (xi - start) / float(w) >= 0.13:
+                runs.append((start / float(w), xi / float(w)))
+            start = None
+    if start is not None and (w - start) / float(w) >= 0.13:
+        runs.append((start / float(w), 1.0))
+    if not runs:
+        return None
+    best = min(runs, key=lambda ab: abs(0.5 * (ab[0] + ab[1]) - target_x))
+    if abs(0.5 * (best[0] + best[1]) - target_x) > 0.18:
+        return None
+    return (max(0.01, best[0] - 0.004), min(0.995, best[1] + 0.004))
+
+
 def _read_latest_ussr_gamelog(
     hud_url: str,
     perceptor: ScreenPerceptor,
@@ -796,8 +850,12 @@ def _read_latest_ussr_gamelog(
     lines: list[str] = []
     if f_open is not None:
         h, w = f_open.shape[:2]
-        x0 = max(0.03, float(target_xy[0]) - 0.11)
-        x1 = min(0.995, float(target_xy[0]) + 0.12)
+        exact_span = _find_opened_gamelog_popup_xspan(f_open, float(target_xy[0]))
+        if exact_span is not None:
+            x0, x1 = exact_span
+        else:
+            x0 = max(0.03, float(target_xy[0]) - 0.11)
+            x1 = min(0.995, float(target_xy[0]) + 0.12)
         popup_cx = min(0.95, max(0.08, 0.5 * (x0 + x1)))
         popup_crop = f_open[int(0.74 * h) : int(0.92 * h), int(x0 * w) : int(x1 * w)]
         dark_frac = float((cv2.cvtColor(popup_crop, cv2.COLOR_BGR2GRAY) < 85).mean()) if popup_crop.size > 0 else 0.0
@@ -850,14 +908,14 @@ def _read_latest_ussr_gamelog(
                         pass
                 lines = _merge_scrolled_gamelog_pages(pages)
         # Close the opened Game Log popup reliably: in Playdek, opened popups cover y=0.70..0.99 (including
-        # their own bottom tab at y=0.972), so click the popup header (y=0.715) first if tall, and verify closed!
-        _req(f"{hud_url}/api/click_norm", {"nx": target_xy[0], "ny": 0.715, "label": "Close Game Log Header"})
+        # their own bottom tab at y=0.972), so click the popup header (popup_cx, 0.715) first if tall, and verify closed!
+        _req(f"{hud_url}/api/click_norm", {"nx": popup_cx, "ny": 0.715, "label": "Close Game Log Header"})
         time.sleep(0.32)
         f_chk_gl = _capture_raw(hud_url)
         if f_chk_gl is not None:
             chk_crop = f_chk_gl[int(0.74 * h) : int(0.92 * h), int(x0 * w) : int(x1 * w)]
             if chk_crop.size > 0 and float((cv2.cvtColor(chk_crop, cv2.COLOR_BGR2GRAY) < 85).mean()) >= 0.24:
-                _req(f"{hud_url}/api/click_norm", {"nx": target_xy[0], "ny": 0.972, "label": "Close Game Log Tab Fallback"})
+                _req(f"{hud_url}/api/click_norm", {"nx": popup_cx, "ny": 0.972, "label": "Close Game Log Tab Fallback"})
                 time.sleep(0.30)
     if len(lines) < 2 and subtitle_lines:
         lines = [target_hdr] + subtitle_lines
@@ -2829,6 +2887,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             last_pan_dir: str | None = None
             last_clicked_cid: str | None = None
             prev_rem = int(shadow.get("remaining_steps", 0))
+            m_setup_rem = re.search(r"place\s*(\d+)", top_txt.lower()) if prop.get("phase") == "SETUP" else None
+            setup_rem_before = int(m_setup_rem.group(1)) if m_setup_rem else None
             while (
                 prop is not None
                 and prop["side"] == "US"
@@ -2854,6 +2914,21 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     _req(f"{hud_url}/api/click_norm", {"nx": nx, "ny": ny_adj, "label": prop["target_country_name"]})
                     if n_clicks > 1:
                         time.sleep(0.22)
+                # During SETUP, verify Playdek actually accepted the click (e.g. 'Place 7 Influence' -> 'Place 6 More')
+                # before committing in shadow! Prevents start/card-deal animations from swallowing all 9 Setup clicks!
+                if prop.get("phase") == "SETUP" and burst == 0 and setup_rem_before is not None:
+                    time.sleep(0.28)
+                    f_s_chk = _capture_raw(hud_url)
+                    if f_s_chk is not None:
+                        top_s_chk = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_s_chk, [0.22, 0.06, 0.78, 0.14]))
+                        m_after = re.search(r"place\s*(\d+)", top_s_chk)
+                        if m_after is not None and int(m_after.group(1)) == setup_rem_before:
+                            print(
+                                f"[vs_ai] Setup click on {prop['target_country_name']} not yet registered by Playdek (still rem={setup_rem_before}) -> waiting & retrying without committing",
+                                flush=True,
+                            )
+                            time.sleep(0.40)
+                            break
                 last_clicked_cid = cid
                 _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
                 steps += 1
