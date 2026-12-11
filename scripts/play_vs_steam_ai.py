@@ -2028,7 +2028,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         top_txt = " ".join(t.lower() for t, _, _ in top_items)
         top_flat = re.sub(r"[^a-z]", "", top_txt)
 
-        if ("waiting" in top_txt or "waitingforopponent" in top_flat or "resolving" in top_txt) and not _has_glowing_right_circle(frame):
+        if (
+            "waiting" in top_txt
+            or "waitingforopponent" in top_flat
+            or "foropponent" in top_flat
+            or "opponenttodecide" in top_flat
+            or "resolving" in top_txt
+        ) and not _has_glowing_right_circle(frame):
             # If US already opened a card/floating-card OpMode menu (e.g. Nasser ResolveEventFirst -> floating card
             # clicked -> Place Influence/Coup/Realignment buttons visible on the right), NEVER dismiss our own card
             # preview or stall on transient 'Waiting...' top-bar text — fall straight through to click the button!
@@ -2623,7 +2629,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     continue
                 print(f"[vs_ai] Waiting for Steam AI to complete T{shadow['turn']} AR{shadow['ar']} (top='{top_txt}')...", flush=True)
                 time.sleep(0.95)
-                if waits >= 20:
+                if waits >= 120:
                     print("[vs_ai] Timed out waiting for USSR Game Log tab. Stopping cleanly.", flush=True)
                     break
                 continue
