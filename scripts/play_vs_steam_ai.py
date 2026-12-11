@@ -500,6 +500,13 @@ def _sync_ussr_from_gamelog_lines(
             wanted = sem_prefs.get(mode, ("play_mode_event",))
             rec = _commit_legal(engine_url, lambda a: a.get("semantic_button") in wanted, f"Mode={mode}")
             if rec is None:
+                # Prefer OPS_INFLUENCE over SPACE/COUP/REALIGN when a non-event card (e.g. China Card #6) falls back
+                rec = _commit_legal(
+                    engine_url,
+                    lambda a: a.get("semantic_button") in ("play_mode_ops_influence", "op_mode_influence"),
+                    f"FallbackMode({mode})",
+                )
+            if rec is None:
                 rec = _commit_legal(engine_url, lambda a: a.get("ui_intent") in ("play_mode", "op_mode"), f"FallbackMode({mode})")
             if rec is None:
                 break
@@ -2300,6 +2307,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
 
                 if modal_card_id is None:
                     # Fallback to Playdek's floating card dock (e.g. Che #107 Coup modal omits card title!)
+                    us_hand_ids = {int(c["id"]) for c in (shadow.get("us_hand") or [])}
                     fc_mod = read_floating_event_card(perceptor, frame)
                     if fc_mod is not None and int(fc_mod[0]) not in us_hand_ids:
                         modal_card_id = int(fc_mod[0])
