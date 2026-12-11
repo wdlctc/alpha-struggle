@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""One-click cross-platform launcher for AlphaStruggle (US) vs Steam Twilight Struggle AI (USSR).
+
+Automatically ensures both local daemons are running:
+  1. :8771  `scripts/shadow_engine_server.py` (C++20 shadow engine + AlphaStruggle policy/value net)
+  2. :8770  `scripts/steam_passplay.py`       (Steam window capture & click bridge)
+then synchronizes the Steam board according to `--mode` and launches `scripts/play_vs_steam_ai.py`.
+
+Usage (macOS & Windows):
+  # 1. Start from a fresh Steam game already on the Setup ("Place 7 Influence") screen (default):
+  .venv/bin/python scripts/launch_steam_ai.py
+
+  # 2. Fully automatic: create a new Offline game from Steam menu, sync Setup, and play:
+  .venv/bin/python scripts/launch_steam_ai.py --mode new
+
+  # 3. Mid-game takeover / resume after pausing:
+  .venv/bin/python scripts/launch_steam_ai.py --mode resume
+
+  # 4. Play N consecutive games automatically and save logs:
+  .venv/bin/python scripts/launch_steam_ai.py --mode new --games 5 --log logs/steam_session.log
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+DEFAULT_CHECKPOINT = ROOT / "runs" / "h100_v3" / "swa_u14600_u16000.pt"
+
+
+def _http_probe(url: str, method: str = "GET", timeout: float = 2.0) -> dict[str, Any] | None:
+    try:
+        data = b"{}" if method == "POST" else None
+        headers = {"Content-Type": "application/json"} if method == "POST" else {}
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _wait_ready(url: str, label: str, method: str = "GET", timeout_s: float = 45.0, proc: subprocess.Popen | None = None) -> dict[str, Any]:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"{label} exited prematurely with code {proc.returncode}")
+        res = _http_probe(url, method=method, timeout=2.0)
+        if res is not None:
+            return res
+        time.sleep(0.5)
+    raise TimeoutError(f"Timed out after {timeout_s:.0f}s waiting for {label} ({url})")
+
+
+def _default_device() -> str:
+    if sys.platform == "darwin":
+        return "mps"
+    return "auto"
+
+
+def _ensure_daemons(
+    py_exe: str,
+    checkpoint: str,
+    device: str,
+    engine_host: str,
+    engine_port: int,
+    hud_host: str,
+    hud_port: int,
+    mcts: bool,
+    profile: str | None,
+    restart_daemons: bool,
+) -> tuple[list[subprocess.Popen], str, str]:
+    engine_url = f"http://{engine_host}:{engine_port}"
+    hud_url = f"http://{hud_host}:{hud_port}"
+    spawned: list[subprocess.Popen] = []
+
+    engine_meta = None if restart_daemons else _http_probe(f"{engine_url}/summary", method="POST")
+    if engine_meta is not None:
+        print(
+            f"[launch] Reusing running shadow engine at {engine_url} "
+            f"(model={engine_meta.get('model_label')}, device={engine_meta.get('device')})",
+            flush=True,
+        )
+    else:
+        ckpt_path = Path(checkpoint)
+        if not checkpoint.startswith("hf:") and not ckpt_path.exists():
+            raise FileNotFoundError(
+                f"Checkpoint not found: {ckpt_path}\n"
+                f"Pass --checkpoint <path-to-.pt> (e.g. runs/h100_v3/swa_u14600_u16000.pt)."
+            )
+        cmd_eng = [
+            py_exe,
+            str(ROOT / "scripts" / "shadow_engine_server.py"),
+            "--checkpoint",
+            str(checkpoint),
+            "--device",
+            device,
+            "--host",
+            engine_host,
+            "--port",
+            str(engine_port),
+        ]
+        if mcts:
+            cmd_eng.append("--mcts")
+        print(f"[launch] Starting shadow engine ({engine_url}, device={device})...", flush=True)
+        p_eng = subprocess.Popen(cmd_eng, cwd=str(ROOT))
+        spawned.append(p_eng)
+        engine_meta = _wait_ready(f"{engine_url}/summary", "shadow_engine_server", method="POST", timeout_s=60.0, proc=p_eng)
+        print(
+            f"[launch] Shadow engine ready: {engine_meta.get('model_label')} on {engine_meta.get('device')}",
+            flush=True,
+        )
+
+    hud_meta = None if restart_daemons else _http_probe(f"{hud_url}/api/state", method="GET")
+    if hud_meta is not None:
+        print(f"[launch] Reusing running Steam bridge HUD at {hud_url}", flush=True)
+    else:
+        cmd_hud = [
+            py_exe,
+            str(ROOT / "scripts" / "steam_passplay.py"),
+            "--engine-url",
+            engine_url,
+            "--host",
+            hud_host,
+            "--port",
+            str(hud_port),
+        ]
+        if profile:
+            cmd_hud.extend(["--profile", profile])
+        print(f"[launch] Starting Steam HUD bridge ({hud_url})...", flush=True)
+        p_hud = subprocess.Popen(cmd_hud, cwd=str(ROOT))
+        spawned.append(p_hud)
+        _wait_ready(f"{hud_url}/api/state", "steam_passplay", method="GET", timeout_s=30.0, proc=p_hud)
+        print(f"[launch] Steam HUD bridge ready at {hud_url}", flush=True)
+
+    return spawned, engine_url, hud_url
+
+
+def _sync_before_play(mode: str, py_exe: str, hud_url: str, engine_url: str) -> None:
+    if mode == "attach":
+        print("[launch] Mode=attach -> skipping Setup/Board sync, attaching directly to shadow state.", flush=True)
+        return
+    if mode == "resume":
+        print("[launch] Mode=resume -> importing live Steam board state...", flush=True)
+        subprocess.run(
+            [py_exe, str(ROOT / "scripts" / "import_steam_state.py"), "--hud-url", hud_url, "--engine-url", engine_url],
+            cwd=str(ROOT),
+            check=True,
+        )
+        return
+
+    from alpha_struggle.steam_bridge.perception import ScreenPerceptor
+    from alpha_struggle.steam_bridge.playdek_menu import restart_fresh_game, sync_fresh_setup_to_shadow
+
+    perceptor = ScreenPerceptor()
+    if mode == "new":
+        print("[launch] Mode=new -> creating fresh Offline game & syncing Setup...", flush=True)
+        res = restart_fresh_game(hud_url, engine_url, perceptor)
+        print(f"[launch] Fresh game ready: phase={res.get('phase') if isinstance(res, dict) else res}", flush=True)
+    elif mode == "setup":
+        print("[launch] Mode=setup -> syncing USSR Setup from current Steam Setup screen...", flush=True)
+        res = sync_fresh_setup_to_shadow(hud_url, engine_url, perceptor)
+        print(
+            f"[launch] Setup synced: phase={res.get('phase')}, player={res.get('decision_player')}, "
+            f"remaining={res.get('remaining_steps')}",
+            flush=True,
+        )
+    else:
+        raise ValueError(f"Unknown mode: {mode}")
+
+
+def _run_driver(
+    py_exe: str,
+    hud_url: str,
+    engine_url: str,
+    max_steps: int,
+    profile: str | None,
+    log_path: Path | None,
+) -> int:
+    cmd = [
+        py_exe,
+        "-u",
+        str(ROOT / "scripts" / "play_vs_steam_ai.py"),
+        "--hud-url",
+        hud_url,
+        "--engine-url",
+        engine_url,
+        "--max-steps",
+        str(max_steps),
+    ]
+    if profile:
+        cmd.extend(["--profile", profile])
+
+    if log_path is None:
+        return subprocess.run(cmd, cwd=str(ROOT)).returncode
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as lf:
+        proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                lf.write(line)
+                lf.flush()
+        except KeyboardInterrupt:
+            proc.terminate()
+            proc.wait(timeout=5)
+            raise
+        return proc.wait()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="One-click launcher for AlphaStruggle (US) vs Steam Twilight Struggle AI (USSR).",
+    )
+    p.add_argument(
+        "--mode",
+        choices=("setup", "new", "resume", "attach"),
+        default="setup",
+        help="setup: sync current Steam Setup screen (default); new: auto-create new game from menu; "
+        "resume: import mid-game board; attach: directly resume existing shadow state.",
+    )
+    p.add_argument(
+        "--checkpoint",
+        type=str,
+        default=str(DEFAULT_CHECKPOINT),
+        help="Path to local .pt checkpoint or hf:<rung_id> (default: runs/h100_v3/swa_u14600_u16000.pt).",
+    )
+    p.add_argument(
+        "--device",
+        type=str,
+        default=_default_device(),
+        help="Torch device for shadow engine (default: mps on macOS, auto on Windows/Linux).",
+    )
+    p.add_argument("--mcts", action="store_true", help="Enable IS-MCTS inside shadow_engine_server.")
+    p.add_argument("--max-steps", type=int, default=1000, help="Max US actions per game (default: 1000).")
+    p.add_argument("--games", type=int, default=1, help="Number of consecutive games to play (default: 1).")
+    p.add_argument("--engine-host", default="127.0.0.1")
+    p.add_argument("--engine-port", type=int, default=8771)
+    p.add_argument("--hud-host", default="127.0.0.1")
+    p.add_argument("--hud-port", type=int, default=8770)
+    p.add_argument("--profile", type=str, default=None, help="Optional explicit configs/steam_layout_*.json path.")
+    p.add_argument("--log", type=str, default=None, help="Optional file path to tee live driver logs.")
+    p.add_argument("--keep-daemons", action="store_true", help="Leave newly spawned :8771/:8770 daemons running after exit.")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    py_exe = sys.executable
+    log_path = Path(args.log).expanduser() if args.log else None
+    spawned: list[subprocess.Popen] = []
+
+    try:
+        spawned, engine_url, hud_url = _ensure_daemons(
+            py_exe=py_exe,
+            checkpoint=args.checkpoint,
+            device=args.device,
+            engine_host=args.engine_host,
+            engine_port=args.engine_port,
+            hud_host=args.hud_host,
+            hud_port=args.hud_port,
+            mcts=args.mcts,
+            profile=args.profile,
+            restart_daemons=False,
+        )
+
+        for game_idx in range(1, max(1, int(args.games)) + 1):
+            cur_mode = args.mode if game_idx == 1 else "new"
+            if args.games > 1:
+                print(f"\n[launch] ========== Game {game_idx}/{args.games} (mode={cur_mode}) ==========", flush=True)
+            _sync_before_play(cur_mode, py_exe, hud_url, engine_url)
+            rc = _run_driver(py_exe, hud_url, engine_url, args.max_steps, args.profile, log_path)
+            print(f"[launch] Game {game_idx}/{args.games} finished (exit_code={rc}).", flush=True)
+            if rc != 0:
+                return rc
+        return 0
+    except KeyboardInterrupt:
+        print("\n[launch] Interrupted by user (Ctrl+C). Stopping cleanly.", flush=True)
+        return 130
+    finally:
+        if spawned and not args.keep_daemons:
+            print(f"[launch] Stopping {len(spawned)} spawned background service(s)...", flush=True)
+            for proc in reversed(spawned):
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=4)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
