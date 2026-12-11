@@ -1476,7 +1476,9 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> None:
             return
         act = SafeActuator(dry_run=False)
         print(f"[vs_ai] Restoring map camera back to default center (from {'Nordics' if pan_dir == 'down' else 'South'})", flush=True)
-        for attempt in range(3):
+        prev_dy: float | None = None
+        gain = 0.58
+        for attempt in range(4):
             f_chk = _capture_raw(hud_url)
             if f_chk is None:
                 break
@@ -1484,18 +1486,21 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> None:
             if abs(cur_dy) < 0.015:
                 print(f"[vs_ai] Map camera centered (dy={cur_dy:+.4f}) after {attempt} drag(s)", flush=True)
                 return
-            # Playdek ignores small drags (~0.045 deadzone); add deadzone compensation so camera actually moves back to 0!
-            mag = min(0.24, abs(cur_dy) + 0.055)
+            # If previous drag overshot across 0 (sign flipped), halve gain so camera converges smoothly instead of oscillating!
+            if prev_dy is not None and (prev_dy * cur_dy < 0):
+                gain *= 0.5
+            prev_dy = cur_dy
+            mag = max(0.032, min(0.13, abs(cur_dy) * gain + 0.012))
             if cur_dy > 0:
                 # Currently panned down (+dy, Nordics visible) -> drag UP to decrease dy back to 0
-                y0 = 0.56
-                y1 = max(0.24, y0 - mag)
+                y0 = 0.54
+                y1 = max(0.28, y0 - mag)
             else:
                 # Currently panned up (-dy, South visible) -> drag DOWN to increase dy back to 0
-                y0 = 0.34
-                y1 = min(0.66, y0 + mag)
-            act.drag_norm(win, 0.30, y0, 0.30, y1, label=f"Restore Map Center #{attempt+1}", duration=0.32)
-            time.sleep(0.38)
+                y0 = 0.36
+                y1 = min(0.62, y0 + mag)
+            act.drag_norm(win, 0.30, y0, 0.30, y1, label=f"Restore Map Center #{attempt+1}", duration=0.30)
+            time.sleep(0.35)
     except Exception:
         pass
 
