@@ -521,8 +521,10 @@ def _read_latest_ussr_gamelog(
     target_xy: list[float] | None = None
     target_hdr: str = ""
     log_tabs: list[tuple[str, float, list[float]]] = []
+    max_attempts = max(4, retries + 2)
+    last_rightmost_sig: str | None = None
 
-    for attempt in range(max(1, retries)):
+    for attempt in range(max_attempts):
         cur_f = frame if attempt == 0 else _capture_raw(hud_url)
         if cur_f is None:
             break
@@ -541,13 +543,16 @@ def _read_latest_ussr_gamelog(
                     target_xy = cxy
                     target_hdr = text
                     break
-            # Pass 2: if OCR garbled the AR digit, match the rightmost 'Turn{turn} USSR AR' header whose digit isn't explicitly another AR
-            if target_xy is None:
+            # Pass 2: ONLY after scrolling to the far right (attempt >= 2 or bar stopped moving),
+            # allow garbled-digit fallback for the rightmost 'Turn{turn} USSR AR' header.
+            cur_rightmost = "|".join(t for t, _, c in log_tabs[-2:]) if log_tabs else ""
+            at_far_right = attempt >= 2 and (last_rightmost_sig is not None and cur_rightmost == last_rightmost_sig)
+            if target_xy is None and (attempt == max_attempts - 1 or at_far_right):
                 for text, _sc, cxy in reversed(log_tabs):
                     if float(cxy[1]) >= 0.975:
                         continue
                     tl = _normalize_gamelog_digits(re.sub(r"[^a-z0-9]", "", text.lower()))
-                    if "ussr" in tl and (f"turn{turn}" in tl or "turn" not in tl):
+                    if "ussr" in tl and f"turn{turn}" in tl:
                         m_other = re.search(r"ussrar(\d+)", tl)
                         if m_other and int(m_other.group(1)) != ar:
                             continue
@@ -566,7 +571,7 @@ def _read_latest_ussr_gamelog(
                     break
         if target_xy is not None:
             break
-        if attempt + 1 < retries:
+        if attempt + 1 < max_attempts:
             # First check if one or more ALREADY-OPEN Game Log popups (dark panels spanning y=0.70..0.99)
             # are physically covering the bottom tab strip! Close them by clicking their headers (y=0.715)
             # before scrolling — dragging across an open popup does nothing!
@@ -583,21 +588,27 @@ def _read_latest_ussr_gamelog(
                 time.sleep(0.25)
                 continue
             # Playdek's bottom Game Log bar only shows ~5 tabs at once and frequently hides the newest
-            # USSR AR tab (AR3..AR7) just off the right edge! Drag the bottom strip left to reveal it.
-            if log_tabs:
+            # USSR AR tab off the right edge! Scroll all the way right (wide drag left on bottom strip)
+            # until the target tab appears or the far-right end is reached.
+            cur_rightmost = "|".join(t for t, _, c in log_tabs[-2:]) if log_tabs else ""
+            if log_tabs and (last_rightmost_sig is None or cur_rightmost != last_rightmost_sig):
+                last_rightmost_sig = cur_rightmost
                 try:
                     from alpha_struggle.steam_bridge.window_io import SafeActuator, find_twilight_window
 
                     win_gl = find_twilight_window()
                     if win_gl is not None:
                         SafeActuator(dry_run=False).drag_norm(
-                            win_gl, 0.78, 0.972, 0.22, 0.972, label="Scroll Game Log Right", duration=0.32
+                            win_gl, 0.86, 0.972, 0.14, 0.972, label="Scroll Game Log Far Right", duration=0.30
                         )
-                        time.sleep(0.35)
+                        time.sleep(0.32)
                         continue
                 except Exception:
                     pass
-            time.sleep(0.55)
+            else:
+                # Already at far right edge of Game Log bar -> no point scrolling further
+                break
+            time.sleep(0.45)
 
     if target_xy is None:
         print(
@@ -1145,14 +1156,13 @@ def _resolve_unexpected_floating_ops(
 
 def _pan_map_for_country(hud_url: str, ny: float, cam_dy: float) -> tuple[float, str | None]:
     """If a country's vertical position `ny + cam_dy` is clipped under the top HUD (<0.112)
-    or bottom hand tray (>0.758), drag the empty Atlantic ocean vertically to pan the map
-    into view and return `(new_cam_dy, pan_dir)` where `pan_dir` is `'down'`, `'up'`, or `None`.
+    or bottom hand tray (>0.758), closed-loop drag the empty Atlantic ocean vertically until the
+    country is cleanly inside [0.112, 0.758], returning `(new_cam_dy, pan_dir)`.
 
-    Handles Norway/Sweden/Denmark/Finland (top pan dy≈+0.103) and Argentina/Uruguay/South Africa
-    (bottom pan dy≈-0.083) cleanly without ever changing Steam's resolution!
+    Handles BOTH edge countries (Nordics ny<0.112, Argentina ny>0.758) AND drifted game cameras
+    (e.g. Playdek auto-scrolling south to cam_dy=-0.08 so East Germany/Poland clip under top HUD!).
     """
-    ny_adj = ny + cam_dy
-    if 0.112 <= ny_adj <= 0.758:
+    if 0.112 <= ny + cam_dy <= 0.758:
         return cam_dy, None
     try:
         from alpha_struggle.steam_bridge.window_io import SafeActuator, find_twilight_window
@@ -1161,23 +1171,39 @@ def _pan_map_for_country(hud_url: str, ny: float, cam_dy: float) -> tuple[float,
         if win is None:
             return cam_dy, None
         act = SafeActuator(dry_run=False)
-        if ny_adj < 0.112:
-            print(f"[vs_ai] Country y={ny_adj:.3f} clipped under top HUD -> panning map DOWN to reveal Nordics", flush=True)
-            act.drag_norm(win, 0.30, 0.35, 0.30, 0.58, label="Pan Map Down (Nordics)", duration=0.35)
-            pan_dir = "down"
-            fallback_dy = 0.1031
-        else:
-            print(f"[vs_ai] Country y={ny_adj:.3f} clipped under hand tray -> panning map UP to reveal South", flush=True)
-            act.drag_norm(win, 0.30, 0.60, 0.30, 0.30, label="Pan Map Up (South)", duration=0.35)
-            pan_dir = "up"
-            fallback_dy = -0.0828
-        time.sleep(0.40)
-        f_pan = _capture_raw(hud_url)
-        if f_pan is not None:
-            new_dy = detect_camera_dy(f_pan)
-            if (ny_adj < 0.112 and new_dy > 0.03) or (ny_adj > 0.758 and new_dy < -0.03):
-                return new_dy, pan_dir
-        return fallback_dy, pan_dir
+        cur_dy = cam_dy
+        pan_dir: str | None = None
+        for _drag_i in range(2):
+            ny_adj = ny + cur_dy
+            if 0.112 <= ny_adj <= 0.758:
+                return cur_dy, pan_dir
+            if ny_adj < 0.112:
+                print(
+                    f"[vs_ai] Country y={ny_adj:.3f} (ny={ny:.3f}, dy={cur_dy:+.3f}) clipped under top HUD -> panning map DOWN",
+                    flush=True,
+                )
+                act.drag_norm(win, 0.30, 0.28, 0.30, 0.66, label="Pan Map Down (Top/Europe)", duration=0.35)
+                pan_dir = "down"
+                fallback_dy = 0.1031
+            else:
+                print(
+                    f"[vs_ai] Country y={ny_adj:.3f} (ny={ny:.3f}, dy={cur_dy:+.3f}) clipped under hand tray -> panning map UP",
+                    flush=True,
+                )
+                act.drag_norm(win, 0.30, 0.66, 0.30, 0.28, label="Pan Map Up (South)", duration=0.35)
+                pan_dir = "up"
+                fallback_dy = -0.0828
+            time.sleep(0.40)
+            f_pan = _capture_raw(hud_url)
+            if f_pan is not None:
+                new_dy = detect_camera_dy(f_pan)
+                if 0.112 <= ny + new_dy <= 0.758:
+                    return new_dy, pan_dir
+                if abs(new_dy - cur_dy) >= 0.015:
+                    cur_dy = new_dy
+                    continue
+            cur_dy = fallback_dy
+        return cur_dy, pan_dir
     except Exception:
         return cam_dy, None
 
@@ -2555,6 +2581,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 continue
             burst = 0
             cam_dy = detect_camera_dy(frame)
+            if abs(cam_dy) >= 0.035:
+                # Re-center drifted Playdek auto-camera (e.g. shifted south hiding East Germany/Poland!) before clicking
+                _restore_map_pan(hud_url, "down" if cam_dy > 0 else "up")
+                f_rec = _capture_raw(hud_url)
+                if f_rec is not None:
+                    frame = f_rec
+                    cam_dy = detect_camera_dy(frame)
             last_pan_dir: str | None = None
             last_clicked_cid: str | None = None
             prev_rem = int(shadow.get("remaining_steps", 0))
@@ -2923,6 +2956,50 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             continue
 
         if intent in ("play_mode", "op_mode"):
+            # Grain Sales to Soviets (#67): Steam draws a real random card from opponent's hidden hand while
+            # shadow drew a different simulated USSR card (`pending_op_card_id`). Remember the real revealed USSR
+            # card (`mark_known=True`) and, if it does NOT match shadow's drawn card (or is Scoring/unreadable),
+            # click "Return It" + commit CONFIRM_DONE so both sides stay 100% aligned and US plays Grain Sales' 2 Ops!
+            if rcid == 67 and shadow.get("decision_type") == "SELECT_PLAY_MODE":
+                gs_stolen = read_floating_event_card(perceptor, frame)
+                steam_stolen_cid = int(gs_stolen[0]) if gs_stolen is not None else None
+                if steam_stolen_cid is None and has_center_card_preview(frame):
+                    c_gs = ocr_roi(perceptor, frame, [0.30, 0.14, 0.70, 0.56])
+                    m_gs = _safe_match_card(" ".join(t for t, _, _ in c_gs[:6]), min_score=0.68)
+                    if m_gs is not None and int(m_gs[0]) != 67:
+                        steam_stolen_cid = int(m_gs[0])
+                if steam_stolen_cid is not None and steam_stolen_cid not in (6, 67):
+                    try:
+                        _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": [steam_stolen_cid], "mark_known": True})
+                    except Exception:
+                        pass
+                shadow_stolen_cid = int(shadow.get("pending_op_card_id") or 0)
+                if steam_stolen_cid is None or steam_stolen_cid != shadow_stolen_cid or steam_stolen_cid in SCORING_CARD_IDS:
+                    if has_center_card_preview(frame):
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Grain Sales Preview"})
+                        time.sleep(0.45)
+                        f_gs = _capture_raw(hud_url)
+                        if f_gs is not None:
+                            frame = f_gs
+                    gs_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
+                    ret_hit = next(
+                        (cxy for t, _, cxy in gs_items if any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("returnit", "returncard", "return"))),
+                        None,
+                    )
+                    if ret_hit is not None:
+                        ret_act = _pick_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done")
+                        if ret_act is not None:
+                            print(
+                                f"[vs_ai] Grain Sales (#67) stolen card mismatch (steam=#{steam_stolen_cid} vs shadow=#{shadow_stolen_cid}) "
+                                f"-> clicking 'Return It' {ret_hit} & taking 2 Ops cleanly!",
+                                flush=True,
+                            )
+                            _req(f"{hud_url}/api/click_norm", {"nx": ret_hit[0], "ny": ret_hit[1], "label": "Grain Sales Return It"})
+                            _req(f"{engine_url}/commit_action", {"flat_action_id": ret_act["flat_action_id"]})
+                            steps += 1
+                            waits = 0
+                            time.sleep(0.75)
+                            continue
             sem = prop.get("semantic_button", "")
             btn = _match_right_button(right_items, sem)
             if btn is None:
@@ -3076,7 +3153,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     frame = f_new
             done_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
             done_hit = next(
-                (cxy for t, _, cxy in done_items if any(k in t.lower() for k in ("done", "decline", "skip", "pass", "cancel", "continue"))),
+                (cxy for t, _, cxy in done_items if any(k in t.lower() for k in ("return", "done", "decline", "skip", "pass", "cancel", "continue"))),
                 None,
             )
             tx, ty = done_hit if done_hit is not None else (0.960, 0.420)

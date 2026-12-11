@@ -114,6 +114,22 @@ def match_card_title(raw_text: str, min_score: float = 0.68) -> tuple[int, str, 
     for cid, cname, cnorm, cflat, ctoks in _CARD_INDEX:
         if norm == cnorm or flat == cflat:
             return cid, cname, 1.0
+        # Strict geographic-region disambiguation for the 7 Scoring cards so truncated OCR lines like
+        # "AMERICA SCORING" (from 2/3-line "SOUTH\nAMERICA\nSCORING") NEVER fuzzy-match "Africa Scoring" (#79)!
+        if cid == 79 and "afr" not in flat:
+            continue
+        if cid == 2 and "eur" not in flat:
+            continue
+        if cid == 3 and not ("mid" in flat or "east" in flat):
+            continue
+        if cid == 38 and not ("southeast" in flat or "seasia" in flat or ("south" in flat and "asia" in flat)):
+            continue
+        if cid == 1 and ("southeast" in flat or "seasia" in flat or "asia" not in flat):
+            continue
+        if cid == 37 and ("south" in flat or "outh" in flat or ("cent" not in flat and "cnt" not in flat)):
+            continue
+        if cid == 81 and ("cent" in flat or ("south" not in flat and "outh" not in flat and not flat.startswith("samerica") and "souamerica" not in flat)):
+            continue
         # Compare both spaced and space-stripped forms (critical for condensed card headers!)
         seq_spaced = SequenceMatcher(None, norm, cnorm).ratio()
         seq_flat = SequenceMatcher(None, flat, cflat).ratio()
@@ -274,12 +290,15 @@ class ScreenPerceptor:
         for b in boxes:
             candidates.append((b.text, b.score, b.bbox_norm))
 
-        # Merge horizontally aligned vertical neighbors (same card title wrapped onto 2 lines)
+        # Merge horizontally aligned vertical neighbors (2-line and 3-line card titles like
+        # "SOUTH\nAMERICA\nSCORING", "CENTRAL\nAMERICA\nSCORING", "MIDDLE EAST\nSCORING")
+        pairs: list[tuple[int, int]] = []
         for i, a in enumerate(boxes):
             for j, b in enumerate(boxes):
                 if i == j:
                     continue
                 if abs(a.center_norm[0] - b.center_norm[0]) < 0.06 and 0.0 < (b.center_norm[1] - a.center_norm[1]) < 0.045:
+                    pairs.append((i, j))
                     merged_text = f"{a.text} {b.text}"
                     merged_bbox = [
                         min(a.bbox_norm[0], b.bbox_norm[0]),
@@ -288,6 +307,20 @@ class ScreenPerceptor:
                         max(a.bbox_norm[3], b.bbox_norm[3]),
                     ]
                     candidates.append((merged_text, min(a.score, b.score), merged_bbox))
+        for i, j in pairs:
+            a, b = boxes[i], boxes[j]
+            for k, c in enumerate(boxes):
+                if k in (i, j):
+                    continue
+                if abs(b.center_norm[0] - c.center_norm[0]) < 0.06 and 0.0 < (c.center_norm[1] - b.center_norm[1]) < 0.045:
+                    merged_text = f"{a.text} {b.text} {c.text}"
+                    merged_bbox = [
+                        min(a.bbox_norm[0], b.bbox_norm[0], c.bbox_norm[0]),
+                        min(a.bbox_norm[1], b.bbox_norm[1], c.bbox_norm[1]),
+                        max(a.bbox_norm[2], b.bbox_norm[2], c.bbox_norm[2]),
+                        max(a.bbox_norm[3], b.bbox_norm[3], c.bbox_norm[3]),
+                    ]
+                    candidates.append((merged_text, min(a.score, b.score, c.score), merged_bbox))
 
         best_by_cid: dict[int, DetectedCard] = {}
         for text, ocr_conf, bbox in candidates:

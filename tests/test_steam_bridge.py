@@ -674,6 +674,58 @@ def test_cuban_missile_crisis_active_icon_never_traps_agent(monkeypatch):
     assert synced_payloads[-1]["cmc_us"] is True
 
 
+def test_scoring_card_disambiguation_3line_merge_and_drifted_camera_pan(monkeypatch):
+    from alpha_struggle.steam_bridge.perception import OCRBox, ScreenPerceptor, match_card_title
+    import scripts.play_vs_steam_ai as pvs
+
+    # 1. Truncated "AMERICA SCORING" must NEVER mis-match #79 Africa Scoring!
+    assert match_card_title("AMERICA SCORING", min_score=0.55) is None
+    assert match_card_title("SOUTH AMERICA SCORING")[0] == 81
+    assert match_card_title("S. AMERICA SCORING")[0] == 81
+    assert match_card_title("CENTRAL AMERICA SCORING")[0] == 37
+    assert match_card_title("AFRICA SCORING")[0] == 79
+    assert match_card_title("SOUTHEAST ASIA SCORING")[0] == 38
+    assert match_card_title("ASIA SCORING")[0] == 1
+
+    # 2. 3-line stacked title ("SOUTH" / "AMERICA" / "SCORING") merges cleanly into #81 South America Scoring (never #79!)
+    p = ScreenPerceptor()
+    fake_boxes = [
+        OCRBox(text="SOUTH", score=0.98, bbox_norm=[0.40, 0.820, 0.46, 0.838], center_norm=[0.43, 0.829]),
+        OCRBox(text="AMERICA", score=0.99, bbox_norm=[0.40, 0.840, 0.46, 0.858], center_norm=[0.43, 0.849]),
+        OCRBox(text="SCORING", score=0.99, bbox_norm=[0.40, 0.860, 0.46, 0.878], center_norm=[0.43, 0.869]),
+    ]
+    monkeypatch.setattr(p, "ocr_roi", lambda _f, _r: fake_boxes)
+    detected = p.detect_hand_cards(np.zeros((640, 1024, 3), dtype=np.uint8), [0.06, 0.77, 0.94, 0.95])
+    cids = [c.card_id for c in detected]
+    assert 81 in cids
+    assert 79 not in cids
+
+    # 3. _pan_map_for_country: when East Germany (ny=0.1312) is clipped under top HUD due to cam_dy=-0.08,
+    #    dragging back to new_dy=0.00 brings 0.1312 cleanly into [0.112, 0.758] -> MUST return 0.00, NOT fallback_dy=+0.1031!
+    drags: list[tuple[float, float]] = []
+
+    class FakeActuator:
+        def __init__(self, dry_run=False):
+            pass
+
+        def drag_norm(self, win, x0, y0, x1, y1, label="", duration=0.3):
+            drags.append((y0, y1))
+
+    import alpha_struggle.steam_bridge.window_io as wio
+
+    monkeypatch.setattr(wio, "find_twilight_window", lambda: object())
+    monkeypatch.setattr(wio, "SafeActuator", FakeActuator)
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: np.zeros((640, 1024, 3), dtype=np.uint8))
+    monkeypatch.setattr(pvs, "detect_camera_dy", lambda _f: 0.0)
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    new_dy, pan_dir = pvs._pan_map_for_country("http://127.0.0.1:8770", 0.1312, -0.08)
+    assert pan_dir == "down"
+    assert new_dy == 0.0
+    assert len(drags) == 1
+
+
+
 
 
 
