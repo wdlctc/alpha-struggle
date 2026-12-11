@@ -167,10 +167,17 @@ def _detect_auto_mode(hud_url: str) -> str:
     from alpha_struggle.steam_bridge.perception import ScreenPerceptor
     from alpha_struggle.steam_bridge.playdek_menu import _capture_raw, classify_playdek_screen
     from alpha_struggle.steam_bridge.playdek_ui import ocr_roi
+    from alpha_struggle.steam_bridge.window_io import find_twilight_window, focus_window
+
+    win = find_twilight_window()
+    if win is not None:
+        focus_window(win)
+        time.sleep(0.25)
 
     perceptor = ScreenPerceptor()
     frame = _capture_raw(hud_url)
     if frame is None:
+        print("[launch] Mode=auto could not capture live frame -> falling back to mode=resume (non-destructive)", flush=True)
         return "resume"
     full_lines = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])]
     scr = classify_playdek_screen(full_lines)

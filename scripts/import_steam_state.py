@@ -521,6 +521,7 @@ def main() -> None:
         override_phase=args.phase,
         override_player=args.player,
         override_ar=args.ar,
+        allow_turn_regression=True,
     )
 
 

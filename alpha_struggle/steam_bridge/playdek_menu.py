@@ -45,6 +45,16 @@ def _http_json(url: str, body: dict[str, Any] | None = None, method: str = "POST
 def _capture_raw(hud_url: str) -> np.ndarray | None:
     res = _http_json(f"{hud_url}/api/capture")
     if not res.get("ok"):
+        try:
+            from alpha_struggle.steam_bridge.window_io import find_twilight_window, focus_window
+
+            win = find_twilight_window()
+            if win is not None and focus_window(win):
+                time.sleep(0.25)
+                res = _http_json(f"{hud_url}/api/capture")
+        except Exception:
+            pass
+    if not res.get("ok"):
         return None
     with urllib.request.urlopen(f"{hud_url}/api/raw_frame.jpg", timeout=15) as resp:
         raw = resp.read()
