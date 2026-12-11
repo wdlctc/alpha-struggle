@@ -514,8 +514,7 @@ def test_mac_layout_recalibrated_and_rec_only_before_trim():
     patch[3:15, 5:14] = (245, 245, 245)  # white digit blob on royal-blue US controlled tile
     val = iss._ocr_tile_digit(FakePerceptor(), patch, "US", is_controlled=True)
     assert val == 9
-    assert calls[0].startswith("det:")
-    assert calls[1] == "rec_only"
+    assert calls[0] == "rec_only"
 
 
 def test_ussr_gamelog_event_vs_influence_classification():

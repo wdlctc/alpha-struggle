@@ -1820,7 +1820,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 print(f"[vs_ai] Banner Continue -> clicking {cont_hit}", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": cont_hit[0], "ny": cont_hit[1], "label": "Banner Continue"})
                 waits = 0
-                time.sleep(0.7)
+                time.sleep(0.35)
                 continue
             # Also handle Grain Sales ("Return It") and optional right-edge blue banners ("Done / Decline / Skip / Pass / End Turn")
             # Restrict x >= 0.87 so we never accidentally click Game Log tooltip text on the left side of this ROI!
@@ -1860,10 +1860,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 print(f"[vs_ai] Right-bottom action banner '{opt_hit[0]}' -> clicking {opt_hit[1]}", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": opt_hit[1][0], "ny": opt_hit[1][1], "label": f"Banner {opt_hit[0]}"})
                 waits = 0
-                time.sleep(0.85)
+                time.sleep(0.45)
                 continue
 
-        if (waits >= 3 and loop_idx % 3 == 0) or loop_idx % 12 == 0:
+        if (waits >= 3 and loop_idx % 3 == 0) or loop_idx % 20 == 0:
             full_lines = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])]
             scr_kind = classify_playdek_screen(full_lines)
             if scr_kind in ("game_over", "offline_game_list"):
@@ -1882,7 +1882,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         if ("waiting" in top_txt or "waitingforopponent" in top_flat or "resolving" in top_txt) and not _has_glowing_right_circle(frame):
             waits += 1
             is_us_choice_wait = False
-            if waits >= 3 and waits % 3 == 0 and has_center_card_preview(frame):
+            if waits >= 2 and waits % 2 == 0 and has_center_card_preview(frame):
                 # First verify it is NOT an interactive US choice dialog (e.g. Olympic Games Participate/Boycott,
                 # Summit DEFCON, Chernobyl Region, Wargames) before dismissing! Never click (0.645, 0.580) which
                 # sits directly on the second choice button ('Boycott')!
@@ -1927,14 +1927,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     continue
                 if waits == 1 or waits % 8 == 0:
                     print(f"[vs_ai] Waiting on Steam ('{top_txt}')...", flush=True)
-                time.sleep(0.75)
+                time.sleep(0.35)
                 continue
 
         if "commit" in top_txt:
             print("[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)", flush=True)
             _req(f"{hud_url}/api/click_norm", {"nx": 0.960, "ny": 0.420, "label": "Commit Your Decision"})
             waits = 0
-            time.sleep(0.8)
+            time.sleep(0.40)
             continue
 
         # Self-heal if Steam is prompting 'Select Coup / Realignment / War Country' while shadow is not on US POINT_NODE
@@ -2635,10 +2635,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             # If a zoomed card preview is open (e.g. clicking a Headline card right before Playdek finished
             # entering Headline popped it out of the hand tray into center preview!), close it first so
             # the card returns to the hand tray before scanning!
-            if has_center_card_preview(frame) and not is_trap_modal:
+            if has_center_card_preview(frame):
                 print("[vs_ai] Closing zoomed card preview before scanning US hand -> (0.500, 0.450)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Hand Scan"})
-                time.sleep(0.45)
+                time.sleep(0.30)
                 f_unzoom = _capture_raw(hud_url)
                 if f_unzoom is not None:
                     frame = f_unzoom
@@ -2782,12 +2782,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     break
                 prev_rem = cur_rem
                 prop = _req(f"{engine_url}/propose_action")["proposal"]
-                time.sleep(0.20 if sh_now.get("phase") == "SETUP" else (0.14 if int(prop.get("resolving_card_id", 0) if prop else 0) else 0.10))
+                time.sleep(0.18 if sh_now.get("phase") == "SETUP" else (0.10 if int(prop.get("resolving_card_id", 0) if prop else 0) else 0.06))
             if last_pan_dir is not None:
-                time.sleep(0.25)
+                time.sleep(0.20)
                 _restore_map_pan(hud_url, last_pan_dir)
             if burst > 0:
-                time.sleep(0.65)
+                time.sleep(0.32)
             continue
 
         if intent == "select_card" and prop.get("target_card_id") is not None:
@@ -3103,7 +3103,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.960, "ny": 0.420, "label": "Dismiss Own Scoring Modal"})
                 time.sleep(0.9)
             else:
-                time.sleep(0.45)
+                time.sleep(0.25)
             continue
 
         if intent in ("play_mode", "op_mode"):
@@ -3313,7 +3313,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
             steps += 1
             waits = 0
-            time.sleep(0.65)
+            time.sleep(0.35)
             continue
 
         print(f"[vs_ai] Unhandled US intent '{intent}' ({prop['action_name']}). Pausing.", flush=True)

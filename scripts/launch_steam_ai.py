@@ -38,7 +38,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-DEFAULT_CHECKPOINT = ROOT / "runs" / "h100_v3" / "swa_u14600_u16000.pt"
+_CANDIDATE_CHECKPOINTS = (
+    ROOT / "runs" / "h100_v3" / "swa_wide_u19000_u22000.pt",
+    ROOT / "runs" / "h100_v3" / "best.pt",
+    ROOT / "runs" / "h100_v3" / "swa_u14600_u16000.pt",
+)
+DEFAULT_CHECKPOINT = next((p for p in _CANDIDATE_CHECKPOINTS if p.exists()), _CANDIDATE_CHECKPOINTS[0])
 
 
 def _http_probe(url: str, method: str = "GET", timeout: float = 2.0) -> dict[str, Any] | None:

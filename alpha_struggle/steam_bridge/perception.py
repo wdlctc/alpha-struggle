@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
+from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
 from typing import Any
@@ -232,15 +235,20 @@ class ScreenPerceptor:
         self.min_card_score = float(min_card_score)
         self.min_button_score = float(min_button_score)
         self._ocr: Any = None
+        self._roi_cache: OrderedDict[tuple[int, int, tuple[int, int, int, int], bytes], list[OCRBox]] = OrderedDict()
 
     def _get_ocr(self) -> Any:
         if self._ocr is None:
             from rapidocr_onnxruntime import RapidOCR
 
+            n_thr = min(6, max(4, (os.cpu_count() or 4)))
             try:
-                self._ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+                self._ocr = RapidOCR(intra_op_num_threads=n_thr, inter_op_num_threads=1, use_cls=False)
             except TypeError:
-                self._ocr = RapidOCR()
+                try:
+                    self._ocr = RapidOCR(intra_op_num_threads=n_thr, inter_op_num_threads=1)
+                except TypeError:
+                    self._ocr = RapidOCR()
         return self._ocr
 
     def ocr_roi(self, frame_bgr: np.ndarray, roi: list[float] | tuple[float, float, float, float]) -> list[OCRBox]:
@@ -254,10 +262,25 @@ class ScreenPerceptor:
         if crop.size == 0:
             return []
 
+        # Fast exact-ROI cache (<0.05ms): eliminates duplicate OCR calls on unchanged frames/regions
+        # (e.g. top_probe + top_bar in the same loop, or idle Waiting-on-Steam polling loops).
+        crop_sig = hashlib.blake2b(np.ascontiguousarray(crop[::2, ::2]).tobytes(), digest_size=8).digest()
+        cache_key = (w, h, (x0, y0, x1, y1), crop_sig)
+        cached = self._roi_cache.get(cache_key)
+        if cached is not None:
+            self._roi_cache.move_to_end(cache_key)
+            return list(cached)
+
         ocr = self._get_ocr()
-        result, _ = ocr(crop)
+        try:
+            result, _ = ocr(crop, use_cls=False)
+        except TypeError:
+            result, _ = ocr(crop)
         boxes: list[OCRBox] = []
         if not result:
+            self._roi_cache[cache_key] = []
+            if len(self._roi_cache) > 48:
+                self._roi_cache.popitem(last=False)
             return boxes
 
         for item in result:
@@ -276,6 +299,9 @@ class ScreenPerceptor:
                     center_norm=[round(0.5 * (bx0 + bx1), 4), round(0.5 * (by0 + by1), 4)],
                 )
             )
+        self._roi_cache[cache_key] = list(boxes)
+        if len(self._roi_cache) > 48:
+            self._roi_cache.popitem(last=False)
         return boxes
 
     def detect_hand_cards(
