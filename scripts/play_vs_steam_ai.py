@@ -567,6 +567,21 @@ def _read_latest_ussr_gamelog(
         if target_xy is not None:
             break
         if attempt + 1 < retries:
+            # First check if one or more ALREADY-OPEN Game Log popups (dark panels spanning y=0.70..0.99)
+            # are physically covering the bottom tab strip! Close them by clicking their headers (y=0.715)
+            # before scrolling — dragging across an open popup does nothing!
+            h_gl, w_gl = cur_f.shape[:2]
+            closed_any_open = False
+            for sx_open in (0.20, 0.40, 0.59, 0.78):
+                p_open = cur_f[int(0.75 * h_gl) : int(0.92 * h_gl), int((sx_open - 0.06) * w_gl) : int((sx_open + 0.06) * w_gl)]
+                if p_open.size > 0 and float((cv2.cvtColor(p_open, cv2.COLOR_BGR2GRAY) < 65).mean()) >= 0.45:
+                    print(f"[vs_ai] Closing open Game Log popup covering bottom bar near x={sx_open:.2f} -> ({sx_open:.2f}, 0.715)", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": sx_open, "ny": 0.715, "label": "Close Covering Game Log Popup"})
+                    closed_any_open = True
+                    time.sleep(0.32)
+            if closed_any_open:
+                time.sleep(0.25)
+                continue
             # Playdek's bottom Game Log bar only shows ~5 tabs at once and frequently hides the newest
             # USSR AR tab (AR3..AR7) just off the right edge! Drag the bottom strip left to reveal it.
             if log_tabs:
@@ -625,15 +640,15 @@ def _read_latest_ussr_gamelog(
                 k in flat_lines for k in ("turn", "headline", "ussr", "placeinfluence", "coup", "realign", "spacerace", "event")
             ):
                 lines = []
-        # Toggle the exact same bottom Game Log tab to close the popup cleanly (clicking ocean does NOT close it!)
-        _req(f"{hud_url}/api/click_norm", {"nx": target_xy[0], "ny": 0.972, "label": "Close Game Log Tab"})
+        # Close the opened Game Log popup reliably: in Playdek, opened popups cover y=0.70..0.99 (including
+        # their own bottom tab at y=0.972), so click the popup header (y=0.715) first if tall, and verify closed!
+        _req(f"{hud_url}/api/click_norm", {"nx": target_xy[0], "ny": 0.715, "label": "Close Game Log Header"})
         time.sleep(0.32)
-        # Tall popups (e.g. "Lone Gunman" revealing 5 cards) can extend over their own bottom tab -> verify closed!
         f_chk_gl = _capture_raw(hud_url)
         if f_chk_gl is not None:
             chk_crop = f_chk_gl[int(0.74 * h) : int(0.92 * h), int(x0 * w) : int(x1 * w)]
             if chk_crop.size > 0 and float((cv2.cvtColor(chk_crop, cv2.COLOR_BGR2GRAY) < 85).mean()) >= 0.24:
-                _req(f"{hud_url}/api/click_norm", {"nx": target_xy[0], "ny": 0.715, "label": "Close Tall Game Log Header"})
+                _req(f"{hud_url}/api/click_norm", {"nx": target_xy[0], "ny": 0.972, "label": "Close Game Log Tab Fallback"})
                 time.sleep(0.30)
     if len(lines) < 2 and subtitle_lines:
         lines = [target_hdr] + subtitle_lines
