@@ -9,7 +9,9 @@ Designed strictly for local offline Steam Pass & Play (hotseat) mode:
 from __future__ import annotations
 
 import ctypes
+import os
 import platform
+import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -233,6 +235,47 @@ def find_twilight_window(title_keywords: tuple[str, ...] = ("twilight struggle",
         except Exception:
             return None
 
+    return None
+
+
+def launch_twilight_struggle(
+    timeout_s: float = 60.0,
+    app_id: int = 406290,
+    log_fn: Any = print,
+) -> WindowRect | None:
+    """Launch Steam Twilight Struggle (AppID 406290) from scratch if not already open and wait for its window.
+
+    Cross-platform:
+      - macOS:   `open steam://rungameid/406290`
+      - Windows: `os.startfile('steam://rungameid/406290')`
+      - Linux:   `xdg-open steam://rungameid/406290`
+    """
+    existing = find_twilight_window()
+    if existing is not None:
+        focus_window(existing)
+        return existing
+
+    steam_uri = f"steam://rungameid/{int(app_id)}"
+    sys_name = platform.system()
+    log_fn(f"[launch] Twilight Struggle not running -> starting via Steam ({steam_uri})...")
+    if sys_name == "Darwin":
+        subprocess.Popen(["open", steam_uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif sys_name == "Windows":
+        try:
+            os.startfile(steam_uri)  # type: ignore[attr-defined]
+        except Exception:
+            subprocess.Popen(["cmd", "/c", "start", "", steam_uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        subprocess.Popen(["xdg-open", steam_uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    deadline = time.time() + float(timeout_s)
+    while time.time() < deadline:
+        win = find_twilight_window()
+        if win is not None:
+            log_fn(f"[launch] Twilight Struggle window detected ({win.width}x{win.height}, pid={win.pid})")
+            focus_window(win)
+            return win
+        time.sleep(1.0)
     return None
 
 

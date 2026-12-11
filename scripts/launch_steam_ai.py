@@ -7,20 +7,24 @@ Automatically ensures both local daemons are running:
 then synchronizes the Steam board according to `--mode` and launches `scripts/play_vs_steam_ai.py`.
 
 Usage (macOS & Windows):
-  # 1. Smart auto mode (default): NEVER exits an already-open game!
+  # 1. Smart auto mode (default): NEVER exits an already-open game, and auto-launches Steam TS if closed!
+  #    - If Twilight Struggle is closed -> launches Steam App 406290, waits for Main Menu & starts playing
   #    - If you already opened a game on Setup -> syncs USSR Setup & plays
   #    - If you already opened a mid-game (Offline or Online) -> imports live board & plays
-  #    - Only if Steam is at Main Menu / Game List / Game Over -> starts a fresh Offline game
+  #    - If Steam is at Main Menu / Game List / Game Over -> starts a fresh Offline game
   .venv/bin/python scripts/launch_steam_ai.py
 
-  # 2. Explicitly force-exit any current game and create a brand-new Offline game:
+  # 2. Explicit cold startup from closed app (launch Steam TS -> wait for splash/Main Menu -> start & play):
+  .venv/bin/python scripts/launch_steam_ai.py --mode startup
+
+  # 3. Explicitly force-exit any current game and create a brand-new Offline game:
   .venv/bin/python scripts/launch_steam_ai.py --mode new
 
-  # 3. Explicitly import an already-open mid-game (Offline or Online):
+  # 4. Explicitly import an already-open mid-game (Offline or Online):
   .venv/bin/python scripts/launch_steam_ai.py --mode resume
 
-  # 4. Play N consecutive games automatically and save logs:
-  .venv/bin/python scripts/launch_steam_ai.py --mode new --games 5 --log logs/steam_session.log
+  # 5. Play N consecutive games automatically and save logs:
+  .venv/bin/python scripts/launch_steam_ai.py --mode startup --games 5 --log logs/steam_session.log
 """
 
 from __future__ import annotations
@@ -156,37 +160,70 @@ def _ensure_daemons(
     return spawned, engine_url, hud_url
 
 
-def _detect_auto_mode(hud_url: str) -> str:
-    """Inspect the live Steam screen and pick the safest non-destructive start mode.
+def _ensure_game_ready(hud_url: str, allow_launch: bool = True, boot_timeout_s: float = 45.0) -> str:
+    """Ensure Twilight Struggle is open, past Playdek's splash/loading screen, and return classified screen name."""
+    from alpha_struggle.steam_bridge.perception import ScreenPerceptor
+    from alpha_struggle.steam_bridge.playdek_menu import _capture_raw, classify_playdek_screen
+    from alpha_struggle.steam_bridge.playdek_ui import ocr_roi
+    from alpha_struggle.steam_bridge.window_io import find_twilight_window, focus_window, launch_twilight_struggle
+
+    win = find_twilight_window()
+    freshly_launched = False
+    if win is None:
+        if not allow_launch:
+            raise RuntimeError(
+                "Twilight Struggle window is not open! Launch Twilight Struggle on Steam first (or omit --no-launch-game)."
+            )
+        win = launch_twilight_struggle(timeout_s=60.0)
+        if win is None:
+            raise TimeoutError("Timed out after 60s waiting for Twilight Struggle window to appear after Steam launch.")
+        freshly_launched = True
+
+    focus_window(win)
+    time.sleep(1.5 if freshly_launched else 0.25)
+
+    perceptor = ScreenPerceptor()
+    deadline = time.time() + (float(boot_timeout_s) if freshly_launched else 6.0)
+    last_scr = "unknown"
+    while time.time() < deadline:
+        focus_window(win)
+        frame = _capture_raw(hud_url)
+        if frame is not None:
+            full_lines = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])]
+            scr = classify_playdek_screen(full_lines)
+            last_scr = scr
+            if scr != "unknown":
+                if freshly_launched:
+                    print(f"[launch] Playdek finished startup -> screen='{scr}'", flush=True)
+                return scr
+            if freshly_launched:
+                print("[launch] Waiting for Playdek splash/loading screen to reach Main Menu...", flush=True)
+        time.sleep(1.5 if freshly_launched else 0.5)
+    return last_scr
+
+
+def _detect_auto_mode(hud_url: str, allow_launch: bool = True) -> str:
+    """Inspect the live Steam screen (cold-launching Steam TS if closed) and pick the safest non-destructive mode.
 
     NEVER exits an already-open game:
+      - closed app (with allow_launch=True) -> launches Steam App 406290, waits for Main Menu -> 'new'
       - in_game + Setup screen -> 'setup'
       - in_game (mid-game / Headline / AR / Online) -> 'resume'
       - main_menu / offline_game_list / create_game / game_over -> 'new'
     """
     from alpha_struggle.steam_bridge.perception import ScreenPerceptor
-    from alpha_struggle.steam_bridge.playdek_menu import _capture_raw, classify_playdek_screen
+    from alpha_struggle.steam_bridge.playdek_menu import _capture_raw
     from alpha_struggle.steam_bridge.playdek_ui import ocr_roi
-    from alpha_struggle.steam_bridge.window_io import find_twilight_window, focus_window
 
-    win = find_twilight_window()
-    if win is None:
-        raise RuntimeError(
-            "Twilight Struggle window is not open! Please launch Twilight Struggle on Steam first."
-        )
-    focus_window(win)
-    time.sleep(0.25)
-
+    scr = _ensure_game_ready(hud_url, allow_launch=allow_launch)
+    if scr in ("main_menu", "offline_game_list", "create_game", "game_over"):
+        print(f"[launch] Mode=auto detected screen='{scr}' -> starting fresh Offline game (mode=new)", flush=True)
+        return "new"
     perceptor = ScreenPerceptor()
     frame = _capture_raw(hud_url)
     if frame is None:
         print("[launch] Mode=auto could not capture live frame -> falling back to mode=resume (non-destructive)", flush=True)
         return "resume"
-    full_lines = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])]
-    scr = classify_playdek_screen(full_lines)
-    if scr in ("main_menu", "offline_game_list", "create_game", "game_over"):
-        print(f"[launch] Mode=auto detected screen='{scr}' -> starting fresh Offline game (mode=new)", flush=True)
-        return "new"
     top_lines = [t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.22, 0.01, 0.78, 0.14])]
     top_flat = "".join(ch for ch in " ".join(top_lines) if ch.isalnum())
     if "setup" in top_flat or "place7influence" in top_flat or "place7lnfluence" in top_flat:
@@ -196,9 +233,11 @@ def _detect_auto_mode(hud_url: str) -> str:
     return "resume"
 
 
-def _sync_before_play(mode: str, py_exe: str, hud_url: str, engine_url: str) -> None:
-    if mode == "auto":
-        mode = _detect_auto_mode(hud_url)
+def _sync_before_play(mode: str, py_exe: str, hud_url: str, engine_url: str, allow_launch: bool = True) -> None:
+    if mode in ("auto", "startup"):
+        mode = _detect_auto_mode(hud_url, allow_launch=True if mode == "startup" else allow_launch)
+    elif allow_launch:
+        _ensure_game_ready(hud_url, allow_launch=True)
     if mode == "attach":
         print("[launch] Mode=attach -> skipping Setup/Board sync, attaching directly to shadow state.", flush=True)
         return
@@ -279,11 +318,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--mode",
-        choices=("auto", "setup", "resume", "attach", "new"),
+        choices=("auto", "startup", "setup", "resume", "attach", "new"),
         default="auto",
-        help="auto: smart non-destructive default (keeps open games, only creates new game from menu); "
+        help="auto: smart default (auto-launches Steam TS if closed; keeps open games; creates new game from menu); "
+        "startup: explicit cold-start from closed Steam app (AppID 406290) -> Main Menu -> play; "
         "setup: sync current Steam Setup screen; resume: import open mid-game (Offline/Online); "
         "attach: directly resume existing shadow state; new: force-exit current game & create new Offline game.",
+    )
+    p.add_argument(
+        "--no-launch-game",
+        action="store_true",
+        help="Do not auto-launch Steam Twilight Struggle if the game window is closed.",
     )
     p.add_argument(
         "--checkpoint",
@@ -342,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
             cur_mode = args.mode if game_idx == 1 else "new"
             if args.games > 1:
                 print(f"\n[launch] ========== Game {game_idx}/{args.games} (mode={cur_mode}) ==========", flush=True)
-            _sync_before_play(cur_mode, py_exe, hud_url, engine_url)
+            _sync_before_play(cur_mode, py_exe, hud_url, engine_url, allow_launch=not args.no_launch_game)
             rc = _run_driver(py_exe, hud_url, engine_url, args.max_steps, args.profile, log_path)
             print(f"[launch] Game {game_idx}/{args.games} finished (exit_code={rc}).", flush=True)
             if rc != 0:
