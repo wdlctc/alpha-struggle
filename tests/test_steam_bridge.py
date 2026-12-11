@@ -792,6 +792,37 @@ def test_find_open_gamelog_popups_ignores_dark_navy_hand_tray():
     assert find_open_gamelog_popups(frame) == [0.40, 0.59]
 
 
+def test_gamelog_popup_header_target_validation():
+    from scripts import play_vs_steam_ai as pvs
+
+    # Adjacent shifted US AR4 popup (containing 'USSR +3 in Romania' in body) MUST be rejected for T1 USSR AR5!
+    us_ar4_popup = [
+        "Turn1,USAR4",
+        "PlaceInfluence(1Ops):",
+        "US+1inWestGermany[4][0]",
+        "Event:RomanianAbdication*",
+        "USSR+3inRomania[0][3]",
+    ]
+    assert pvs._gamelog_popup_matches_target(us_ar4_popup, turn=1, ar=5) is False
+
+    # Stale T2 USSR AR1 popup MUST be rejected when querying T2 USSR AR2!
+    stale_ar1 = ["Turn2,USSRAR1", "De-Stalinization", "Coup(3Ops):"]
+    assert pvs._gamelog_popup_matches_target(stale_ar1, turn=2, ar=2) is False
+    assert pvs._gamelog_popup_matches_target(stale_ar1, turn=2, ar=1) is True
+
+    # Real T2 USSR AR2 popup passes cleanly; rejected as Headline (ar=0)
+    real_ar2 = ["Turn 2, USSR AR2", "Socialist Governments", "Event: Socialist Governments"]
+    assert pvs._gamelog_popup_matches_target(real_ar2, turn=2, ar=2) is True
+    assert pvs._gamelog_popup_matches_target(real_ar2, turn=2, ar=0) is False
+
+    # Real Headline popup passes for ar=0 on matching turn, rejected for ar=1 or wrong turn
+    hl_popup = ["Turn 2, Headline Phase", "NORAD* & Containment*", "Event: Containment*"]
+    assert pvs._gamelog_popup_matches_target(hl_popup, turn=2, ar=0) is True
+    assert pvs._gamelog_popup_matches_target(hl_popup, turn=2, ar=1) is False
+    assert pvs._gamelog_popup_matches_target(hl_popup, turn=1, ar=0) is False
+
+
+
 
 
 

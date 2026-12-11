@@ -610,6 +610,40 @@ def _normalize_gamelog_digits(flat: str) -> str:
     return re.sub(r"ussrar([0-9silozb])", _repl, flat)
 
 
+def _gamelog_popup_matches_target(page_lines: list[str], turn: int, ar: int) -> bool:
+    """Strictly verify an opened Game Log popup actually belongs to (turn, USSR, ar).
+
+    Prevents reading an adjacent shifted 'Turn 1, US AR4' popup when requesting 'Turn 1, USSR AR5',
+    or an older 'Turn 2, USSR AR1' popup when requesting 'Turn 2, USSR AR2'.
+    """
+    if not page_lines:
+        return False
+    hdr_flat = _normalize_gamelog_digits(re.sub(r"[^a-z0-9]", "", " ".join(page_lines[:2]).lower()))
+    body_flat = _normalize_gamelog_digits(re.sub(r"[^a-z0-9]", "", " ".join(page_lines).lower()))
+    if ar > 0:
+        # Reject Headline or US Action Round headers immediately!
+        if "headline" in hdr_flat or "adlinephase" in hdr_flat:
+            return False
+        if re.search(r"usar\d+", hdr_flat) and "ussrar" not in hdr_flat:
+            return False
+        m_ar = re.search(r"ussrar(\d+)", hdr_flat)
+        if m_ar is not None and int(m_ar.group(1)) != ar:
+            return False
+        m_t = re.search(r"turn(\d+)", hdr_flat)
+        if m_t is not None and int(m_t.group(1)) != turn:
+            return False
+        return any(
+            k in body_flat for k in ("turn", "ussr", "placeinfluence", "coup", "realign", "spacerace", "event")
+        )
+    # Headline (ar == 0): must NOT be an AR popup; if turn appears in header, must match.
+    if re.search(r"(?:ussr|us)ar\d+", hdr_flat):
+        return False
+    m_t = re.search(r"turn(\d+)", hdr_flat)
+    if m_t is not None and int(m_t.group(1)) != turn:
+        return False
+    return "headline" in body_flat or "adlinephase" in body_flat or "event" in body_flat
+
+
 def _read_latest_ussr_gamelog(
     hud_url: str,
     perceptor: ScreenPerceptor,
@@ -651,7 +685,11 @@ def _read_latest_ussr_gamelog(
                     break
             # Pass 2: ONLY after scrolling to the far right (attempt >= 2 or bar stopped moving),
             # allow garbled-digit fallback for the rightmost 'Turn{turn} USSR AR' header.
-            cur_rightmost = "|".join(t for t, _, c in log_tabs[-2:]) if log_tabs else ""
+            bar_tabs_x = sorted(
+                ((float(c[0]), t) for t, _, c in log_tabs if float(c[0]) < 0.955),
+                key=lambda item: item[0],
+            )
+            cur_rightmost = "|".join(t for _, t in bar_tabs_x[-2:]) if bar_tabs_x else ""
             at_far_right = attempt >= 2 and (last_rightmost_sig is not None and cur_rightmost == last_rightmost_sig)
             if target_xy is None and (attempt == max_attempts - 1 or at_far_right):
                 for text, _sc, cxy in reversed(log_tabs):
@@ -696,7 +734,11 @@ def _read_latest_ussr_gamelog(
             # Playdek's bottom Game Log bar only shows ~5 tabs at once and frequently hides the newest
             # USSR AR tab off the right edge! Scroll all the way right (wide drag left on bottom strip)
             # until the target tab appears or the far-right end is reached.
-            cur_rightmost = "|".join(t for t, _, c in log_tabs[-2:]) if log_tabs else ""
+            bar_tabs_x = sorted(
+                ((float(c[0]), t) for t, _, c in log_tabs if float(c[0]) < 0.955),
+                key=lambda item: item[0],
+            )
+            cur_rightmost = "|".join(t for _, t in bar_tabs_x[-2:]) if bar_tabs_x else ""
             if log_tabs and (last_rightmost_sig is None or cur_rightmost != last_rightmost_sig):
                 last_rightmost_sig = cur_rightmost
                 try:
@@ -761,11 +803,10 @@ def _read_latest_ussr_gamelog(
         dark_frac = float((cv2.cvtColor(popup_crop, cv2.COLOR_BGR2GRAY) < 85).mean()) if popup_crop.size > 0 else 0.0
         if dark_frac >= 0.24:
             page0_lines, max_by = _read_popup_page(f_open, x0, x1)
-            # Validate that an actual Game Log popup opened (not stray US hand card text behind a blocking modal!)
+            # Validate that the opened Game Log popup actually belongs to (turn, USSR, ar)
+            # (never an adjacent shifted 'Turn 1, US AR4' or stale 'Turn 2, USSR AR1' popup!).
             flat_lines = re.sub(r"[^a-z0-9]", "", " ".join(page0_lines).lower())
-            if page0_lines and any(
-                k in flat_lines for k in ("turn", "headline", "ussr", "placeinfluence", "coup", "realign", "spacerace", "event")
-            ):
+            if _gamelog_popup_matches_target(page0_lines, turn, ar):
                 pages: list[list[str]] = [page0_lines]
                 # Long entries (CIA Created* revealing 7-8 USSR cards, Lone Gunman, or multi-effect Headline Phase)
                 # overflow the fixed-height Game Log box -> scroll DOWN inside the popup body to capture every line!
@@ -2395,9 +2436,28 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     waits = 0
                     continue
 
+            # If Steam's top HUD is still momentarily lagging on the PREVIOUS Action Round right after
+            # Banner Continue (e.g. shadow already advanced to T2 AR2 USSR while HUD still shows AR 1: US),
+            # WAIT cleanly instead of re-reading the already-played T2 USSR AR1 Game Log tab!
+            sh_ar = int(shadow.get("ar", 0))
+            if (
+                shadow.get("phase") == "ACTION_ROUND"
+                and live_turn == sh_turn
+                and live_ar < sh_ar
+                and not is_us_ready
+            ):
+                waits += 1
+                time.sleep(0.35)
+                continue
+
             # If shadow is still in HEADLINE while Steam has already moved into ACTION_ROUND (e.g. Defectors canceled USSR Headline),
             # read the real Turn Headline Game Log (ar=0) first rather than trying to match AR1 into HEADLINE!
-            target_log_ar = 0 if (shadow.get("phase") == "HEADLINE" and live_ar >= 1) else live_ar
+            if shadow.get("phase") == "HEADLINE" and live_ar >= 1:
+                target_log_ar = 0
+            elif shadow.get("phase") == "ACTION_ROUND" and live_turn == sh_turn:
+                target_log_ar = max(live_ar, sh_ar)
+            else:
+                target_log_ar = live_ar
             cur_log_key = (live_turn, target_log_ar)
 
             if last_read_log_key == cur_log_key:
@@ -2968,19 +3028,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     time.sleep(0.3)
                     continue
                 if rcid == 0 and len(visible_ids) < min_resync_cards and waits < 3:
-                    # A Game Log popup may be covering part of the hand tray -> find its dark box in y=[0.74..0.90] and click its header to close it!
-                    h_f, w_f = frame.shape[:2]
+                    # A genuine neutral-charcoal Game Log popup may be covering part of the hand tray -> close it!
+                    from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popups
+
+                    open_gl_xs = find_open_gamelog_popups(frame)
                     closed_gl = False
-                    for sx_cand in (0.69, 0.50, 0.82, 0.30):
-                        patch_gl = frame[int(0.75 * h_f) : int(0.90 * h_f), int((sx_cand - 0.06) * w_f) : int((sx_cand + 0.06) * w_f)]
-                        if patch_gl.size > 0 and float((cv2.cvtColor(patch_gl, cv2.COLOR_BGR2GRAY) < 60).mean()) >= 0.45:
-                            print(
-                                f"[vs_ai] US Card #{target_cid} hidden by open Game Log popup near x={sx_cand:.2f} ({len(visible_ids)} < {min_resync_cards}) -> clicking ({sx_cand:.2f}, 0.72) to close",
-                                flush=True,
-                            )
-                            _req(f"{hud_url}/api/click_norm", {"nx": sx_cand, "ny": 0.72, "label": "Close Covering Game Log"})
-                            closed_gl = True
-                            break
+                    for sx_cand in open_gl_xs:
+                        print(
+                            f"[vs_ai] US Card #{target_cid} hidden by open Game Log popup near x={sx_cand:.2f} ({len(visible_ids)} < {min_resync_cards}) -> clicking ({sx_cand:.2f}, 0.715) to close",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": sx_cand, "ny": 0.715, "label": "Close Covering Game Log"})
+                        closed_gl = True
+                        break
                     if not closed_gl:
                         print(
                             f"[vs_ai] US Card #{target_cid} missing with partial hand scan ({len(visible_ids)} < {min_resync_cards}) -> clearing tooltips & re-scanning",
@@ -3251,18 +3311,17 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 hist = shadow.get("history") or []
                 reopened = False
                 if waits < 3 and (hud.get("active_side") != "USSR" or "playyouraction" in top_flat):
-                    # First close any open Game Log popup sitting over the hand tray (e.g. tall "Lone Gunman" popup)
-                    h_f, w_f = frame.shape[:2]
-                    for sx_cand in (0.625, 0.69, 0.50, 0.82, 0.30):
-                        patch_gl = frame[int(0.75 * h_f) : int(0.90 * h_f), int((sx_cand - 0.06) * w_f) : int((sx_cand + 0.06) * w_f)]
-                        if patch_gl.size > 0 and float((cv2.cvtColor(patch_gl, cv2.COLOR_BGR2GRAY) < 60).mean()) >= 0.45:
-                            print(f"[vs_ai] Closing covering Game Log popup near x={sx_cand:.2f} before reopening card -> ({sx_cand:.2f}, 0.715)", flush=True)
-                            _req(f"{hud_url}/api/click_norm", {"nx": sx_cand, "ny": 0.715, "label": "Close Covering Game Log"})
-                            time.sleep(0.45)
-                            f_glc = _capture_raw(hud_url)
-                            if f_glc is not None:
-                                frame = f_glc
-                            break
+                    # First close any genuine neutral-charcoal Game Log popup sitting over the hand tray (e.g. tall "Lone Gunman" popup)
+                    from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popups
+
+                    for sx_cand in find_open_gamelog_popups(frame):
+                        print(f"[vs_ai] Closing covering Game Log popup near x={sx_cand:.2f} before reopening card -> ({sx_cand:.2f}, 0.715)", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": sx_cand, "ny": 0.715, "label": "Close Covering Game Log"})
+                        time.sleep(0.45)
+                        f_glc = _capture_raw(hud_url)
+                        if f_glc is not None:
+                            frame = f_glc
+                        break
                     for rec in reversed(hist[-6:]):
                         m = re.search(r"SelectCard #(\d+)", str(rec.get("action_name", "")))
                         if m and rec.get("side") == "US":
