@@ -721,8 +721,9 @@ def _read_latest_ussr_gamelog(
     target_xy: list[float] | None = None
     target_hdr: str = ""
     log_tabs: list[tuple[str, float, list[float]]] = []
-    max_attempts = max(5, retries + 3)
+    max_attempts = max(6, retries + 4)
     last_rightmost_sig: str | None = None
+    unchanged_drags = 0
     closed_open_once = False
 
     for attempt in range(max_attempts):
@@ -793,14 +794,19 @@ def _read_latest_ussr_gamelog(
                     time.sleep(0.25)
                     continue
             # Playdek's bottom Game Log bar only shows ~5 tabs at once and frequently hides the newest
-            # USSR AR tab off the right edge! Scroll all the way right (wide drag left on bottom strip)
-            # until the target tab appears or the far-right end is reached.
+            # USSR AR tab off the right edge! Scroll all the way right (drag mouse RIGHT->LEFT: 0.86->0.14)
+            # until the target tab appears or 2 consecutive drags show zero movement (handles fading Banner Continue).
             bar_tabs_x = sorted(
                 ((float(c[0]), t) for t, _, c in log_tabs if float(c[0]) < 0.955),
                 key=lambda item: item[0],
             )
-            cur_rightmost = "|".join(t for _, t in bar_tabs_x[-2:]) if bar_tabs_x else ""
-            if log_tabs and (last_rightmost_sig is None or cur_rightmost != last_rightmost_sig):
+            left_x_tag = f"{bar_tabs_x[0][0]:.2f}" if bar_tabs_x else ""
+            cur_rightmost = left_x_tag + "|" + "|".join(t for _, t in bar_tabs_x[-2:]) if bar_tabs_x else ""
+            if last_rightmost_sig is not None and cur_rightmost == last_rightmost_sig:
+                unchanged_drags += 1
+            else:
+                unchanged_drags = 0
+            if log_tabs and unchanged_drags < 2:
                 last_rightmost_sig = cur_rightmost
                 try:
                     from alpha_struggle.steam_bridge.window_io import SafeActuator, find_twilight_window
@@ -811,7 +817,7 @@ def _read_latest_ussr_gamelog(
                         SafeActuator(dry_run=False).drag_norm(
                             win_gl, 0.86, 0.972, 0.14, 0.972, label="Scroll Game Log Far Right", duration=0.35
                         )
-                        time.sleep(0.35)
+                        time.sleep(0.42)
                         continue
                 except Exception:
                     pass
@@ -1932,7 +1938,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 print(f"[vs_ai] Banner Continue -> clicking {cont_hit}", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": cont_hit[0], "ny": cont_hit[1], "label": "Banner Continue"})
                 waits = 0
-                time.sleep(0.35)
+                # Playdek's TURN/ROUND banner takes ~0.7s to slide off-screen; dragging the bottom Game Log bar
+                # before the banner clears gets swallowed!
+                time.sleep(0.75)
                 continue
             # Also handle Grain Sales ("Return It") and optional right-edge blue banners ("Done / Decline / Skip / Pass / End Turn")
             # Restrict x >= 0.87 so we never accidentally click Game Log tooltip text on the left side of this ROI!
@@ -2016,8 +2024,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     c_probe_items = ocr_roi(perceptor, frame, [0.18, 0.18, 0.85, 0.68])
                     c_probe_flat = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in c_probe_items))
                     is_olympic_dialog = has_olympic_choice_buttons(c_probe_items)
-                    if is_olympic_dialog or any(
-                        k in c_probe_flat for k in ("selectaregion", "improvedefcon", "degradedefcon", "endthegame")
+                    is_summit_dialog = "improvedefcon" in c_probe_flat and "degradedefcon" in c_probe_flat
+                    if is_olympic_dialog or is_summit_dialog or any(
+                        k in c_probe_flat for k in ("selectaregion", "endthegame")
                     ):
                         ev_hint = 20 if is_olympic_dialog else (94 if "selectaregion" in c_probe_flat else None)
                         print(
