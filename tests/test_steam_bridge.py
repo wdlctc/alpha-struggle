@@ -578,6 +578,103 @@ def test_olympic_card_prose_vs_choice_buttons_and_turn_cleanup_hud_guard(monkeyp
     assert called == []
 
 
+def test_cuban_missile_crisis_active_icon_never_traps_agent(monkeypatch):
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+    import scripts.play_vs_steam_ai as pvs
+
+    # 1. ShadowEngineBridge.sync_active_effects sets & clears CMC_ACTIVE_US / CMC_ACTIVE_USSR cleanly
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    res_on = bridge.sync_active_effects([40], cmc_us=True)
+    assert "CMC_ACTIVE_US" in res_on["active_effects"]
+    res_off = bridge.sync_active_effects([], clear_missing=True)
+    assert "CMC_ACTIVE_US" not in res_off["active_effects"]
+    assert "CMC_ACTIVE_US" in res_off["cleared"]
+
+    # 2. Layer 1: When CMC_ACTIVE_US is already known in shadow, _sync_active_effect_icons caches #40 with ZERO clicks!
+    fake_frame = np.zeros((640, 1024, 3), dtype=np.uint8)
+    cmc_slot = {"side": "left", "row": 1, "slot": 0, "click_xy": [0.0165, 0.181], "sig": "left:r1:deadbeef00000040"}
+    clicks: list[tuple[float, float, str]] = []
+    synced_payloads: list[dict] = []
+
+    def fake_req(url, body=None, method="POST"):
+        if url.endswith("/api/click_norm"):
+            clicks.append((body["nx"], body["ny"], body["label"]))
+            return {"ok": True}
+        if url.endswith("/sync_active_effects"):
+            synced_payloads.append(dict(body))
+            return {"added": ["CMC_ACTIVE_US"], "cleared": []}
+        return {}
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda f: False)
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda f: False)
+    monkeypatch.setattr(pvs, "_has_colored_continue_btn", lambda f: False)
+    monkeypatch.setattr(pvs, "detect_active_effect_icon_slots", lambda f: [cmc_slot])
+    monkeypatch.setattr(pvs, "ocr_roi", lambda p, f, roi: [("Play Your Action Round", 0.99, [0.50, 0.09])])
+
+    cache: dict[str, int] = {}
+    sigs = pvs._sync_active_effect_icons(
+        "http://127.0.0.1:8770",
+        "http://127.0.0.1:8771",
+        None,
+        fake_frame,
+        cache,
+        [],
+        shadow={"active_effects": ["CMC_ACTIVE_US"], "history": []},
+    )
+    assert clicks == []
+    assert cache[cmc_slot["sig"]] == 40
+    assert sigs == [cmc_slot["sig"]]
+    assert synced_payloads[-1]["cmc_us"] is True
+
+    # 3. Layer 2: Even when CMC was NOT yet in shadow, clicking the CMC icon detects the interactive prompt,
+    #    clicks Cancel (NOT the CMC icon a second time!), caches #40, and syncs cmc_us=True!
+    clicks.clear()
+    synced_payloads.clear()
+    cache2: dict[str, int] = {}
+    phase = {"step": 0}
+
+    def fake_capture(_hud_url):
+        phase["step"] += 1
+        return fake_frame
+
+    def fake_ocr(_p, _f, roi):
+        if phase["step"] == 0:
+            return [("Play Your Action Round", 0.99, [0.50, 0.09])]
+        if phase["step"] == 1:
+            if roi[0] >= 0.70:
+                return [("Cancel", 0.99, [0.935, 0.727])]
+            return [("Remove 2 Influence from West Germany or Turkey", 0.98, [0.50, 0.09])]
+        return [("Play Your Action Round", 0.99, [0.50, 0.09])]
+
+    monkeypatch.setattr(pvs, "_capture_raw", fake_capture)
+    monkeypatch.setattr(pvs, "ocr_roi", fake_ocr)
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    pvs._sync_active_effect_icons(
+        "http://127.0.0.1:8770",
+        "http://127.0.0.1:8771",
+        None,
+        fake_frame,
+        cache2,
+        [],
+        shadow={"active_effects": [], "history": []},
+    )
+    # First click inspected the icon; second click MUST be Cancel (0.935, 0.727), NEVER re-clicking (0.0165, 0.181)!
+    assert len(clicks) == 2
+    assert clicks[0][0] == 0.0165 and clicks[0][1] == 0.181
+    assert clicks[1][0] == 0.935 and clicks[1][1] == 0.727
+    assert cache2[cmc_slot["sig"]] == 40
+    assert synced_payloads[-1]["active_card_ids"] == [40]
+    assert synced_payloads[-1]["cmc_us"] is True
+
+
+
 
 
 

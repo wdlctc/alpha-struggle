@@ -663,37 +663,154 @@ def _sync_active_effect_icons(
     if cur_sigs == last_effect_sigs:
         return last_effect_sigs
 
+    cur_eff = set((shadow or {}).get("active_effects") or [])
+    recent_hist = (shadow or {}).get("history") or []
+    cmc_us_known = "CMC_ACTIVE_US" in cur_eff or any(
+        rec.get("side") == "USSR" and "SelectCard #40" in str(rec.get("action_name", ""))
+        for rec in recent_hist[-14:]
+    )
+    cmc_ussr_known = "CMC_ACTIVE_USSR" in cur_eff or any(
+        rec.get("side") == "US" and "SelectCard #40" in str(rec.get("action_name", ""))
+        for rec in recent_hist[-14:]
+    )
+
+    # Count uncached slots per side on Row 1 (turn-long effects) so if Cuban Missile Crisis (#40)
+    # is already known active in shadow, we recognize its icon WITHOUT clicking it (clicking the US
+    # CMC icon in Playdek enters the interactive "Cancel Cuban Missile Crisis / Remove 2 Influence" prompt!).
+    uncached_left_r1 = [s for s in slots if s["side"] == "left" and s.get("row") == 1 and s["sig"] not in icon_cache]
+    uncached_left_all = [s for s in slots if s["side"] == "left" and s["sig"] not in icon_cache]
+    uncached_right_r1 = [s for s in slots if s["side"] == "right" and s.get("row") == 1 and s["sig"] not in icon_cache]
+
+    pre_top_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.22, 0.06, 0.78, 0.14]))
+    pre_was_map_prompt = is_map_influence_prompt(pre_top_txt)
+
     active_cids: list[int] = []
+    cmc_us: bool | None = None
+    cmc_ussr: bool | None = None
+
     for slot in slots:
         sig = slot["sig"]
         cid = icon_cache.get(sig)
+        if cid is None:
+            # Layer 1: Skip clicking known Cuban Missile Crisis (#40) icon entirely!
+            if cmc_us_known and slot["side"] == "left" and (
+                (len(uncached_left_r1) == 1 and slot in uncached_left_r1)
+                or (len(uncached_left_r1) == 0 and len(uncached_left_all) == 1)
+            ):
+                cid = 40
+                icon_cache[sig] = 40
+                print(f"[vs_ai] Recognized active Cuban Missile Crisis (#40) icon {slot['slot']} without clicking", flush=True)
+            elif cmc_ussr_known and slot["side"] == "right" and len(uncached_right_r1) == 1 and slot in uncached_right_r1:
+                cid = 40
+                icon_cache[sig] = 40
+                print(f"[vs_ai] Recognized USSR Cuban Missile Crisis (#40) icon {slot['slot']} without clicking", flush=True)
+
         if cid is None:
             cx, cy = float(slot["click_xy"][0]), float(slot["click_xy"][1])
             _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": f"Inspect Effect Icon {slot['slot']}"})
             time.sleep(0.45)
             f_pop = _capture_raw(hud_url)
+            entered_interactive = False
             if f_pop is not None:
-                roi = [0.00, 0.19, 0.24, 0.66] if slot["side"] == "left" else [0.76, 0.19, 1.00, 0.66]
-                pop_lines = [t for t, _, _ in ocr_roi(perceptor, f_pop, roi)]
-                cid = parse_effect_card_popup(pop_lines)
-                if cid is not None:
-                    icon_cache[sig] = cid
-            # Toggle same icon to close card popup cleanly
-            _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": f"Close Effect Icon {slot['slot']}"})
-            time.sleep(0.28)
+                # Layer 2: Detect if clicking this icon entered an interactive event prompt (Cuban Missile Crisis!)
+                # instead of opening a read-only side card tooltip!
+                pop_top_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_pop, [0.22, 0.06, 0.78, 0.14]))
+                pop_top_flat = re.sub(r"[^a-z]", "", pop_top_txt)
+                pop_bot_items = ocr_roi(perceptor, f_pop, [0.74, 0.65, 0.99, 0.79])
+                cancel_hit = next(
+                    (
+                        (t, cxy)
+                        for t, _, cxy in pop_bot_items
+                        if float(cxy[0]) >= 0.82 and re.sub(r"[^a-z]", "", t.lower()) in ("cancel", "back", "decline", "no")
+                    ),
+                    None,
+                )
+                center_cmc = False
+                if has_center_card_preview(f_pop) or has_modal_confirm_circle(f_pop):
+                    c_txt = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_pop, [0.18, 0.18, 0.85, 0.68])))
+                    if any(k in c_txt for k in ("cubanmissile", "cancelcuban", "westgermanyorturkey", "remove2")):
+                        center_cmc = True
+                if (
+                    (not pre_was_map_prompt and is_map_influence_prompt(pop_top_txt))
+                    or any(k in pop_top_flat for k in ("cuban", "missile", "remove", "cancel", "westgermany", "turkey"))
+                    or cancel_hit is not None
+                    or center_cmc
+                ):
+                    entered_interactive = True
+                    cid = 40
+                    icon_cache[sig] = 40
+                    print(
+                        f"[vs_ai] Effect icon {slot['side']}:r{slot.get('row', 0)}:{slot['slot']} triggered interactive Cuban Missile Crisis prompt "
+                        f"(top='{pop_top_txt}', cancel={cancel_hit}) -> cancelling cleanly & caching #40!",
+                        flush=True,
+                    )
+                    # Exit interactive prompt cleanly (NEVER toggle the CMC icon a second time!)
+                    for _exit_try in range(2):
+                        if cancel_hit is not None:
+                            _req(f"{hud_url}/api/click_norm", {"nx": cancel_hit[1][0], "ny": cancel_hit[1][1], "label": f"Cancel CMC ({cancel_hit[0]})"})
+                        else:
+                            # Check center dialog for Cancel/No/Decline, else click Playdek's left-edge Undo/Back circle (0.032, 0.420)
+                            c_btns = ocr_roi(perceptor, f_pop, [0.18, 0.25, 0.92, 0.76])
+                            c_cancel = next(
+                                (
+                                    cxy
+                                    for t, _, cxy in c_btns
+                                    if "?" not in t and re.sub(r"[^a-z]", "", t.lower()) in ("cancel", "no", "decline", "back")
+                                ),
+                                None,
+                            )
+                            if c_cancel is not None:
+                                _req(f"{hud_url}/api/click_norm", {"nx": c_cancel[0], "ny": c_cancel[1], "label": "Cancel CMC Dialog"})
+                            else:
+                                _req(f"{hud_url}/api/click_norm", {"nx": 0.032, "ny": 0.420, "label": "Back Out Of CMC Prompt"})
+                        time.sleep(0.50)
+                        f_after = _capture_raw(hud_url)
+                        if f_after is None:
+                            break
+                        if has_center_card_preview(f_after):
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close CMC Preview"})
+                            time.sleep(0.35)
+                            f_after = _capture_raw(hud_url) or f_after
+                        after_top = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_after, [0.22, 0.06, 0.78, 0.14])))
+                        if not any(k in after_top for k in ("cuban", "missile", "remove", "cancel", "westgermany", "turkey")):
+                            break
+                        f_pop = f_after
+                        pop_bot_items = ocr_roi(perceptor, f_pop, [0.74, 0.65, 0.99, 0.79])
+                        cancel_hit = next(
+                            (
+                                (t, cxy)
+                                for t, _, cxy in pop_bot_items
+                                if float(cxy[0]) >= 0.82 and re.sub(r"[^a-z]", "", t.lower()) in ("cancel", "back", "decline", "no")
+                            ),
+                            None,
+                        )
+                else:
+                    roi = [0.00, 0.19, 0.24, 0.66] if slot["side"] == "left" else [0.76, 0.19, 1.00, 0.66]
+                    pop_lines = [t for t, _, _ in ocr_roi(perceptor, f_pop, roi)]
+                    cid = parse_effect_card_popup(pop_lines)
+                    if cid is not None:
+                        icon_cache[sig] = cid
+            if not entered_interactive:
+                # Toggle same read-only icon to close card popup cleanly
+                _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": f"Close Effect Icon {slot['slot']}"})
+                time.sleep(0.28)
         if cid is not None:
             active_cids.append(cid)
+            if cid == 40:
+                if slot["side"] == "left":
+                    cmc_us = True
+                else:
+                    cmc_ussr = True
 
     # Side-specific Red Scare/Purge (#31): if icon #31 is visible and neither flag is set yet in shadow, infer victim
     purge_us: bool | None = None
     purge_ussr: bool | None = None
     if 31 in active_cids:
-        cur_eff = set((shadow or {}).get("active_effects") or [])
         if "PURGE_US_ACTIVE" not in cur_eff and "PURGE_USSR_ACTIVE" not in cur_eff:
             # Check recent shadow history to see who played #31 Red Scare/Purge
             us_played_31 = any(
                 rec.get("side") == "US" and "SelectCard #31" in str(rec.get("action_name", ""))
-                for rec in ((shadow or {}).get("history") or [])[-12:]
+                for rec in recent_hist[-12:]
             )
             if us_played_31:
                 purge_ussr = True
@@ -706,6 +823,8 @@ def _sync_active_effect_icons(
             "active_card_ids": active_cids,
             "purge_us": purge_us,
             "purge_ussr": purge_ussr,
+            "cmc_us": cmc_us,
+            "cmc_ussr": cmc_ussr,
             "clear_missing": True,
         },
     )
@@ -1906,7 +2025,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     # Do NOT feed an AR >= 1 Coup/War/Realign/Space modal into shadow's HEADLINE phase!
                     if (
                         shadow.get("phase") == "HEADLINE"
-                        and modal_kind in ("coup_result", "realign_result", "space_result")
+                        and modal_kind in ("coup_result", "realign_result", "space_result", "scoring_result", "war_result")
                         and (hud.get("ar") or 0) >= 1
                     ):
                         live_t = int(hud["turn"]) if hud.get("turn") else int(shadow["turn"])
@@ -2475,6 +2594,26 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         if intent == "select_card" and prop.get("target_card_id") is not None:
             # Self-recovery when shadow expects normal AR SELECT_CARD (rcid==0) but Steam is prompting an event sub-step!
             if rcid == 0 and is_map_influence_prompt(top_txt):
+                # Never accidentally remove 2 US influence from West Germany / Turkey if Steam entered an optional
+                # Cuban Missile Crisis cancel prompt (which has a right-bottom 'Cancel' button)!
+                cmc_bot_items = ocr_roi(perceptor, frame, [0.76, 0.65, 0.99, 0.79])
+                cmc_cancel = next(
+                    (
+                        (t, cxy)
+                        for t, _, cxy in cmc_bot_items
+                        if float(cxy[0]) >= 0.84 and re.sub(r"[^a-z]", "", t.lower()) in ("cancel", "back", "decline")
+                    ),
+                    None,
+                )
+                if cmc_cancel is not None or any(k in top_flat for k in ("cuban", "missile", "cancelcuban", "westgermanyorturkey")):
+                    print(f"[vs_ai] Accidental interactive CMC/cancelable map prompt ('{top_txt}') -> backing out cleanly!", flush=True)
+                    if cmc_cancel is not None:
+                        _req(f"{hud_url}/api/click_norm", {"nx": cmc_cancel[1][0], "ny": cmc_cancel[1][1], "label": f"Cancel {cmc_cancel[0]}"})
+                    else:
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.032, "ny": 0.420, "label": "Back Out Of CMC Prompt"})
+                    waits = 0
+                    time.sleep(0.55)
+                    continue
                 if _resolve_unexpected_map_prompt(hud_url, perceptor, countries, top_txt, initial_frame=frame):
                     waits = 0
                     continue

@@ -108,6 +108,8 @@ def make_handler(bridge: ShadowEngineBridge, lock: threading.Lock):
                             active_card_ids=list(data.get("active_card_ids") or []),
                             purge_us=data.get("purge_us"),
                             purge_ussr=data.get("purge_ussr"),
+                            cmc_us=data.get("cmc_us"),
+                            cmc_ussr=data.get("cmc_ussr"),
                             clear_missing=bool(data.get("clear_missing", True)),
                         )
                         self._send_json(res)

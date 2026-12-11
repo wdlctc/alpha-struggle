@@ -1008,6 +1008,8 @@ class ShadowEngineBridge:
         active_card_ids: list[int],
         purge_us: bool | None = None,
         purge_ussr: bool | None = None,
+        cmc_us: bool | None = None,
+        cmc_ussr: bool | None = None,
         clear_missing: bool = True,
     ) -> dict[str, Any]:
         """Synchronize live Steam active-effect icons directly into ts_engine EffectBits."""
@@ -1028,34 +1030,38 @@ class ShadowEngineBridge:
                 st.set_flag(bit)
                 added.append(fname)
 
-        if purge_us is not None:
-            bit = getattr(eb, "PURGE_US_ACTIVE", None)
-            if bit is not None:
-                if purge_us and not st.has_flag(bit):
-                    st.set_flag(bit)
-                    added.append("PURGE_US_ACTIVE")
-                elif not purge_us and st.has_flag(bit):
-                    st.clear_flag(bit)
-                    cleared.append("PURGE_US_ACTIVE")
-        if purge_ussr is not None:
-            bit = getattr(eb, "PURGE_USSR_ACTIVE", None)
-            if bit is not None:
-                if purge_ussr and not st.has_flag(bit):
-                    st.set_flag(bit)
-                    added.append("PURGE_USSR_ACTIVE")
-                elif not purge_ussr and st.has_flag(bit):
-                    st.clear_flag(bit)
-                    cleared.append("PURGE_USSR_ACTIVE")
+        for flag_name, flag_val in (
+            ("PURGE_US_ACTIVE", purge_us),
+            ("PURGE_USSR_ACTIVE", purge_ussr),
+            ("CMC_ACTIVE_US", cmc_us),
+            ("CMC_ACTIVE_USSR", cmc_ussr),
+        ):
+            if flag_val is not None:
+                bit = getattr(eb, flag_name, None)
+                if bit is not None:
+                    if flag_val and not st.has_flag(bit):
+                        st.set_flag(bit)
+                        added.append(flag_name)
+                    elif not flag_val and st.has_flag(bit):
+                        st.clear_flag(bit)
+                        cleared.append(flag_name)
 
         if clear_missing:
+            cids_set = {int(c) for c in active_card_ids}
             for fname in self._CLEARABLE_ICON_FLAGS:
                 if fname not in wanted_flags:
                     bit = getattr(eb, fname, None)
                     if bit is not None and st.has_flag(bit):
                         st.clear_flag(bit)
                         cleared.append(fname)
-            if 31 not in {int(c) for c in active_card_ids}:
+            if 31 not in cids_set:
                 for fname in ("PURGE_US_ACTIVE", "PURGE_USSR_ACTIVE"):
+                    bit = getattr(eb, fname, None)
+                    if bit is not None and st.has_flag(bit):
+                        st.clear_flag(bit)
+                        cleared.append(fname)
+            if 40 not in cids_set:
+                for fname in ("CMC_ACTIVE_US", "CMC_ACTIVE_USSR"):
                     bit = getattr(eb, fname, None)
                     if bit is not None and st.has_flag(bit):
                         st.clear_flag(bit)
