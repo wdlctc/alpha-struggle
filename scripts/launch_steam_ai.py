@@ -254,7 +254,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hud-host", default="127.0.0.1")
     p.add_argument("--hud-port", type=int, default=8770)
     p.add_argument("--profile", type=str, default=None, help="Optional explicit configs/steam_layout_*.json path.")
-    p.add_argument("--log", type=str, default=None, help="Optional file path to tee live driver logs.")
+    p.add_argument("--log", type=str, default=None, help="Optional file path to tee live driver logs (default: auto logs/steam_ai_<timestamp>.log).")
+    p.add_argument("--no-log", action="store_true", help="Disable automatic file logging under logs/.")
     p.add_argument("--keep-daemons", action="store_true", help="Leave newly spawned :8771/:8770 daemons running after exit.")
     return p
 
@@ -262,7 +263,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     py_exe = sys.executable
-    log_path = Path(args.log).expanduser() if args.log else None
+    if args.no_log:
+        log_path = None
+    elif args.log:
+        log_path = Path(args.log).expanduser()
+    else:
+        ts_tag = time.strftime("%Y%m%d_%H%M%S")
+        log_path = ROOT / "logs" / f"steam_ai_{ts_tag}.log"
+        print(f"[launch] Auto-saving game log to {log_path}", flush=True)
     spawned: list[subprocess.Popen] = []
 
     try:

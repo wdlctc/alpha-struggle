@@ -417,6 +417,19 @@ def import_live_steam_state(
     except Exception:
         pass
 
+    # Close any open dark Game Log popups covering the hand tray (y=0.75..0.92) before scanning cards!
+    h_imp, w_imp = frame.shape[:2]
+    closed_gl_imp = False
+    for sx_imp in (0.20, 0.40, 0.59, 0.78):
+        p_gl = frame[int(0.75 * h_imp) : int(0.92 * h_imp), int((sx_imp - 0.06) * w_imp) : int((sx_imp + 0.06) * w_imp)]
+        if p_gl.size > 0 and float((cv2.cvtColor(p_gl, cv2.COLOR_BGR2GRAY) < 65).mean()) >= 0.45:
+            _req(f"{hud_url}/api/click_norm", {"nx": sx_imp, "ny": 0.715, "label": "Close Game Log Before Import"})
+            closed_gl_imp = True
+            time.sleep(0.30)
+    if closed_gl_imp:
+        time.sleep(0.25)
+        frame = _capture_raw(hud_url)
+
     hud = read_top_hud(perceptor, frame)
     cc = read_china_card_and_hand_counts(perceptor, frame)
     board = read_board_countries_from_frame(perceptor, frame, countries_xy, existing_board=existing_board or None)

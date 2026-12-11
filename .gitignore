@@ -6,6 +6,7 @@ __pycache__/
 .pytest_cache/
 runs/
 cache/
+logs/
 external/DeepStruggle/build/
 *.pt
 *.onnx
