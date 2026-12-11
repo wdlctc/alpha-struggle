@@ -849,17 +849,10 @@ def _read_latest_ussr_gamelog(
     f_open = _capture_raw(hud_url)
     lines: list[str] = []
     if f_open is not None:
-        h, w = f_open.shape[:2]
         exact_span = _find_opened_gamelog_popup_xspan(f_open, float(target_xy[0]))
         if exact_span is not None:
             x0, x1 = exact_span
-        else:
-            x0 = max(0.03, float(target_xy[0]) - 0.11)
-            x1 = min(0.995, float(target_xy[0]) + 0.12)
-        popup_cx = min(0.95, max(0.08, 0.5 * (x0 + x1)))
-        popup_crop = f_open[int(0.74 * h) : int(0.92 * h), int(x0 * w) : int(x1 * w)]
-        dark_frac = float((cv2.cvtColor(popup_crop, cv2.COLOR_BGR2GRAY) < 85).mean()) if popup_crop.size > 0 else 0.0
-        if dark_frac >= 0.24:
+            popup_cx = min(0.95, max(0.08, 0.5 * (x0 + x1)))
             page0_lines, max_by = _read_popup_page(f_open, x0, x1)
             # Validate that the opened Game Log popup actually belongs to (turn, USSR, ar)
             # (never an adjacent shifted 'Turn 1, US AR4' or stale 'Turn 2, USSR AR1' popup!).
@@ -907,14 +900,12 @@ def _read_latest_ussr_gamelog(
                     except Exception:
                         pass
                 lines = _merge_scrolled_gamelog_pages(pages)
-        # Close the opened Game Log popup reliably: in Playdek, opened popups cover y=0.70..0.99 (including
-        # their own bottom tab at y=0.972), so click the popup header (popup_cx, 0.715) first if tall, and verify closed!
-        _req(f"{hud_url}/api/click_norm", {"nx": popup_cx, "ny": 0.715, "label": "Close Game Log Header"})
-        time.sleep(0.32)
-        f_chk_gl = _capture_raw(hud_url)
-        if f_chk_gl is not None:
-            chk_crop = f_chk_gl[int(0.74 * h) : int(0.92 * h), int(x0 * w) : int(x1 * w)]
-            if chk_crop.size > 0 and float((cv2.cvtColor(chk_crop, cv2.COLOR_BGR2GRAY) < 85).mean()) >= 0.24:
+            # Close the genuinely opened Game Log popup reliably (ONLY when exact_span confirmed a real popup
+            # opened — never blindly click (0.78, 0.715) onto the floating card dock when no popup opened!).
+            _req(f"{hud_url}/api/click_norm", {"nx": popup_cx, "ny": 0.715, "label": "Close Game Log Header"})
+            time.sleep(0.32)
+            f_chk_gl = _capture_raw(hud_url)
+            if f_chk_gl is not None and _find_opened_gamelog_popup_xspan(f_chk_gl, popup_cx) is not None:
                 _req(f"{hud_url}/api/click_norm", {"nx": popup_cx, "ny": 0.972, "label": "Close Game Log Tab Fallback"})
                 time.sleep(0.30)
     if len(lines) < 2 and subtitle_lines:
@@ -2446,6 +2437,15 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     waits = 0
                     time.sleep(0.9)
                     continue
+
+            # If a zoomed center card preview (e.g. from tapping floating USSR card #21 NATO*) is open on screen,
+            # Playdek pauses the game, covers 'Waiting for Opponent to decide...', and swallows bottom Game Log
+            # clicks -> dismiss the zoomed card preview FIRST before trying to read the Game Log!
+            if has_center_card_preview(frame):
+                print("[vs_ai] Dismissing zoomed card preview blocking USSR turn/Game Log -> clicking (0.500, 0.450)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Center Preview Before Game Log"})
+                time.sleep(0.45)
+                continue
 
             # No modal -> ALWAYS refresh live top HUD before reading USSR's Game Log (never rely on stale cached AR!)
             hud = read_top_hud(perceptor, frame)
