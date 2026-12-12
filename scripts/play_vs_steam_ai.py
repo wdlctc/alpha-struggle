@@ -2429,7 +2429,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         and modal_kind in ("coup_result", "realign_result", "space_result", "scoring_result", "war_result")
                         and (hud.get("ar") or 0) >= 1
                     ):
-                        live_t = int(hud["turn"]) if hud.get("turn") else int(shadow["turn"])
+                        sh_t = int(shadow["turn"])
+                        hud_t = int(hud["turn"]) if hud.get("turn") else sh_t
+                        live_t = hud_t if abs(hud_t - sh_t) <= 1 else sh_t
                         print(f"[vs_ai] Shadow still in HEADLINE while Steam is AR{hud.get('ar')} -> reading real T{live_t} Headline Game Log first", flush=True)
                         hl_lines = _read_latest_ussr_gamelog(hud_url, perceptor, frame, live_t, 0, retries=2)
                         if hl_lines:
@@ -2486,12 +2488,17 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     time.sleep(2.2)
                     continue
                 if "selectacardtoheadline" in top_flat and shadow.get("phase") == "HEADLINE" and waits >= 2:
-                    # NEVER pick a static fallback Headline card — re-align shadow cleanly to US HEADLINE SELECT_CARD so 1573 Elo chooses!
-                    print("[vs_ai] Steam is on 'Select a Card to Headline' while shadow awaits USSR -> re-aligning shadow to US HEADLINE", flush=True)
-                    try:
-                        import_live_steam_state(hud_url, engine_url)
-                    except Exception as exc:
-                        print(f"[vs_ai] Headline re-align failed ({exc})", flush=True)
+                    # Space Race Box 2 ("Opponent reveals Headline first"): USSR already committed its Headline card
+                    # and Steam is prompting US to pick Headline! Sync USSR's revealed Headline card in-place FIRST so
+                    # shadow keeps full deck/hand/effects AND AlphaStruggle sees USSR's actual revealed Headline!
+                    print("[vs_ai] Steam is on 'Select a Card to Headline' while shadow awaits USSR -> syncing USSR revealed Headline (Space Box 2) first", flush=True)
+                    aligned_hl = _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow)
+                    if not aligned_hl:
+                        print("[vs_ai] In-place Headline handoff did not reach US -> falling back to import_live_steam_state", flush=True)
+                        try:
+                            import_live_steam_state(hud_url, engine_url)
+                        except Exception as exc:
+                            print(f"[vs_ai] Headline re-align failed ({exc})", flush=True)
                     waits = 0
                     continue
             cur_vp = int(hud["vp"]) if hud.get("vp") is not None else int(shadow.get("vp", 0))

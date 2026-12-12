@@ -996,6 +996,49 @@ def test_ensure_card_in_hand_evicts_guessed_scoring_cards_blocking_china_card():
     assert len(bridge.get_hand_ids("USSR")) == 5
 
 
+def test_import_board_state_refills_ussr_hand_after_preserving_early_war_discard():
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.step_count = 0
+    bridge.synced_turns = {"US": 3, "USSR": 0}
+    bridge.history = []
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+
+    # Simulate end of Early War (T3): most Early War cards (1..35) are in DISCARD_PILE / REMOVED_FROM_GAME
+    bridge.state.turn = 3
+    for cid in range(1, 36):
+        if cid != 6:
+            bridge.state.set_card_location(cid, ts.CardLocation.DISCARD_PILE if cid % 2 == 0 else ts.CardLocation.REMOVED_FROM_GAME)
+
+    # Import Turn 4 Headline with preserve_existing=True and NO ussr_hand_count -> USSR MUST still get 9 cards (never 0-2!)
+    us_t4 = [42, 61, 76, 39, 72, 60, 5, 46, 69]
+    bridge.import_board_state(
+        {
+            "turn": 4,
+            "ar": 0,
+            "phase": "HEADLINE",
+            "decision_player": "US",
+            "us_hand": us_t4,
+            "preserve_existing": True,
+        }
+    )
+    assert len(bridge.get_hand_ids("US")) == 9
+    assert len(bridge.get_hand_ids("USSR")) == 9
+    assert set(bridge.get_hand_ids("US")).isdisjoint(set(bridge.get_hand_ids("USSR")))
+
+
+
 
 
 

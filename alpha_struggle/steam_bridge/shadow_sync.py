@@ -524,18 +524,36 @@ class ShadowEngineBridge:
             self.sync_observed_hand("US", [int(c) for c in data["us_hand"] if int(c) != 6])
         if data.get("ussr_hand"):
             self.sync_observed_hand("USSR", [int(c) for c in data["ussr_hand"] if int(c) != 6], mark_known=bool(data.get("ussr_hand_known", False)))
-        elif data.get("ussr_hand_count") is not None:
-            want_n = max(0, min(9, int(data["ussr_hand_count"])))
+        else:
+            # Always guarantee USSR has a full, realistic hand after import (preserving prior discard/removed piles
+            # above can otherwise wipe init_game()'s dealt Early War cards from HAND_USSR_UNKNOWN and leave USSR
+            # with 0-2 cards, causing ts_engine to auto-skip USSR for the rest of the turn!).
+            base_deal = 8 if turn <= 3 else 9
+            if phase_str == "HEADLINE":
+                inferred_n = base_deal
+            else:
+                played_ar = max(0, ar - 1) if player_str == "USSR" else max(0, ar)
+                inferred_n = max(1, base_deal - played_ar)
+            raw_ucnt = data.get("ussr_hand_count")
+            if raw_ucnt is not None and int(raw_ucnt) > 0:
+                want_n = max(1, min(9, int(raw_ucnt)))
+            else:
+                want_n = max(1, min(9, inferred_n))
             cur_u = self.get_hand_ids("USSR")
             while len(cur_u) > want_n:
                 st.set_card_location(cur_u.pop(), ts.CardLocation.DRAW_DECK)
             if len(cur_u) < want_n:
-                for c in range(1, 111):
-                    if c != 6 and st.get_card_location(c) == ts.CardLocation.DRAW_DECK:
-                        st.set_card_location(c, ts.CardLocation.HAND_USSR_UNKNOWN)
-                        cur_u.append(c)
-                        if len(cur_u) >= want_n:
-                            break
+                for src_loc in (ts.CardLocation.DRAW_DECK, ts.CardLocation.DISCARD_PILE):
+                    for c in range(1, 111):
+                        if c == 6 or c in obs_us_set:
+                            continue
+                        if st.get_card_location(c) == src_loc:
+                            st.set_card_location(c, ts.CardLocation.HAND_USSR_UNKNOWN)
+                            cur_u.append(c)
+                            if len(cur_u) >= want_n:
+                                break
+                    if len(cur_u) >= want_n:
+                        break
 
         self._autosave()
         return {"ok": True, "summary": self.summary(), "legal_count": len(self.legal_actions())}
