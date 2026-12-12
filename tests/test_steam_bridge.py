@@ -1038,6 +1038,20 @@ def test_import_board_state_refills_ussr_hand_after_preserving_early_war_discard
     assert set(bridge.get_hand_ids("US")).isdisjoint(set(bridge.get_hand_ids("USSR")))
 
 
+def test_cia_created_right_menu_fallback_uses_post_legal_actions_not_get():
+    from pathlib import Path
+    from scripts import play_vs_steam_ai as pvs
+
+    # Static regression guard: /legal_actions is a POST-only endpoint on shadow_engine_server;
+    # calling it with method="GET" silently 404s and commits the wrong shadow action ID (e.g. COUP on PlaceInfluence)!
+    src = (Path(__file__).resolve().parent.parent / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert '/legal_actions", method="GET"' not in src
+    assert "/legal_actions', method='GET'" not in src
+    assert pvs._match_right_button([("PlaceInfluence", 0.99, [0.865, 0.421])], "op_mode_influence") is not None
+    assert pvs._match_right_button([("PlaceInfluence", 0.99, [0.865, 0.421])], "op_mode_coup") is None
+
+
+
 
 
 

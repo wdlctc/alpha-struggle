@@ -1177,7 +1177,7 @@ def _align_shadow_to_us_event(
         return True
 
     # 1. Sync live 84-country board in place first so the model sees exact live US/USSR influence!
-    if not has_center_card_preview(frame) and not has_modal_confirm_circle(frame):
+    if not has_center_card_preview(frame) and not has_modal_confirm_circle(frame) and not _has_colored_continue_btn(frame):
         try:
             existing_board = {
                 int(k): (int(v[0]), int(v[1]))
@@ -2272,6 +2272,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 modal_kind = classify_playdek_modal(modal_lines)
 
             if modal_kind in ("defcon_change", "view_hand", "turn_summary", "generic_summary"):
+                if modal_kind == "view_hand":
+                    # Remember revealed opponent cards when USSR triggers CIA Created* / Lone Gunman!
+                    rev_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.08, 0.20, 0.92, 0.72])])
+                    rev_ids = [int(c["card_id"]) for c in rev_cards if int(c["card_id"]) != 6]
+                    if rev_ids:
+                        _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": rev_ids, "mark_known": True})
+                        print(f"[vs_ai] Remembered USSR revealed hand from USSR-side modal ({len(rev_ids)} cards, mark_known=True): {[c['name'] for c in rev_cards if c['card_id'] != 6]}", flush=True)
                 mx, my = find_modal_confirm_xy(frame)
                 print(f"[vs_ai] Dismissing USSR-side info modal '{modal_kind}' -> clicking ({mx:.3f}, {my:.3f})", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss {modal_kind}"})
