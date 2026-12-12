@@ -688,6 +688,8 @@ class ShadowEngineBridge:
         opp_side = "USSR" if side == "US" else "US"
         cid = int(card_id)
         target_loc = ts.CardLocation.HAND_US_UNKNOWN if side == "US" else ts.CardLocation.HAND_USSR_UNKNOWN
+        known_loc = ts.CardLocation.HAND_US_KNOWN if side == "US" else ts.CardLocation.HAND_USSR_KNOWN
+        hand_locs = (target_loc, known_loc)
         scoring_ids = {k for k, v in CARDS_BY_ID.items() if int(v.get("ops", -1)) == 0}
 
         def _evict_excess_unknown_scoring() -> list[int]:
@@ -699,6 +701,8 @@ class ShadowEngineBridge:
             cur_scoring = [c for c in cur if c in scoring_ids]
             if len(cur_scoring) < rem_ars:
                 return []
+            # Prefer evicting UNKNOWN scoring cards first, then KNOWN scoring cards (e.g. guessed hand revealed by CIA Created)
+            cur_scoring.sort(key=lambda c: 0 if self.state.get_card_location(c) == target_loc else 1)
             # Pull non-scoring replacement from DRAW_DECK first (era-legal), falling back to DISCARD_PILE if deck is empty
             repl_pool = [
                 k
@@ -723,13 +727,14 @@ class ShadowEngineBridge:
             for sc in cur_scoring:
                 if len(cur_scoring) - len(evicted) < rem_ars:
                     break
-                if self.state.get_card_location(sc) != target_loc:
+                sc_loc = self.state.get_card_location(sc)
+                if sc_loc not in hand_locs:
                     continue
                 if not repl_pool:
                     break
                 repl = repl_pool.pop(0)
                 self.state.set_card_location(sc, repl_source)
-                self.state.set_card_location(repl, target_loc)
+                self.state.set_card_location(repl, sc_loc)
                 evicted.append(sc)
             return evicted
 
@@ -743,14 +748,19 @@ class ShadowEngineBridge:
             return {"ok": True, "card_id": cid, "already_in_hand": True, "evicted_scoring": evicted}
         if cid in self.get_hand_ids(opp_side):
             return {"ok": False, "card_id": cid, "error": f"card_in_{opp_side.lower()}_hand"}
-        # Swap out one unknown card from `side`'s hand back to DRAW_DECK so hand count stays exact;
-        # prefer evicting an unknown scoring card first when playing a non-scoring card late in the turn.
+        # Swap out one card from `side`'s hand back to DRAW_DECK so hand count stays exact;
+        # prefer UNKNOWN cards first (and scoring cards when playing a non-scoring card), falling back to KNOWN
+        # (e.g. when CIA Created revealed shadow's un-synced random USSR hand) so hand size never bloats.
         swapped_out = None
-        unknown_in_hand = [c for c in cur_hand if c != cid and self.state.get_card_location(c) == target_loc]
-        if cid not in scoring_ids:
-            unknown_in_hand.sort(key=lambda c: 0 if c in scoring_ids else 1)
-        if unknown_in_hand:
-            swapped_out = unknown_in_hand[0]
+        swap_candidates = [c for c in cur_hand if c != cid and self.state.get_card_location(c) in hand_locs]
+        swap_candidates.sort(
+            key=lambda c: (
+                0 if self.state.get_card_location(c) == target_loc else 1,
+                0 if (cid not in scoring_ids and c in scoring_ids) else 1,
+            )
+        )
+        if swap_candidates:
+            swapped_out = swap_candidates[0]
             self.state.set_card_location(swapped_out, ts.CardLocation.DRAW_DECK)
         self.state.set_card_location(cid, target_loc)
         evicted = _evict_excess_unknown_scoring()

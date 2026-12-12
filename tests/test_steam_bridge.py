@@ -980,6 +980,17 @@ def test_ensure_card_in_hand_evicts_guessed_scoring_cards_blocking_china_card():
     legal_after = {a.get("target_card_id") for a in bridge.legal_actions()}
     assert 6 in legal_after
 
+    # Also verify when CIA Created marked USSR's guessed hand as HAND_USSR_KNOWN!
+    for cid in list(bridge.get_hand_ids("USSR")):
+        bridge.state.set_card_location(cid, ts.CardLocation.DRAW_DECK)
+    for cid in (2, 3, 12, 29, 30):
+        bridge.state.set_card_location(cid, ts.CardLocation.HAND_USSR_KNOWN)
+    assert 6 not in {a.get("target_card_id") for a in bridge.legal_actions()}
+    res_known = bridge.ensure_card_in_hand("USSR", 6)
+    assert res_known["ok"] is True and len(res_known["evicted_scoring"]) == 1
+    assert 6 in {a.get("target_card_id") for a in bridge.legal_actions()}
+    assert len(bridge.get_hand_ids("USSR")) == 5
+
 
 
 
