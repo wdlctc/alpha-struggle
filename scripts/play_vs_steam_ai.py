@@ -2400,9 +2400,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 hud = read_top_hud(perceptor, frame)
                 last_hud = hud
                 is_lingering_hl = shadow.get("phase") == "ACTION_ROUND" and (hud.get("is_headline") or hud.get("ar") == 0)
-                is_dup_modal_card = modal_card_id is not None and any(
-                    rec.get("side") == "USSR" and f"SelectCard #{modal_card_id}" in str(rec.get("action_name", ""))
-                    for rec in (shadow.get("history") or [])[-3:]
+                is_pending_event_first_ops = (
+                    modal_card_id is not None
+                    and shadow.get("decision_player") == "USSR"
+                    and shadow.get("decision_type") in ("SELECT_OP_MODE", "SELECT_PLAY_MODE")
+                    and int(shadow.get("pending_op_card_id") or 0) == int(modal_card_id)
+                )
+                is_dup_modal_card = (
+                    not is_pending_event_first_ops
+                    and modal_card_id is not None
+                    and any(
+                        rec.get("side") == "USSR" and f"SelectCard #{modal_card_id}" in str(rec.get("action_name", ""))
+                        for rec in (shadow.get("history") or [])[-3:]
+                    )
                 )
                 if is_lingering_hl or is_dup_modal_card:
                     print(

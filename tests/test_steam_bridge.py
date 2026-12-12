@@ -934,6 +934,54 @@ def test_focus_window_refuses_when_macos_system_dialog_is_frontmost(monkeypatch)
     assert window_io.focus_window(rect) is True
 
 
+def test_ensure_card_in_hand_evicts_guessed_scoring_cards_blocking_china_card():
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.step_count = 0
+    bridge.synced_turns = {"US": 1, "USSR": 0}
+    bridge.history = []
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+
+    # Place shadow on T1 AR5 USSR SELECT_CARD with 2 unknown guessed scoring cards (#2, #3) in USSR's hand
+    bridge.import_board_state(
+        {
+            "turn": 1,
+            "ar": 5,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "china_card_holder": "USSR",
+            "china_card_playable": True,
+        }
+    )
+    for cid in list(bridge.get_hand_ids("USSR")):
+        bridge.state.set_card_location(cid, ts.CardLocation.DRAW_DECK)
+    for cid in (2, 3, 12, 29, 30):
+        bridge.state.set_card_location(cid, ts.CardLocation.HAND_USSR_UNKNOWN)
+
+    # Initially, held-scoring-card rule (2 scoring cards, 2 ARs left) makes China Card #6 illegal!
+    legal_before = {a.get("target_card_id") for a in bridge.legal_actions()}
+    assert 6 not in legal_before
+
+    # ensure_card_in_hand("USSR", 6) evicts 1 unknown scoring card -> hand size preserved (5) & China Card #6 becomes legal!
+    res = bridge.ensure_card_in_hand("USSR", 6)
+    assert res["ok"] is True
+    assert len(res["evicted_scoring"]) == 1
+    assert len(bridge.get_hand_ids("USSR")) == 5
+    legal_after = {a.get("target_card_id") for a in bridge.legal_actions()}
+    assert 6 in legal_after
+
+
+
 
 
 

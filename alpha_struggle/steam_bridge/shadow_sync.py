@@ -680,29 +680,81 @@ class ShadowEngineBridge:
         """Ensure `card_id` is in `side`'s hand (used when replaying an external AI opponent's card play).
 
         Never steals a card that is currently in the opponent's known/observed hand (every TS card is unique!).
+        Also evicts excess unknown/guessed scoring cards when `side` actually plays a non-scoring card
+        (including The China Card #6) on late ARs so guessed scoring cards never block legal observed plays.
         """
         ts = _get_ts()
         side = side.upper()
         opp_side = "USSR" if side == "US" else "US"
         cid = int(card_id)
+        target_loc = ts.CardLocation.HAND_US_UNKNOWN if side == "US" else ts.CardLocation.HAND_USSR_UNKNOWN
+        scoring_ids = {k for k, v in CARDS_BY_ID.items() if int(v.get("ops", -1)) == 0}
+
+        def _evict_excess_unknown_scoring() -> list[int]:
+            if cid in scoring_ids:
+                return []
+            max_ar = 6 if int(self.state.turn) <= 3 else 7
+            rem_ars = max(1, max_ar - int(self.state.action_round) + 1)
+            cur = self.get_hand_ids(side)
+            cur_scoring = [c for c in cur if c in scoring_ids]
+            if len(cur_scoring) < rem_ars:
+                return []
+            # Pull non-scoring replacement from DRAW_DECK first (era-legal), falling back to DISCARD_PILE if deck is empty
+            repl_pool = [
+                k
+                for k in sorted(CARDS_BY_ID.keys())
+                if k != 6
+                and k != cid
+                and k not in scoring_ids
+                and self.state.get_card_location(k) == ts.CardLocation.DRAW_DECK
+            ]
+            repl_source = ts.CardLocation.DRAW_DECK
+            if not repl_pool:
+                repl_pool = [
+                    k
+                    for k in sorted(CARDS_BY_ID.keys())
+                    if k != 6
+                    and k != cid
+                    and k not in scoring_ids
+                    and self.state.get_card_location(k) == ts.CardLocation.DISCARD_PILE
+                ]
+                repl_source = ts.CardLocation.DISCARD_PILE
+            evicted: list[int] = []
+            for sc in cur_scoring:
+                if len(cur_scoring) - len(evicted) < rem_ars:
+                    break
+                if self.state.get_card_location(sc) != target_loc:
+                    continue
+                if not repl_pool:
+                    break
+                repl = repl_pool.pop(0)
+                self.state.set_card_location(sc, repl_source)
+                self.state.set_card_location(repl, target_loc)
+                evicted.append(sc)
+            return evicted
+
         if cid == 6:
             # The China Card is tracked separately via china_card_holder / face-up state
-            return {"ok": True, "card_id": 6, "note": "china_card"}
+            evicted = _evict_excess_unknown_scoring()
+            return {"ok": True, "card_id": 6, "note": "china_card", "evicted_scoring": evicted}
         cur_hand = self.get_hand_ids(side)
         if cid in cur_hand:
-            return {"ok": True, "card_id": cid, "already_in_hand": True}
+            evicted = _evict_excess_unknown_scoring()
+            return {"ok": True, "card_id": cid, "already_in_hand": True, "evicted_scoring": evicted}
         if cid in self.get_hand_ids(opp_side):
             return {"ok": False, "card_id": cid, "error": f"card_in_{opp_side.lower()}_hand"}
-        target_loc = ts.CardLocation.HAND_US_UNKNOWN if side == "US" else ts.CardLocation.HAND_USSR_UNKNOWN
-        # Swap out one unknown card from `side`'s hand back to DRAW_DECK so hand count stays exact
+        # Swap out one unknown card from `side`'s hand back to DRAW_DECK so hand count stays exact;
+        # prefer evicting an unknown scoring card first when playing a non-scoring card late in the turn.
         swapped_out = None
-        for existing in cur_hand:
-            if existing != cid and self.state.get_card_location(existing) == target_loc:
-                self.state.set_card_location(existing, ts.CardLocation.DRAW_DECK)
-                swapped_out = existing
-                break
+        unknown_in_hand = [c for c in cur_hand if c != cid and self.state.get_card_location(c) == target_loc]
+        if cid not in scoring_ids:
+            unknown_in_hand.sort(key=lambda c: 0 if c in scoring_ids else 1)
+        if unknown_in_hand:
+            swapped_out = unknown_in_hand[0]
+            self.state.set_card_location(swapped_out, ts.CardLocation.DRAW_DECK)
         self.state.set_card_location(cid, target_loc)
-        return {"ok": True, "card_id": cid, "swapped_out": swapped_out}
+        evicted = _evict_excess_unknown_scoring()
+        return {"ok": True, "card_id": cid, "swapped_out": swapped_out, "evicted_scoring": evicted}
 
     def legal_actions(self) -> list[dict[str, Any]]:
         """Return all currently legal flat actions with decoded UI intent and human-readable names."""
