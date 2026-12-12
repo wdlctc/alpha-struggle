@@ -295,6 +295,30 @@ def get_primary_monitor_rect() -> WindowRect:
         )
 
 
+def _macos_frontmost_state() -> tuple[int | None, str | None]:
+    """Return `(front_layer0_pid, blocking_system_dialog_owner)` directly from macOS WindowServer (no AppKit runloop cache!)."""
+    import Quartz
+
+    wins = Quartz.CGWindowListCopyWindowInfo(
+        Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+        Quartz.kCGNullWindowID,
+    )
+    front_pid: int | None = None
+    for w in wins or []:
+        owner = str(w.get("kCGWindowOwnerName") or "")
+        bounds = w.get("kCGWindowBounds") or {}
+        bw = float(bounds.get("Width", 0.0))
+        bh = float(bounds.get("Height", 0.0))
+        if owner in ("UserNotificationCenter", "SecurityAgent", "CoreServicesUIAgent", "loginwindow") and bw >= 120 and bh >= 60:
+            return front_pid, owner
+        if front_pid is None and int(w.get("kCGWindowLayer", 0)) == 0 and bw >= 100 and bh >= 80:
+            try:
+                front_pid = int(w.get("kCGWindowOwnerPID"))
+            except Exception:
+                pass
+    return front_pid, None
+
+
 def focus_window(rect: WindowRect) -> bool:
     """Bring the target window to the foreground on macOS or Windows so clicks & fallback captures hit the game."""
     sys_name = platform.system()
@@ -302,21 +326,13 @@ def focus_window(rect: WindowRect) -> bool:
         if not rect.pid:
             return False
         try:
+            front_pid, blocker = _macos_frontmost_state()
+            if blocker is not None:
+                return False
+            if front_pid == int(rect.pid):
+                return True
             import AppKit
 
-            ws = AppKit.NSWorkspace.sharedWorkspace()
-            front = ws.frontmostApplication()
-            if front is not None and int(front.processIdentifier()) == int(rect.pid):
-                return True
-            if front is not None:
-                front_name = str(front.localizedName() or "")
-                if front_name in (
-                    "UserNotificationCenter",
-                    "SecurityAgent",
-                    "CoreServicesUIAgent",
-                    "loginwindow",
-                ):
-                    return False
             app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(int(rect.pid))
             if app is None:
                 return False
@@ -324,8 +340,8 @@ def focus_window(rect: WindowRect) -> bool:
             if not ok:
                 return False
             time.sleep(0.08)
-            front_after = ws.frontmostApplication()
-            return front_after is not None and int(front_after.processIdentifier()) == int(rect.pid)
+            front_after, blocker_after = _macos_frontmost_state()
+            return blocker_after is None and front_after == int(rect.pid)
         except Exception:
             return False
 

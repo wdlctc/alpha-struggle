@@ -894,43 +894,47 @@ def test_focus_window_refuses_when_macos_system_dialog_is_frontmost(monkeypatch)
             self._name = name
             self.activated = False
 
-        def processIdentifier(self):
-            return self._pid
-
-        def localizedName(self):
-            return self._name
-
         def activateWithOptions_(self, _opts):
             self.activated = True
             return True
 
     target_app = FakeApp(45491, "TwilightStruggle")
-    blocker_app = FakeApp(1217, "UserNotificationCenter")
-    state = {"front": blocker_app}
+    state = {"wins": []}
 
-    class FakeWS:
-        def frontmostApplication(self):
-            return state["front"]
-
+    fake_quartz = types.SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGWindowListExcludeDesktopElements=16,
+        kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=lambda _opts, _wid: list(state["wins"]),
+    )
     fake_appkit = types.SimpleNamespace(
-        NSWorkspace=types.SimpleNamespace(sharedWorkspace=lambda: FakeWS()),
         NSRunningApplication=types.SimpleNamespace(runningApplicationWithProcessIdentifier_=lambda pid: target_app if pid == 45491 else None),
         NSApplicationActivateIgnoringOtherApps=1,
     )
+    monkeypatch.setitem(sys.modules, "Quartz", fake_quartz)
     monkeypatch.setitem(sys.modules, "AppKit", fake_appkit)
 
     rect = window_io.WindowRect(x=0, y=0, width=1024, height=640, pid=45491)
-    # 1. UserNotificationCenter frontmost -> MUST return False without calling activateWithOptions_!
+    # 1. UserNotificationCenter modal on screen -> MUST return False without calling activateWithOptions_!
+    state["wins"] = [
+        {"kCGWindowLayer": 8, "kCGWindowOwnerPID": 1217, "kCGWindowOwnerName": "UserNotificationCenter", "kCGWindowBounds": {"Width": 420, "Height": 180}},
+        {"kCGWindowLayer": 0, "kCGWindowOwnerPID": 45491, "kCGWindowOwnerName": "TwilightStruggle", "kCGWindowBounds": {"Width": 1024, "Height": 668}},
+    ]
     assert window_io.focus_window(rect) is False
     assert target_app.activated is False
 
-    # 2. Normal unfocused app where activateWithOptions_ returns True but frontmost PID never changes -> MUST return False!
-    state["front"] = FakeApp(999, "Terminal")
+    # 2. Normal unfocused app where activateWithOptions_ returns True but WindowServer frontmost PID never changes -> False!
+    state["wins"] = [
+        {"kCGWindowLayer": 0, "kCGWindowOwnerPID": 999, "kCGWindowOwnerName": "Terminal", "kCGWindowBounds": {"Width": 800, "Height": 600}},
+        {"kCGWindowLayer": 0, "kCGWindowOwnerPID": 45491, "kCGWindowOwnerName": "TwilightStruggle", "kCGWindowBounds": {"Width": 1024, "Height": 668}},
+    ]
     assert window_io.focus_window(rect) is False
     assert target_app.activated is True
 
-    # 3. Already frontmost -> returns True
-    state["front"] = target_app
+    # 3. Already frontmost in WindowServer Z-order -> returns True (even without AppKit runloop!)
+    state["wins"] = [
+        {"kCGWindowLayer": 0, "kCGWindowOwnerPID": 45491, "kCGWindowOwnerName": "TwilightStruggle", "kCGWindowBounds": {"Width": 1024, "Height": 668}},
+    ]
     assert window_io.focus_window(rect) is True
 
 
