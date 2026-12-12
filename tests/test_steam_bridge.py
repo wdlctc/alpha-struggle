@@ -855,6 +855,32 @@ def test_extract_paired_card_for_ussr_un_intervention():
     assert pvs._extract_paired_card_from_gamelog(clipped, excluded_ids={32}) == 106
 
 
+def test_capture_raw_returns_none_on_capture_failure_and_warm_brown_popup_detection(monkeypatch):
+    from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popup_spans
+    from scripts import play_vs_steam_ai as pvs
+
+    # 1. _capture_raw MUST return None when /api/capture returns {"ok": False} (never serve stale raw_frame.jpg!)
+    monkeypatch.setattr(pvs, "_req", lambda url, body=None, method="GET": {"ok": False, "error": "window closed"})
+    opened_raw = []
+    monkeypatch.setattr(pvs.urllib.request, "urlopen", lambda *a, **kw: opened_raw.append(a))
+    assert pvs._capture_raw("http://127.0.0.1:8770") is None
+    assert opened_raw == []
+
+    # 2. find_open_gamelog_popup_spans detects both warm dark-brown USSR popups and gray Headline popups,
+    #    while ignoring the dark-navy empty Player Hand tray (B - R > 12).
+    frame = np.full((640, 1024, 3), (125, 118, 110), dtype=np.uint8)
+    frame[int(0.76 * 640) : int(0.93 * 640), :] = (76, 48, 36)  # dark-navy empty Player Hand tray (BGR: B-R=+40)
+    # Warm dark-brown USSR Game Log popup (BGR: B=40, G=52, R=64 -> gray=55, B-R=-24)
+    frame[int(0.72 * 640) : int(0.99 * 640), int(0.42 * 1024) : int(0.61 * 1024)] = (40, 52, 64)
+    # Lighter gray Headline Game Log popup (BGR: B=84, G=82, R=80 -> gray=82, B-R=+4)
+    frame[int(0.68 * 640) : int(0.99 * 640), int(0.10 * 1024) : int(0.29 * 1024)] = (84, 82, 80)
+    spans = find_open_gamelog_popup_spans(frame)
+    assert len(spans) == 2
+    assert abs(spans[0][0] - 0.10) < 0.015 and abs(spans[0][1] - 0.29) < 0.015
+    assert abs(spans[1][0] - 0.42) < 0.015 and abs(spans[1][1] - 0.61) < 0.015
+
+
+
 
 
 

@@ -105,7 +105,9 @@ def _req(url: str, body: dict[str, Any] | None = None, method: str = "POST") -> 
 
 
 def _capture_raw(hud_url: str) -> np.ndarray | None:
-    _req(f"{hud_url}/api/capture")
+    cap = _req(f"{hud_url}/api/capture")
+    if isinstance(cap, dict) and not cap.get("ok", True):
+        return None
     with urllib.request.urlopen(f"{hud_url}/api/raw_frame.jpg", timeout=15) as resp:
         raw = resp.read()
     return cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -1839,14 +1841,20 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
     effect_icon_cache: dict[str, int] = {}
     last_effect_sigs: list[str] = []
     last_ussr_floating_cid: tuple[int, int, int] | None = None  # (turn, ar, card_id)
+    capture_misses = 0
+    commit_streak = 0
 
     while steps < max_steps:
         loop_idx += 1
         shadow = _req(f"{engine_url}/summary")
         frame = _capture_raw(hud_url)
         if frame is None:
+            capture_misses += 1
+            if capture_misses >= 6:
+                raise _WindowUnfocusedError("Twilight Struggle window closed or capture failed (6 consecutive misses)")
             time.sleep(0.5)
             continue
+        capture_misses = 0
 
         if shadow.get("is_terminal"):
             # Never trust a phantom shadow-only terminal state without verifying Steam is actually Game Over!
@@ -2088,9 +2096,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         fc_wait = read_floating_event_card(perceptor, frame)
                         if fc_wait is not None:
                             last_ussr_floating_cid = (int(shadow["turn"]), int(shadow["ar"]), int(fc_wait[0]))
-                            # Only click the floating card during US waits (or once at waits==16); repeatedly clicking
-                            # USSR's floating card (e.g. China Card) opens zoomed previews that pause USSR's animation!
-                            if shadow["decision_player"] == "US":
+                            # Only click the floating card during US waits (never while Steam top bar is still on :ussr);
+                            # clicking USSR's floating card opens zoomed previews that stall USSR's animation!
+                            if shadow["decision_player"] == "US" and hud.get("active_side") != "USSR" and "ussr" not in top_flat:
                                 fx_w, fy_w = find_floating_event_card_xy(frame)
                                 print(
                                     f"[vs_ai] Still waiting ({waits}x) with floating card #{fc_wait[0]} ({fc_wait[1]}) -> clicking ({fx_w:.3f}, {fy_w:.3f})",
@@ -2105,11 +2113,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     continue
 
         if "commit" in top_txt:
-            print("[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)", flush=True)
-            _req(f"{hud_url}/api/click_norm", {"nx": 0.960, "ny": 0.420, "label": "Commit Your Decision"})
+            commit_streak += 1
+            if commit_streak >= 3 and has_center_card_preview(frame):
+                print("[vs_ai] 'Commit Your Decision' repeated with card preview -> dismissing (0.500, 0.450)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Preview Before Commit"})
+                time.sleep(0.45)
+                continue
+            cx, cy = find_modal_confirm_xy(frame) if commit_streak >= 3 else (0.960, 0.420)
+            print(f"[vs_ai] 'Commit Your Decision' -> clicking ({cx:.3f}, {cy:.3f})", flush=True)
+            _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": "Commit Your Decision"})
             waits = 0
             time.sleep(0.40)
             continue
+        commit_streak = 0
 
         # Self-heal if Steam is prompting 'Select Coup / Realignment / War Country' while shadow is not on US POINT_NODE
         if any(k in top_flat for k in ("selectcoup", "selectrealign", "attemptrealign", "selectwar")) and (
@@ -3103,6 +3119,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     continue
                 else:
                     waits += 1
+                    if waits >= 2 and has_center_card_preview(frame):
+                        print("[vs_ai] Dismissing zoomed card preview while waiting for US card prompt -> (0.500, 0.450)", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Preview On Card Prompt Wait"})
+                        time.sleep(0.55)
+                        continue
                     if waits >= 2:
                         cur_vp = int(hud["vp"]) if hud.get("vp") is not None else int(shadow.get("vp", 0))
                         cur_d = int(hud["defcon"]) if hud.get("defcon") is not None else int(shadow.get("defcon", 3))
@@ -3115,7 +3136,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         time.sleep(0.8)
                         continue
                     time.sleep(0.55)
-                    if waits >= 16:
+                    _wait_limit = 60 if ("ussr" in top_flat or hud.get("active_side") == "USSR") else 16
+                    if waits >= _wait_limit:
                         print(f"[vs_ai] Timed out waiting for US card prompt (top='{top_txt}'). Stopping.", flush=True)
                         break
                     continue
