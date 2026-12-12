@@ -3549,7 +3549,15 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     frame = f_new
             done_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
             done_hit = next(
-                (cxy for t, _, cxy in done_items if any(k in t.lower() for k in ("return", "done", "decline", "skip", "pass", "cancel", "continue"))),
+                (
+                    cxy
+                    for t, _, cxy in done_items
+                    if float(cxy[0]) >= 0.84
+                    and any(
+                        k in re.sub(r"[^a-z]", "", t.lower())
+                        for k in ("donotdiscard", "donot", "return", "done", "decline", "skip", "pass", "cancel", "continue", "finish")
+                    )
+                ),
                 None,
             )
             tx, ty = done_hit if done_hit is not None else (0.960, 0.420)
