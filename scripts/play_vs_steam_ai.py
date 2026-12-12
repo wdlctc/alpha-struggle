@@ -1819,7 +1819,7 @@ def _load_countries_profile(hud_url: str, profile_path: str | None = None) -> di
     raise FileNotFoundError("No calibrated steam_layout_*.json profile found")
 
 
-def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile_path: str | None = None) -> None:
+def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile_path: str | None = None) -> bool:
     perceptor = ScreenPerceptor()
     _req(f"{hud_url}/api/dry_run", {"dry_run": False})
 
@@ -1843,6 +1843,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
     last_ussr_floating_cid: tuple[int, int, int] | None = None  # (turn, ar, card_id)
     capture_misses = 0
     commit_streak = 0
+    game_completed = False
 
     while steps < max_steps:
         loop_idx += 1
@@ -1866,6 +1867,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     f"VP={shadow['vp']} | DEFCON={shadow['defcon']} | screen={scr_kind}",
                     flush=True,
                 )
+                game_completed = True
                 break
             print(
                 f"[vs_ai] Shadow hit phantom terminal ({shadow.get('ending_reason')}, VP={shadow['vp']}) while Steam is still {scr_kind} -> re-importing live Steam board!",
@@ -2029,6 +2031,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     f"VP={hud.get('vp', shadow['vp'])} | DEFCON={hud.get('defcon', shadow['defcon'])} | screen={scr_kind} | lines={full_lines[:10]}",
                     flush=True,
                 )
+                game_completed = True
                 break
 
         # 2. Check Top status bar (widened ROI to catch full event instructions)
@@ -3166,6 +3169,30 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 f_unzoom = _capture_raw(hud_url)
                 if f_unzoom is not None:
                     frame = f_unzoom
+            # Close ANY open bottom Game Log popup BEFORE scanning US hand cards so a lingering USSR Game Log
+            # popup covering a hand slot can NEVER be OCR'd as a fake US card and trigger a bogus hand resync!
+            if not is_trap_modal:
+                from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popups
+
+                open_gl_before = find_open_gamelog_popups(frame)
+                if open_gl_before:
+                    for sx_gl in open_gl_before:
+                        print(
+                            f"[vs_ai] Closing lingering Game Log popup near x={sx_gl:.2f} before scanning US hand -> ({sx_gl:.2f}, 0.972)",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": sx_gl, "ny": 0.972, "label": "Close Game Log Before Hand Scan"})
+                        time.sleep(0.35)
+                    f_gl_closed = _capture_raw(hud_url)
+                    if f_gl_closed is not None:
+                        frame = f_gl_closed
+                        rem_gl = find_open_gamelog_popups(frame)
+                        if rem_gl:
+                            _req(f"{hud_url}/api/click_norm", {"nx": rem_gl[0], "ny": 0.715, "label": "Close Game Log Header Before Hand Scan"})
+                            time.sleep(0.35)
+                            f_gl_closed2 = _capture_raw(hud_url)
+                            if f_gl_closed2 is not None:
+                                frame = f_gl_closed2
             raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
             clean_cards = _dedup_cards(raw_cards)
             visible_ids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
@@ -3609,7 +3636,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         print(f"[vs_ai] Unhandled US intent '{intent}' ({prop['action_name']}). Pausing.", flush=True)
         break
 
-    print(f"[vs_ai] Finished ({steps} US actions executed).", flush=True)
+    print(f"[vs_ai] Finished ({steps} US actions executed, completed={game_completed}).", flush=True)
+    return game_completed
 
 
 def main() -> None:
@@ -3620,9 +3648,12 @@ def main() -> None:
     p.add_argument("--profile", type=str, default=None, help="Optional explicit steam_layout_*.json path")
     args = p.parse_args()
     try:
-        run_vs_steam_ai(args.hud_url, args.engine_url, max_steps=args.max_steps, profile_path=args.profile)
+        completed = run_vs_steam_ai(args.hud_url, args.engine_url, max_steps=args.max_steps, profile_path=args.profile)
     except _WindowUnfocusedError as exc:
         print(f"[vs_ai] Pausing cleanly: {exc}", flush=True)
+        sys.exit(2)
+    if not completed:
+        sys.exit(2)
 
 
 if __name__ == "__main__":
