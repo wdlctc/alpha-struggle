@@ -345,6 +345,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mcts", action="store_true", help="Enable IS-MCTS inside shadow_engine_server.")
     p.add_argument("--max-steps", type=int, default=1000, help="Max US actions per game (default: 1000).")
     p.add_argument("--games", type=int, default=1, help="Number of consecutive games to play (default: 1).")
+    p.add_argument(
+        "--max-crash-recoveries",
+        type=int,
+        default=8,
+        help="Auto-relaunch Steam TS and restart the game when Playdek's client crashes (exit_code=3); set 0 to disable (default: 8).",
+    )
     p.add_argument("--engine-host", default="127.0.0.1")
     p.add_argument("--engine-port", type=int, default=8771)
     p.add_argument("--hud-host", default="127.0.0.1")
@@ -383,15 +389,32 @@ def main(argv: list[str] | None = None) -> int:
             restart_daemons=False,
         )
 
-        for game_idx in range(1, max(1, int(args.games)) + 1):
-            cur_mode = args.mode if game_idx == 1 else "new"
-            if args.games > 1:
-                print(f"\n[launch] ========== Game {game_idx}/{args.games} (mode={cur_mode}) ==========", flush=True)
+        target_games = max(1, int(args.games))
+        crash_recoveries = 0
+        game_idx = 1
+        force_startup_next = False
+        while game_idx <= target_games:
+            cur_mode = "startup" if force_startup_next else (args.mode if game_idx == 1 else "new")
+            force_startup_next = False
+            if target_games > 1 or crash_recoveries > 0:
+                print(f"\n[launch] ========== Game {game_idx}/{target_games} (mode={cur_mode}) ==========", flush=True)
             _sync_before_play(cur_mode, py_exe, hud_url, engine_url, allow_launch=not args.no_launch_game)
             rc = _run_driver(py_exe, hud_url, engine_url, args.max_steps, args.profile, log_path)
-            print(f"[launch] Game {game_idx}/{args.games} finished (exit_code={rc}).", flush=True)
-            if rc != 0:
-                return rc
+            print(f"[launch] Game {game_idx}/{target_games} finished (exit_code={rc}).", flush=True)
+            if rc == 0:
+                game_idx += 1
+                continue
+            if rc == 3 and not args.no_launch_game and crash_recoveries < max(0, int(args.max_crash_recoveries)):
+                crash_recoveries += 1
+                print(
+                    f"[launch] Playdek client crashed (exit_code=3, recovery {crash_recoveries}/{args.max_crash_recoveries}) -> "
+                    f"auto-relaunching Steam & restarting Game {game_idx}/{target_games}...",
+                    flush=True,
+                )
+                time.sleep(2.5)
+                force_startup_next = True
+                continue
+            return rc
         return 0
     except KeyboardInterrupt:
         print("\n[launch] Interrupted by user (Ctrl+C). Stopping cleanly.", flush=True)

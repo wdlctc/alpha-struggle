@@ -70,7 +70,11 @@ from scripts.auto_play_steam import (
 
 
 class _WindowUnfocusedError(RuntimeError):
-    """Raised when Twilight Struggle repeatedly loses focus or closes during automated clicks."""
+    """Raised when Twilight Struggle repeatedly loses focus or fails capture while still open."""
+
+
+class _ClientCrashedError(RuntimeError):
+    """Raised when the Twilight Struggle client window/process has genuinely exited/crashed (exit code 3)."""
 
 
 _FOCUS_ABORT_STREAK = 0
@@ -1857,7 +1861,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         if frame is None:
             capture_misses += 1
             if capture_misses >= 6:
-                raise _WindowUnfocusedError("Twilight Struggle window closed or capture failed (6 consecutive misses)")
+                from alpha_struggle.steam_bridge.window_io import find_twilight_window
+
+                if find_twilight_window() is None:
+                    raise _ClientCrashedError("Twilight Struggle client process exited/crashed (window no longer open)")
+                raise _WindowUnfocusedError("Twilight Struggle capture failed while window is still open (6 consecutive misses)")
             time.sleep(0.5)
             continue
         capture_misses = 0
@@ -3675,6 +3683,9 @@ def main() -> None:
     args = p.parse_args()
     try:
         completed = run_vs_steam_ai(args.hud_url, args.engine_url, max_steps=args.max_steps, profile_path=args.profile)
+    except _ClientCrashedError as exc:
+        print(f"[vs_ai] Client crashed/exited: {exc}", flush=True)
+        sys.exit(3)
     except _WindowUnfocusedError as exc:
         print(f"[vs_ai] Pausing cleanly: {exc}", flush=True)
         sys.exit(2)

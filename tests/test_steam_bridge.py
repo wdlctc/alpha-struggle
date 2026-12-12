@@ -1051,6 +1051,29 @@ def test_cia_created_right_menu_fallback_uses_post_legal_actions_not_get():
     assert pvs._match_right_button([("PlaceInfluence", 0.99, [0.865, 0.421])], "op_mode_coup") is None
 
 
+def test_launcher_recovers_only_on_client_crash_exit3_and_stops_on_pause_exit2(monkeypatch):
+    from scripts import launch_steam_ai as lsa
+
+    monkeypatch.setattr(lsa, "_ensure_daemons", lambda **kw: ([], "http://127.0.0.1:8771", "http://127.0.0.1:8770"))
+    monkeypatch.setattr(lsa.time, "sleep", lambda _s: None)
+
+    # 1. exit_code=3 (Playdek client crash) triggers auto-recovery with mode='startup' and completes 2 games
+    modes: list[str] = []
+    rcs = iter([3, 0, 0])
+    monkeypatch.setattr(lsa, "_sync_before_play", lambda mode, *a, **kw: modes.append(mode))
+    monkeypatch.setattr(lsa, "_run_driver", lambda *a, **kw: next(rcs))
+    assert lsa.main(["--mode", "auto", "--games", "2", "--no-log"]) == 0
+    assert modes == ["auto", "startup", "new"]
+
+    # 2. exit_code=2 (logic pause / focus loss) MUST stop immediately without restarting or forfeiting!
+    modes2: list[str] = []
+    monkeypatch.setattr(lsa, "_sync_before_play", lambda mode, *a, **kw: modes2.append(mode))
+    monkeypatch.setattr(lsa, "_run_driver", lambda *a, **kw: 2)
+    assert lsa.main(["--mode", "auto", "--games", "3", "--no-log"]) == 2
+    assert modes2 == ["auto"]
+
+
+
 
 
 
