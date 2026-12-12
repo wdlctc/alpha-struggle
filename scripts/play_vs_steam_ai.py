@@ -1743,6 +1743,7 @@ def _resolve_unexpected_coup_or_realign(
     countries: dict[str, list[float]],
     initial_frame: np.ndarray | None = None,
     top_flat: str = "",
+    cur_defcon: int = 5,
 ) -> bool:
     """Self-heal when Steam prompts 'Select Coup Country' / 'Select Realignment Country' / 'Select War Country'."""
     frame = initial_frame if initial_frame is not None else _capture_raw(hud_url)
@@ -1750,6 +1751,7 @@ def _resolve_unexpected_coup_or_realign(
         return False
     cam_dy = detect_camera_dy(frame)
     glow = find_glowing_countries(frame, countries)
+    is_defcon2_coup = "selectcoup" in top_flat and int(cur_defcon) <= 2
     if "selectwar" in top_flat:
         # Indo-Pakistani War (India #33, Pakistan #32), Iran-Iraq War (Iran #25, Iraq #24), then Brush War (stability <= 2)
         war_priority = [33, 32, 25, 24]
@@ -1767,6 +1769,23 @@ def _resolve_unexpected_coup_or_realign(
                 seen_w.add(cid)
                 cands.append(cid)
         max_tries = 12
+    elif is_defcon2_coup:
+        # NEVER coup a battleground country at DEFCON <= 2 (that causes instant DEFCON 1 thermonuclear suicide!).
+        # Restrict strictly to non-battleground Africa / Central America / South America targets!
+        safe_glow = [cid for cid in glow if not COUNTRIES_BY_ID.get(cid, {}).get("battleground")]
+        safe_non_bg = [
+            cid
+            for cid, meta in COUNTRIES_BY_ID.items()
+            if not meta.get("battleground")
+            and str(meta.get("region", "")) in ("Africa", "Central America", "South America")
+        ]
+        seen_s: set[int] = set()
+        cands = []
+        for cid in safe_glow + safe_non_bg:
+            if cid not in seen_s:
+                seen_s.add(cid)
+                cands.append(cid)
+        max_tries = 14
     else:
         # Fallback battleground/common USSR targets if glow detection finds nothing
         fallback = [24, 25, 22, 29, 30, 36, 37, 71, 70, 10, 8, 7, 32, 33, 47, 55, 59, 75, 77]
@@ -2151,7 +2170,15 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
                     waits = 0
                     continue
-            if _resolve_unexpected_coup_or_realign(hud_url, perceptor, countries, initial_frame=frame, top_flat=top_flat):
+            cur_d_heal = int(hud["defcon"]) if hud.get("defcon") is not None else int(shadow.get("defcon", 2))
+            if _resolve_unexpected_coup_or_realign(
+                hud_url,
+                perceptor,
+                countries,
+                initial_frame=frame,
+                top_flat=top_flat,
+                cur_defcon=cur_d_heal,
+            ):
                 waits = 0
                 continue
 

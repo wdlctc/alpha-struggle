@@ -225,8 +225,14 @@ def exit_current_game(
             continue
 
         if screen == "game_over":
-            xy = _find_text_xy(items, ("main menu", "continue", "ok", "exit")) or (0.500, 0.850)
-            _click(hud_url, xy[0], xy[1], "Game Over -> Continue")
+            xy = _find_text_xy(items, ("main menu", "continue", "ok", "exit"))
+            if xy is not None:
+                _click(hud_url, xy[0], xy[1], "Game Over -> Continue")
+            elif step % 2 == 0:
+                # Playdek's 'GAME RESULTS:' modal uses an icon-only orange checkmark circle on the right edge (0.878, 0.424)
+                _click(hud_url, 0.878, 0.424, "Game Over -> Orange Checkmark")
+            else:
+                _click(hud_url, 0.980, 0.048, "Game Over -> Home Button")
             time.sleep(1.2)
             continue
 

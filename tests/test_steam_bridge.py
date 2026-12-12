@@ -1073,6 +1073,39 @@ def test_launcher_recovers_only_on_client_crash_exit3_and_stops_on_pause_exit2(m
     assert modes2 == ["auto"]
 
 
+def test_defcon2_self_heal_coup_never_clicks_battleground_cuba(monkeypatch):
+    from alpha_struggle.steam_bridge.shadow_sync import COUNTRIES_BY_ID
+    from scripts import play_vs_steam_ai as pvs
+
+    dummy_frame = np.zeros((640, 1024, 3), dtype=np.uint8)
+    countries = {str(cid): [0.2 + 0.005 * (cid % 50), 0.3] for cid in COUNTRIES_BY_ID}
+    clicked_labels: list[str] = []
+
+    monkeypatch.setattr(pvs, "detect_camera_dy", lambda _f: 0.0)
+    # Even if Cuba (#71) and Angola (#59) are glowing, at DEFCON 2 self-heal MUST NEVER click any battleground!
+    monkeypatch.setattr(pvs, "find_glowing_countries", lambda _f, _c: [71, 59, 69])
+    monkeypatch.setattr(pvs, "_req", lambda url, body=None, method="POST": clicked_labels.append((body or {}).get("label", "")) or {"ok": True})
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: dummy_frame)
+    monkeypatch.setattr(pvs, "ocr_roi", lambda *a, **kw: [("Select Coup Country", 0.99, [0.5, 0.1])])
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    pvs._resolve_unexpected_coup_or_realign(
+        "http://127.0.0.1:8770",
+        perceptor=None,
+        countries=countries,
+        initial_frame=dummy_frame,
+        top_flat="ar5usselectcoupcountry",
+        cur_defcon=2,
+    )
+    assert clicked_labels, "Expected safe non-battleground clicks"
+    assert clicked_labels[0] == "Heal Coup/Realign/War Nicaragua"
+    for lbl in clicked_labels:
+        for cid, meta in COUNTRIES_BY_ID.items():
+            if meta.get("battleground"):
+                assert meta["name"] not in lbl, f"DEFCON 2 self-heal clicked battleground {meta['name']}!"
+
+
+
 
 
 
