@@ -1179,7 +1179,12 @@ def _align_shadow_to_us_event(
     # 1. Sync live 84-country board in place first so the model sees exact live US/USSR influence!
     if not has_center_card_preview(frame) and not has_modal_confirm_circle(frame):
         try:
-            live_board = read_board_countries_from_frame(perceptor, frame, countries)
+            existing_board = {
+                int(k): (int(v[0]), int(v[1]))
+                for k, v in (shadow.get("countries") or {}).items()
+                if isinstance(v, (list, tuple)) and len(v) == 2
+            }
+            live_board = read_board_countries_from_frame(perceptor, frame, countries, existing_board=existing_board or None)
             pop_cnt = sum(1 for u, r in live_board.values() if u or r)
             if pop_cnt >= 8:
                 cc_live = read_china_card_and_hand_counts(perceptor, frame)
@@ -3500,30 +3505,37 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     ("op_mode_influence", ("influence", "ops_influence")),
                     ("play_mode_space", ("space",)),
                     ("play_mode_ops_realign", ("realign",)),
+                    ("op_mode_realign", ("realign",)),
                     ("play_mode_event", ("event",)),
                 )
                 fb_hit: tuple[str, list[float], tuple[str, ...]] | None = None
+                chosen_aid: int | None = None
+                try:
+                    legal_acts = _req(f"{engine_url}/legal_actions").get("actions", [])
+                except Exception:
+                    legal_acts = []
                 for fb_sem, fb_tags in fallback_order:
                     if fb_sem == sem:
                         continue
                     cand_btn = _match_right_button(right_items, fb_sem)
-                    if cand_btn is not None:
+                    if cand_btn is None:
+                        continue
+                    matched_la = next(
+                        (
+                            int(la["flat_action_id"])
+                            for la in legal_acts
+                            if any(tag in str(la.get("action_name", "")).lower() for tag in fb_tags)
+                        ),
+                        None,
+                    )
+                    if matched_la is not None:
                         fb_hit = (cand_btn[0], cand_btn[1], fb_tags)
+                        chosen_aid = matched_la
                         break
-                if fb_hit is not None:
+                if fb_hit is not None and chosen_aid is not None:
                     fb_text, fb_xy, fb_tags = fb_hit
-                    chosen_aid = int(prop["flat_action_id"])
-                    try:
-                        legal_acts = _req(f"{engine_url}/legal_actions", method="GET").get("actions", [])
-                        for la in legal_acts:
-                            la_name = str(la.get("action_name", "")).lower()
-                            if any(tag in la_name for tag in fb_tags):
-                                chosen_aid = int(la["flat_action_id"])
-                                break
-                    except Exception:
-                        pass
                     print(
-                        f"[vs_ai] Requested '{sem}' unavailable on Steam menu -> falling back to visible '{fb_text}' {fb_xy} (shadow aid={chosen_aid})",
+                        f"[vs_ai] Requested '{sem}' unavailable on Steam menu -> falling back to visible '{fb_text}' {fb_xy} (matched shadow aid={chosen_aid})",
                         flush=True,
                     )
                     _req(f"{hud_url}/api/click_norm", {"nx": fb_xy[0], "ny": fb_xy[1], "label": f"Fallback {fb_text}"})
