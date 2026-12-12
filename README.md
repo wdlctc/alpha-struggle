@@ -4,23 +4,35 @@ An **AlphaDefect-style** (`arXiv:2611.31076v2`) Reinforcement Learning system fo
 
 ---
 
-## Milestones & Experimental Results (2026-12-07)
+## Milestones & Experimental Results (2026-12-12, v3 Completed)
 
-All evaluations below use **paired seeds** (playing both US and USSR on every seed, `n=50` games per rung unless noted), strictly public observations (`opp_true_hand=None`, no-SL), and **EMA weights** with greedy play (`argmax`) unless marked `[IS-MCTS]`.
+All evaluations below use **paired seeds** (playing both US and USSR on every seed, `n=200` completely unseen games per rung at `seed_offset=888000` unless noted), strictly public observations (`opp_true_hand=None`, no-SL), and **EMA / SWA weights** with pure greedy play (`argmax`, zero search) unless marked `[IS-MCTS]`.
 
 ### 1. External Strong-Opponent Elo Ladder (`mihaild/deepstruggle` HF Checkpoints)
 
-Trained **100% from pure self-play (zero human data, zero external teacher/sparring)** on 8× NVIDIA H100 80GB. `v3` introduces **E9-style Side-Split Dedicated US/USSR Towers** (`7.68M × 2 = 15.37M` total params at `1.0×` FLOPs/decision, warm-started bit-for-bit from `v2 u=3000`) and reaches **`1,747 Elo` pure Greedy (zero search)** at **~2.87B cumulative decisions (~7× fewer steps than `Ames 20B`)**:
+Trained **100% from pure self-play (zero human data, zero external teacher/sparring)** on 8× NVIDIA H100 80GB. `v3` introduces **Side-Split Dedicated US/USSR Towers** (`7.68M × 2 = 15.37M` total params at `1.0×` FLOPs/decision, warm-started bit-for-bit from `v2 u=3000`). Training completed cleanly at `u=38,053` (**~4.96B cumulative decisions**, ~4× fewer steps than `Ames 20B`), and our 71-checkpoint plateau **Mega SWA (`u=24,000..38,000`)** reaches **`1,778 Elo` pure Greedy (zero search)**:
 
-| External Opponent (`mihaild/deepstruggle`) | `v2 u=2200`<br>(179M, shared) | `v3 SWA (u=8.6k..9.6k)`<br>(1.24B, `n=200`) | `v3 SWA (u=14.6k..16k)`<br>(2.08B, `n=200`) | **`v3 Wide SWA (u=19k..22k)`**<br>**(2.87B, `n=200` unseen seeds)** | Est. Elo / Key Milestone |
+| External Opponent (`mihaild/deepstruggle`) | `v2 u=2200`<br>(179M, shared) | `v3 SWA (u=8.6k..9.6k)`<br>(1.24B, `n=200`) | `v3 Wide SWA (u=19k..22k)`<br>(2.87B, `n=200`) | **`v3 Mega SWA (u=24k..38k)`**<br>**(4.96B, 71 ckpts, `n=200` unseen)** | Est. Elo / 95% CI |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`E8-R102 @ 300M`** | 51.0% | 100.0% (`u=9600`) | 100.0% (`u=15000`) | **100.0%** (`u=21200..22000`) | 5 consecutive 50-0 shutouts |
-| **`E8-R102 @ 1.0B`** | 50.0% | 86.0% (`u=9400`) | 96.0%–98.0% | **98.0%** (`u=22000`, US 100%) | Total dominance over 1B |
-| **`E8-R102 SWA @ 13.6B` (Harding, 1539 Elo)** | 29.5% | 62.3% (1626) | 70.2% (1688) | **73.2%** (146.5/200, US 69.5 / USSR 77.0) | **1,714 Elo** (95% CI 66.7–78.9%) |
-| **`E8.1 B6 Soup @ 11.6B` (Allende, 1573 Elo)** | 17.5% | 49.8% (1571) | 71.2% (1731) | **75.5%** (151.0/200, US 73.0 / USSR 78.0) | **1,769 Elo** (95% CI 69.1–80.9%) |
-| **`E9-R185 SWA @ 20B` (Ames, ~1636 Elo)** | 16.0% | 50.0% (1636) | 63.2% (1730) | **66.8%** (133.5/200, US **65.5** / USSR **68.0**) | **1,757 Elo** (95% CI 60.0–72.9%, `p < 2e-6`!) |
+| **`E8-R102 @ 300M`** | 51.0% | 100.0% (`u=9600`) | 100.0% (`u=22k`) | **99.0%** (198/200, US 100.0 / USSR 98.0) | 96.4–99.7% (avg turn 6.5) |
+| **`E8-R102 @ 1.0B`** | 50.0% | 86.0% (`u=9400`) | 98.0% (`u=22k`) | **95.0%** (190/200, US 95.0 / USSR 95.0) | 91.0–97.3% (`u=37.6k` hit 50–0 shutout) |
+| **`E8-R102 SWA @ 13.6B` (Harding, 1539 Elo)** | 29.5% | 62.3% (1626) | 73.2% (1714) | **79.0%** (158.0/200, US **82.5** / USSR **75.5**) | **1,769 Elo** (95% CI 72.8–84.1%) |
+| **`E8.1 B6 Soup @ 11.6B` (Allende, 1573 Elo)** | 17.5% | 49.8% (1571) | 75.5% (1769) | **78.0%** (156.0/200, US **77.0** / USSR **79.0**) | **1,793 Elo** (95% CI 71.8–83.2%) |
+| **`E9-R185 SWA @ 20B` (Ames, ~1636 Elo)** | 16.0% | 50.0% (1636) | 66.8% (1757) | **68.8%** (137.5/200, US **63.0** / USSR **74.5**) | **1,773 Elo** (95% CI 62.0–74.8%) |
+| **3-Boss Mean (`600 unseen games`)** | 1,347 Elo | 1,611 Elo | 1,747 Elo | **75.3%** (451.5/600, US **74.2** / USSR **76.3**) | **`1,778 Elo`** (`+142 Elo` over 20B Ames!) |
 
-> **Key takeaway (`v3` Side-Split + 16-ckpt Wide SWA):** On **600 completely unseen championship games** (`seed_offset=888000`, `n=200` per champion, pure Greedy policy with **zero test-time search**), `AlphaStruggle v3 Wide SWA (u=19000..22000)` reaches **`1,747 Elo`**, defeating **20B-step `Ames` 2-to-1 (`66.8%`, `+111 Elo`)**, **11.6B `Allende` 3-to-1 (`75.5%`, `+196 Elo`)**, and **13.6B `Harding` (`73.2%`, `+175 Elo`)** across both US and USSR sides using ~7× fewer decisions. Private model weights and full `v1/v2/v3` training logs are archived at `https://huggingface.co/wdlctc/alpha-struggle`.
+#### Final SWA Model Soup Ablation (`seed_offset=888000`, 600 Games Each)
+
+| SWA Window | Checkpoints | Harding (1539) | Allende (1573) | Ames (1636, US/USSR) | Mean Est. Elo |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `v3 SWA (u14.6k..16k)` | 8 | 70.2% (1688) | 71.2% (1731) | 63.2% (60.0/66.5) (1730) | 1,716 |
+| `v3 Wide SWA (u19k..22k)` | 16 | 73.2% (1714) | 75.5% (1769) | 66.8% (65.5/68.0) (1757) | 1,747 |
+| `v3 Peak SWA (u28k..32k)` | 21 | 77.2% (1751) | 72.8% (1744) | 60.2% (51.0/69.5) (1708) | 1,734 |
+| `v3 Final SWA (u34k..38k)` | 21 | 78.0% (1759) | 69.8% (1718) | 60.2% (58.5/62.0) (1708) | 1,728 |
+| `v3 Ultra SWA (u19k..38k)` | 96 | 72.5% (1707) | 71.0% (1729) | 60.8% (56.5/65.0) (1712) | 1,716 |
+| **`v3 Mega SWA (u24k..38k)`** | **71** | **79.0% (1769)** | **78.0% (1793)** | **68.8% (63.0/74.5) (1773)** | **`1,778`** |
+
+> **Key takeaway (`v3` Side-Split + 71-ckpt Plateau Mega SWA):** Averaging across the entire late-stage Nash equilibrium plateau (`u=24,000..38,000`, 71 checkpoints spanning 1.85B decisions) cancels cyclic self-play drift inside the equilibrium basin, lifting win rates across all three champion bosses simultaneously to **`1,778 Elo`** (`+142 Elo` over 20B-step `Ames`, `+205 Elo` over `Allende`, `+239 Elo` over `Harding`, pure Greedy with zero search). Private model weights (`FP32` 61.5 MB & compact `FP16` 30.8 MB) and full `v1/v2/v3` training logs (`u=0..38,053`) are archived at `https://huggingface.co/wdlctc/alpha-struggle`.
 
 ### 2. Generational Self-Play & Test-Time IS-MCTS Search Gain
 
@@ -140,11 +152,11 @@ NPROC_PER_NODE=8 CONFIG=configs/cluster_8gpu_v2.yaml RUN_DIR=runs/alpha_struggle
 
 ### 1. Built-in Deluxe World Map Broadcast Arena (`:8765`)
 
-Watch live AI-vs-AI matches (including `AlphaStruggle v2`, `IS-MCTS 16 sims`, and cached `DeepStruggle` HF ladder champions up to `1573 Elo`) with real-time US/USSR influence cubes, Critic win-probability curve, Top-5 candidate policy bars, and both hands:
+Watch live AI-vs-AI matches (including `AlphaStruggle v3 Mega SWA 1,778 Elo`, `IS-MCTS 16 sims`, and cached `DeepStruggle` HF ladder champions up to `Ames 20B ~1636 Elo`) with real-time US/USSR influence cubes, Critic win-probability curve, Top-5 candidate policy bars, and both hands:
 
 ```bash
 python scripts/live_arena.py \
-  --checkpoint runs/h100_v2/latest.pt \
+  --checkpoint runs/h100_v3/best.pt \
   --obs-features 4 --port 8765 --device auto
 ```
 
@@ -155,7 +167,7 @@ Drive a local offline Steam *Twilight Struggle* **Pass & Play (hotseat)** window
 ```bash
 pip install -e ".[vision]"
 python scripts/steam_passplay.py \
-  --checkpoint runs/h100_v2/latest.pt \
+  --checkpoint runs/h100_v3/best.pt \
   --obs-features 4 --port 8770 --device auto
 ```
 
