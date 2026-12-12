@@ -3023,10 +3023,15 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         top_s_chk = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_s_chk, [0.22, 0.06, 0.78, 0.14]))
                         m_after = re.search(r"place\s*(\d+)", top_s_chk)
                         if m_after is not None and int(m_after.group(1)) == setup_rem_before:
+                            waits += 1
                             print(
-                                f"[vs_ai] Setup click on {prop['target_country_name']} not yet registered by Playdek (still rem={setup_rem_before}) -> waiting & retrying without committing",
+                                f"[vs_ai] Setup click on {prop['target_country_name']} not yet registered by Playdek (still rem={setup_rem_before}, try={waits}) -> waiting & retrying without committing",
                                 flush=True,
                             )
+                            if waits >= 8:
+                                raise _WindowUnfocusedError(
+                                    f"Setup click on {prop['target_country_name']} not accepted after {waits} tries (system dialog or unfocused window?)"
+                                )
                             time.sleep(0.40)
                             break
                 last_clicked_cid = cid

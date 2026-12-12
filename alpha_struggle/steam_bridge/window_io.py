@@ -308,12 +308,24 @@ def focus_window(rect: WindowRect) -> bool:
             front = ws.frontmostApplication()
             if front is not None and int(front.processIdentifier()) == int(rect.pid):
                 return True
+            if front is not None:
+                front_name = str(front.localizedName() or "")
+                if front_name in (
+                    "UserNotificationCenter",
+                    "SecurityAgent",
+                    "CoreServicesUIAgent",
+                    "loginwindow",
+                ):
+                    return False
             app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(int(rect.pid))
             if app is None:
                 return False
             ok = bool(app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps))
-            time.sleep(0.06)
-            return ok
+            if not ok:
+                return False
+            time.sleep(0.08)
+            front_after = ws.frontmostApplication()
+            return front_after is not None and int(front_after.processIdentifier()) == int(rect.pid)
         except Exception:
             return False
 

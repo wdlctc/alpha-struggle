@@ -880,6 +880,61 @@ def test_capture_raw_returns_none_on_capture_failure_and_warm_brown_popup_detect
     assert abs(spans[1][0] - 0.42) < 0.015 and abs(spans[1][1] - 0.61) < 0.015
 
 
+def test_focus_window_refuses_when_macos_system_dialog_is_frontmost(monkeypatch):
+    import sys
+    import types
+    import platform
+    from alpha_struggle.steam_bridge import window_io
+
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+
+    class FakeApp:
+        def __init__(self, pid: int, name: str):
+            self._pid = pid
+            self._name = name
+            self.activated = False
+
+        def processIdentifier(self):
+            return self._pid
+
+        def localizedName(self):
+            return self._name
+
+        def activateWithOptions_(self, _opts):
+            self.activated = True
+            return True
+
+    target_app = FakeApp(45491, "TwilightStruggle")
+    blocker_app = FakeApp(1217, "UserNotificationCenter")
+    state = {"front": blocker_app}
+
+    class FakeWS:
+        def frontmostApplication(self):
+            return state["front"]
+
+    fake_appkit = types.SimpleNamespace(
+        NSWorkspace=types.SimpleNamespace(sharedWorkspace=lambda: FakeWS()),
+        NSRunningApplication=types.SimpleNamespace(runningApplicationWithProcessIdentifier_=lambda pid: target_app if pid == 45491 else None),
+        NSApplicationActivateIgnoringOtherApps=1,
+    )
+    monkeypatch.setitem(sys.modules, "AppKit", fake_appkit)
+
+    rect = window_io.WindowRect(x=0, y=0, width=1024, height=640, pid=45491)
+    # 1. UserNotificationCenter frontmost -> MUST return False without calling activateWithOptions_!
+    assert window_io.focus_window(rect) is False
+    assert target_app.activated is False
+
+    # 2. Normal unfocused app where activateWithOptions_ returns True but frontmost PID never changes -> MUST return False!
+    state["front"] = FakeApp(999, "Terminal")
+    assert window_io.focus_window(rect) is False
+    assert target_app.activated is True
+
+    # 3. Already frontmost -> returns True
+    state["front"] = target_app
+    assert window_io.focus_window(rect) is True
+
+
+
 
 
 
