@@ -2199,6 +2199,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     frame = f_new
                     cur_right_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.76, 0.22, 0.99, 0.65]))
                     _right_menu_ready = any(k in cur_right_txt for k in ("influence", "coup", "realign", "space", "resolve"))
+            # If shadow is still awaiting a resolved opponent event die (e.g. US played Arab-Israeli War #13
+            # ResolveEventFirst -> War die already finished on Steam and Steam now prompts 'Select Use' for US Ops!),
+            # commit the die so shadow immediately hands off to US SELECT_OP_MODE (model plays the Ops itself!).
+            w_die_su = shadow.get("waiting_for_die")
+            if w_die_su and w_die_su.get("actor") == "USSR":
+                rec_w = _req(f"{engine_url}/commit_die_roll", {"roller_die": 3, "opp_die": 3})["record"]
+                print(f"[vs_ai] Auto-completed resolved USSR event die before 'Select Use' -> {rec_w['action_name']}", flush=True)
+                shadow = _req(f"{engine_url}/summary")
             # If USSR played a card granting US free Ops (e.g. CIA Created* #26), hand off to shadow US SELECT_OP_MODE first!
             if shadow["decision_player"] == "USSR":
                 if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
@@ -3031,7 +3039,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         has_real_right_btns = any(
             k in " ".join(t.lower() for t, _, _ in right_items) for k in ("influence", "coup", "realign", "space", "resolve")
         )
-        if intent == "op_mode" and "playyouraction" in top_flat and not has_real_right_btns:
+        if intent == "op_mode" and ("playyouraction" in top_flat or "selectacardtoheadline" in top_flat) and not has_real_right_btns:
             if waits < 1:
                 waits += 1
                 time.sleep(0.45)
