@@ -1205,6 +1205,81 @@ def test_detect_camera_dy_preserves_small_7px_residual_offset():
     assert dy != 0.0 and abs(dy - (-0.0109)) < 0.004
 
 
+def test_sync_live_hud_scalars_skips_during_pending_coup_die_and_destal_2_moves(monkeypatch):
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+    from scripts import play_vs_steam_ai as pvs
+
+    # 1. _sync_live_hud_scalars MUST skip DEFCON sync while waiting_for_die is COUP (prevents 3->2->1 phantom suicide!)
+    calls = []
+    monkeypatch.setattr(pvs, "_req", lambda url, body=None, method="POST": calls.append((url, body)) or {"changed": {}})
+    pvs._sync_live_hud_scalars(
+        "http://127.0.0.1:8771",
+        {"vp": 8, "defcon": 2},
+        {"decision_player": "US", "vp": 8, "defcon": 3, "waiting_for_die": {"roll_type": "COUP", "actor": "US"}},
+    )
+    assert calls == []
+
+    # 2. De-Stalinization* (#33) with 2 removals (Israel, Syria) + 2 placements (Angola, Laos/Cambodia)
+    #    replays cleanly via CONFIRM_DONE after Stage 0 removals with ZERO phantom Argentina (#82)!
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.step_count = 0
+    bridge.synced_turns = {"US": 2, "USSR": 0}
+    bridge.history = []
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+    bridge.import_board_state(
+        {
+            "turn": 2,
+            "ar": 5,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+        }
+    )
+    bridge.state.set_country(23, 0, 1)  # Israel
+    bridge.state.set_country(22, 0, 1)  # Syria
+    bridge.state.set_country(5, 0, 4)   # Finland
+
+    def fake_req(url: str, body=None, method="POST"):
+        path = url.rsplit("/", 1)[-1]
+        if path == "summary":
+            return bridge.summary()
+        if path == "legal_actions":
+            return {"actions": bridge.legal_actions()}
+        if path == "ensure_card_in_hand":
+            return bridge.ensure_card_in_hand(body["side"], body["card_id"])
+        if path == "commit_action":
+            return {"record": bridge.commit_action(body["flat_action_id"])}
+        raise AssertionError(f"Unexpected RPC {url}")
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    destal_lines = [
+        "Turn2.USSRAR5",
+        "De-Stalinization",
+        "Event:De-Stalinization*",
+        "USSR-1inIsrael[0][0]",
+        "USSR-1inSyria[O][0]",
+        "USSR+1inAngola[O][1]",
+        "USSR+1inLaos/Cambodia",
+        "[0][1]",
+    ]
+    ok = pvs._sync_ussr_from_gamelog_lines("http://127.0.0.1:8771", destal_lines, bridge.summary())
+    assert ok is True
+    c_map = bridge.summary()["countries"]
+    assert c_map.get("5") == [0, 4]        # Finland untouched!
+    assert c_map.get("59") == [0, 1]       # Angola +1!
+    assert c_map.get("35") == [0, 1]       # Laos/Cambodia +1!
+    assert "82" not in c_map               # ZERO phantom Argentina!
+
+
+
 
 
 

@@ -215,9 +215,9 @@ _PENDING_VP_JUMP: int | None = None
 def _sync_live_hud_scalars(engine_url: str, hud: dict[str, Any], shadow: dict[str, Any]) -> None:
     """Sync live Steam top-HUD VP and DEFCON into shadow engine whenever they diverge."""
     global _PENDING_DEFCON_JUMP, _PENDING_VP_JUMP
-    # Never prematurely sync VP/DEFCON while shadow awaits USSR's card replay (HEADLINE or ACTION_ROUND):
-    # otherwise cards like Duck and Cover / Nuclear Test Ban / Scoring get double-counted when replayed!
-    if shadow.get("decision_player") == "USSR" or (shadow.get("waiting_for_die") or {}).get("roll_type") == "TURN_CLEANUP":
+    # Never prematurely sync VP/DEFCON while shadow awaits USSR's card replay or ANY pending die roll
+    # (TURN_CLEANUP, COUP, WAR_EVENT, etc.): otherwise Coup DEFCON drops or Scoring VP get double-counted!
+    if shadow.get("decision_player") == "USSR" or shadow.get("waiting_for_die") is not None:
         _PENDING_DEFCON_JUMP = None
         _PENDING_VP_JUMP = None
         return
@@ -628,16 +628,23 @@ def _sync_ussr_from_gamelog_lines(
 
     # 3. Point Node / Country placements or Coup/Realignment/War target
     country_ops: list[int] = []
+    minus_ops: list[int] = []
+    plus_ops: list[int] = []
     if modal_country_id is not None:
         country_ops.append(modal_country_id)
     else:
         for ln in lines:
-            m = re.search(r"(?:ussr|us)\s*[+\-]\s*(\d+)\s*in\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*\[|$)", ln, re.IGNORECASE)
+            m = re.search(r"(?:ussr|us)\s*([+\-])\s*(\d+)\s*in\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*\[|$)", ln, re.IGNORECASE)
             if m:
-                cnt = int(m.group(1))
-                cid = match_country_name(m.group(2))
+                sign = m.group(1)
+                cnt = int(m.group(2))
+                cid = match_country_name(m.group(3))
                 if cid is not None:
                     country_ops.extend([cid] * cnt)
+                    if sign == "-":
+                        minus_ops.extend([cid] * cnt)
+                    else:
+                        plus_ops.extend([cid] * cnt)
             else:
                 m2 = re.search(r"(?:coup|realignment|war|invades?|target:?)\s*(?:in\s*)?([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)", ln, re.IGNORECASE)
                 if m2:
@@ -645,11 +652,39 @@ def _sync_ussr_from_gamelog_lines(
                     if cid is not None:
                         country_ops.append(cid)
 
-    for cid in country_ops:
+    # Special 2-stage handling for De-Stalinization* (#33): USSR may move fewer than 4 influence (e.g. 2 removals
+    # + 2 placements) by clicking CONFIRM_DONE after Stage 0 removals to advance into Stage 1 placements!
+    summary_p3 = _req(f"{engine_url}/summary")
+    if (
+        int(summary_p3.get("resolving_card_id", 0)) == 33
+        and summary_p3.get("decision_player") == "USSR"
+        and minus_ops
+        and plus_ops
+    ):
+        for cid in minus_ops:
+            summary = _req(f"{engine_url}/summary")
+            if summary["decision_player"] != "USSR" or summary["decision_type"] != "POINT_NODE" or int(summary.get("event_stage", 0)) != 0:
+                break
+            _commit_legal(engine_url, lambda a, target=cid: a.get("target_country_id") == target, f"DeStal Remove #{cid}")
         summary = _req(f"{engine_url}/summary")
-        if summary["decision_player"] != "USSR" or summary["decision_type"] != "POINT_NODE":
-            break
-        _commit_legal(engine_url, lambda a, target=cid: a.get("target_country_id") == target, f"Country #{cid}")
+        if (
+            summary["decision_player"] == "USSR"
+            and int(summary.get("resolving_card_id", 0)) == 33
+            and int(summary.get("event_stage", 0)) == 0
+            and summary.get("allow_early_stop")
+        ):
+            _commit_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done", "DeStal EndRemovals")
+        for cid in plus_ops:
+            summary = _req(f"{engine_url}/summary")
+            if summary["decision_player"] != "USSR" or summary["decision_type"] != "POINT_NODE":
+                break
+            _commit_legal(engine_url, lambda a, target=cid: a.get("target_country_id") == target, f"DeStal Place #{cid}")
+    else:
+        for cid in country_ops:
+            summary = _req(f"{engine_url}/summary")
+            if summary["decision_player"] != "USSR" or summary["decision_type"] != "POINT_NODE":
+                break
+            _commit_legal(engine_url, lambda a, target=cid: a.get("target_country_id") == target, f"Country #{cid}")
 
     # 4. Branch / DEFCON / Region choices if USSR event prompted one
     summary = _req(f"{engine_url}/summary")
@@ -713,6 +748,13 @@ def _finish_current_ussr_card_substeps(engine_url: str, max_steps: int = 16) -> 
         if sh["decision_type"] == "SELECT_CARD" and int(sh.get("resolving_card_id", 0)) == 0:
             # NEVER play a fake/placeholder AR card for USSR! (In-event resolving_card_id != 0 substeps are allowed.)
             break
+        # Prefer early stop (CONFIRM_DONE) when optional extra USSR substeps remain (e.g. De-Stalinization / Junta)
+        # so we never invent extra phantom USSR influence in off-screen countries like Argentina (#82)!
+        if sh.get("allow_early_stop"):
+            done_rec = _commit_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done", "EarlyStop Substep")
+            if done_rec is not None:
+                n_done += 1
+                continue
         p_u = _req(f"{engine_url}/propose_action")["proposal"]
         if p_u is None or p_u["side"] != "USSR":
             break
@@ -1580,17 +1622,22 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> None:
             if prev_dy is not None and (prev_dy * cur_dy < 0):
                 gain *= 0.5
             prev_dy = cur_dy
-            mag = max(0.032, min(0.13, abs(cur_dy) * gain + 0.012))
+            mag = max(0.030, min(0.085, abs(cur_dy) * gain + 0.010))
             if cur_dy > 0:
                 # Currently panned down (+dy, Nordics visible) -> drag UP to decrease dy back to 0
                 y0 = 0.54
-                y1 = max(0.28, y0 - mag)
+                y1 = max(0.32, y0 - mag)
             else:
                 # Currently panned up (-dy, South visible) -> drag DOWN to increase dy back to 0
                 y0 = 0.36
-                y1 = min(0.62, y0 + mag)
-            act.drag_norm(win, 0.30, y0, 0.30, y1, label=f"Restore Map Center #{attempt+1}", duration=0.30)
-            time.sleep(0.35)
+                y1 = min(0.58, y0 + mag)
+            act.drag_norm(win, 0.30, y0, 0.30, y1, label=f"Restore Map Center #{attempt+1}", duration=0.42)
+            time.sleep(0.38)
+        f_end = _capture_raw(hud_url)
+        if f_end is not None:
+            end_dy = detect_camera_dy(f_end)
+            if abs(end_dy) >= 0.007:
+                print(f"[vs_ai] Map camera restore finished with residual dy={end_dy:+.4f}", flush=True)
     except Exception:
         pass
 
