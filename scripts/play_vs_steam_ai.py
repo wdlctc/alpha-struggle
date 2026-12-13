@@ -404,6 +404,50 @@ def _extract_paired_card_from_gamelog(lines: list[str], excluded_ids: set[int]) 
     return None
 
 
+def _extract_ussr_headline_card(lines: list[str], excluded_ids: set[int]) -> int | None:
+    """Extract USSR's Headline card from Playdek's Headline Game Log, handling wrapped 2-line titles
+    (e.g. ['RHeadlinesCaptured Nazi', 'itist*']) and ignoring CIA Created 'reveals...' lines."""
+    # Pass 1: explicit USSR Headlines line (handles left-clipped 'USSRHeadlines' / 'SRHeadlines' / 'RHeadlines')
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        low_s = re.sub(r"[^a-z]", "", s.lower())
+        if low_s.startswith("usheadline") or low_s.startswith("eadlines"):
+            continue
+        m_hl = re.match(r"^(?:u?s?s?r|sr|r)\s*headlines?\s*(.+)$", s, flags=re.IGNORECASE)
+        if not m_hl:
+            continue
+        head_part = m_hl.group(1).strip()
+        # Try 2-line merged title first when the next line looks like a wrapped continuation (not another event/header)
+        cands: list[str] = []
+        if idx + 1 < len(lines):
+            nxt = lines[idx + 1].strip()
+            nxt_flat = re.sub(r"[^a-z]", "", nxt.lower())
+            if nxt and not any(
+                nxt_flat.startswith(p)
+                for p in ("usheadline", "ussrheadline", "eadline", "event", "reveal", "ussr+", "ussr-", "us+", "us-", "defcon", "turn")
+            ):
+                cands.append(f"{head_part} {nxt}")
+                cands.append(f"{head_part}{nxt}")
+        cands.append(head_part)
+        for cand in cands:
+            m = _safe_match_card(cand, min_score=0.72, excluded_ids=excluded_ids)
+            if m is not None:
+                return int(m[0])
+
+    # Pass 2: fallback for combined Headline tab headers like "Captured Nazi Scientist* & CIA Created*"
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        low_s = re.sub(r"[^a-z]", "", s.lower())
+        if low_s.startswith("usheadline") or "reveal" in low_s or low_s.startswith("event"):
+            continue
+        ln_clean = re.sub(r"^(?:u?s?s?r|us|sr|r)?\s*headlines?\s*", "", s, flags=re.IGNORECASE)
+        for part in re.split(r"[&+]", ln_clean):
+            m = _safe_match_card(part, min_score=0.76, excluded_ids=excluded_ids)
+            if m is not None:
+                return int(m[0])
+    return None
+
+
 def _sync_ussr_from_gamelog_lines(
     engine_url: str,
     lines: list[str],
@@ -444,19 +488,7 @@ def _sync_ussr_from_gamelog_lines(
             excluded.add(us_hl_id)
         cid = modal_card_id if (modal_card_id is not None and modal_card_id not in excluded) else None
         if cid is None:
-            for ln in lines:
-                # Strip Playdek Game Log prefixes like "USSRHeadlinesNasser*" -> "Nasser*"
-                ln_clean = re.sub(r"^(?:ussr|us)\s*headlines?\s*", "", ln.strip(), flags=re.IGNORECASE)
-                if ln.strip().lower().startswith("usheadline") or ln.strip().lower().startswith("us headline"):
-                    continue
-                parts = re.split(r"[&+]", ln_clean)
-                for part in parts:
-                    m = _safe_match_card(part, min_score=0.76, excluded_ids=excluded)
-                    if m is not None:
-                        cid = m[0]
-                        break
-                if cid is not None:
-                    break
+            cid = _extract_ussr_headline_card(lines, excluded_ids=excluded)
         if cid is None:
             print(f"[vs_ai] Could not identify USSR Headline card from lines={lines}", flush=True)
             return False
@@ -465,7 +497,18 @@ def _sync_ussr_from_gamelog_lines(
             print(f"[vs_ai] Refused USSR Headline #{cid}: {ens}", flush=True)
             return False
         rec = _commit_legal(engine_url, lambda a: a.get("target_card_id") == cid, f"Headline #{cid}")
-        return rec is not None
+        if rec is None:
+            return False
+        # If USSR's Headline immediately asks USSR for countries/branch (e.g. Decolonization, Socialist Governments,
+        # Warsaw Pact, COMECON, De-Stalinization), fall through into Step 3/4 so the real Headline placements in
+        # `lines` are committed into shadow instead of being guessed later!
+        summary_hl = _req(f"{engine_url}/summary")
+        if not (
+            summary_hl.get("phase") == "HEADLINE"
+            and summary_hl.get("decision_player") == "USSR"
+            and summary_hl.get("decision_type") in ("POINT_NODE", "CHOOSE_BRANCH")
+        ):
+            return True
 
     # Case B: USSR Action Round / Event sub-steps
     summary = _req(f"{engine_url}/summary")
@@ -596,7 +639,7 @@ def _sync_ussr_from_gamelog_lines(
                 if cid is not None:
                     country_ops.extend([cid] * cnt)
             else:
-                m2 = re.search(r"(?:coup|realignment|invades?|target:?)\s*(?:in\s*)?([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)", ln, re.IGNORECASE)
+                m2 = re.search(r"(?:coup|realignment|war|invades?|target:?)\s*(?:in\s*)?([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)", ln, re.IGNORECASE)
                 if m2:
                     cid = match_country_name(m2.group(1))
                     if cid is not None:
@@ -2888,7 +2931,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             shadow.get("phase") == "ACTION_ROUND"
             and shadow.get("decision_type") == "SELECT_CARD"
             and int(shadow.get("resolving_card_id", 0)) == 0
-            and "playyouraction" in top_flat
+            and (
+                any(k in top_flat for k in ("playyouraction", "playyouract", "actionround"))
+                or (hud.get("active_side") == "US" and (hud.get("ar") or 0) >= 1)
+            )
             and not has_center_card_preview(frame)
             and last_board_sync_key != ar_board_key
         ):

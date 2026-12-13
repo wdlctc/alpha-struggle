@@ -1156,6 +1156,44 @@ def test_has_zoomed_scoring_card_overlay_distinguishes_overlay_from_bare_scoring
     assert has_zoomed_scoring_card_overlay(overlay) is True
 
 
+def test_extract_ussr_headline_card_merges_wrapped_lines_and_ignores_cia_reveals():
+    from scripts import play_vs_steam_ai as pvs
+
+    # Exact OCR lines from exp_batch_07.log L26 where 'Captured Nazi Scientist*' wrapped across 2 lines
+    # and CIA Created revealed 'De-Stalinization*' right below it!
+    cia_hl_lines = [
+        "RHeadlinesCaptured Nazi",
+        "itist*",
+        "eadlinesClACreated*",
+        ":CIACreated*",
+        "revealsDe-Stalinization*",
+        "revealsOlympicGames",
+        "revealsRedScare/Purge",
+    ]
+    assert pvs._extract_ussr_headline_card(cia_hl_lines, excluded_ids={26}) == 18
+
+    # Wrapped De Gaulle Leads France* (from exp_batch_04.log L189)
+    degaulle_hl = [
+        "FCONimprovesto3",
+        "SRHeadlinesDeGaulle",
+        "dsFrance*",
+        "HeadlinesCapturedNazi",
+        "entist*",
+    ]
+    assert pvs._extract_ussr_headline_card(degaulle_hl, excluded_ids={18}) == 17
+
+    # Wrapped Independent Reds* (from exp_batch_07.log L197)
+    ind_reds_hl = [
+        "DEFCONimprovesto4",
+        "USSRHeadlinesIndependent",
+        "Reds*",
+        "USHeadlinesDefectors",
+        "Event:Defectors",
+    ]
+    assert pvs._extract_ussr_headline_card(ind_reds_hl, excluded_ids={103}) == 22
+
+
+
 
 
 
