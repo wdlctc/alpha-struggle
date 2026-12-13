@@ -1193,6 +1193,19 @@ def test_extract_ussr_headline_card_merges_wrapped_lines_and_ignores_cia_reveals
     assert pvs._extract_ussr_headline_card(ind_reds_hl, excluded_ids={103}) == 22
 
 
+def test_detect_camera_dy_preserves_small_7px_residual_offset():
+    from alpha_struggle.steam_bridge.playdek_ui import detect_camera_dy
+
+    # 16:10 (1024x640): default reference Europe banner is y=0.220 (141px).
+    # A 7px residual vertical offset after map pan (y=134px, dy=-0.0109) MUST be reported, NOT rounded to 0.0!
+    frame = np.full((640, 1024, 3), (120, 115, 110), dtype=np.uint8)
+    # Place saturated blue Europe banner centered at y=134px (dy=-0.0109) across x=[0.295..0.352]
+    frame[129:139, 300:360] = (210, 80, 20)
+    dy = detect_camera_dy(frame)
+    assert dy != 0.0 and abs(dy - (-0.0109)) < 0.004
+
+
+
 
 
 

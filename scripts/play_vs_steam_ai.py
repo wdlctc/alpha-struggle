@@ -1568,12 +1568,12 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> None:
         print(f"[vs_ai] Restoring map camera back to default center (from {'Nordics' if pan_dir == 'down' else 'South'})", flush=True)
         prev_dy: float | None = None
         gain = 0.58
-        for attempt in range(4):
+        for attempt in range(5):
             f_chk = _capture_raw(hud_url)
             if f_chk is None:
                 break
             cur_dy = detect_camera_dy(f_chk)
-            if abs(cur_dy) < 0.015:
+            if abs(cur_dy) < 0.007:
                 print(f"[vs_ai] Map camera centered (dy={cur_dy:+.4f}) after {attempt} drag(s)", flush=True)
                 return
             # If previous drag overshot across 0 (sign flipped), halve gain so camera converges smoothly instead of oscillating!
@@ -2942,7 +2942,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": "Clear Tooltip For AR Board Sync"})
                 time.sleep(0.18)
                 f_sync = _capture_raw(hud_url)
-                if f_sync is not None and not has_center_card_preview(f_sync) and not has_modal_confirm_circle(f_sync):
+                if (
+                    f_sync is not None
+                    and not has_center_card_preview(f_sync)
+                    and not has_modal_confirm_circle(f_sync)
+                    and not _has_colored_continue_btn(f_sync)
+                ):
                     existing_board = {
                         int(k): (int(v[0]), int(v[1]))
                         for k, v in (shadow.get("countries") or {}).items()
@@ -2950,7 +2955,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     }
                     live_board = read_board_countries_from_frame(perceptor, f_sync, countries, existing_board=existing_board or None)
                     pop_cnt = sum(1 for u, r in live_board.values() if u or r)
-                    if pop_cnt >= 8:
+                    prev_pop = sum(1 for u, r in existing_board.values() if u or r)
+                    changed_est = sum(
+                        1
+                        for cid_c, pair_c in live_board.items()
+                        if existing_board.get(cid_c, (0, 0)) != pair_c
+                    )
+                    if prev_pop >= 12 and (pop_cnt < prev_pop - 3 or changed_est >= 10):
+                        print(
+                            f"[vs_ai] Pre-AR{ar_board_key[1]} board alignment rejected suspicious mass diff "
+                            f"(changed={changed_est}, pop={prev_pop}->{pop_cnt}) — skipping to protect shadow board!",
+                            flush=True,
+                        )
+                    elif pop_cnt >= 8:
                         cc_live = read_china_card_and_hand_counts(perceptor, f_sync)
                         sync_res = _req(
                             f"{engine_url}/sync_board_countries",

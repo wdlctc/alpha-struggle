@@ -256,8 +256,9 @@ def detect_camera_dy(frame: np.ndarray, reference_eu_flag_y: float | None = None
         return 0.0
     best_y = (y0_px + int(np.argmax(sm))) / float(h)
     dy = best_y - reference_eu_flag_y
-    # Clamp to plausible Playdek camera scroll range [-0.12, +0.13] (covers full top Nordics +0.103 & bottom Argentina -0.083)
-    if abs(dy) < 0.012 or not (-0.12 <= dy <= 0.13):
+    # Clamp to plausible Playdek camera scroll range [-0.12, +0.13] (covers full top Nordics +0.103 & bottom Argentina -0.083).
+    # Keep deadband tight (0.005 ~ 3px) so a 6-10px residual offset after map pan is NEVER rounded to 0 and shifts 18px country tiles!
+    if abs(dy) < 0.005 or not (-0.12 <= dy <= 0.13):
         return 0.0
     return round(float(dy), 4)
 
