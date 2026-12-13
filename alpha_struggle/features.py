@@ -72,6 +72,9 @@ NUM_CARD_POOLS = len(POOLED_CARD_SLOTS)
 COUNTRY_CONSEQ_DIM = 10
 REGION_FEAT_DIM = 14
 MAX_ATTENDED_CARDS = 32
+CARD_DEFCON_STATIC_DIM = 2
+CARD_DEFCON_DYN_DIM = 2
+CARD_DEFCON_FEAT_DIM = CARD_DEFCON_STATIC_DIM + CARD_DEFCON_DYN_DIM  # 4
 
 
 def split_raw_obs(obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -344,6 +347,52 @@ def compute_privileged_scalars(
         dim=-1,
     )
     return torch.cat([base, opp_reg_scoring], dim=-1)
+
+
+def compute_card_defcon_features(
+    glob: torch.Tensor,
+    card_defcon_static: torch.Tensor,
+    card_ops: torch.Tensor,
+    card_side: torch.Tensor,
+) -> torch.Tensor:
+    """Compute focused 4-dim per-card DEFCON-suicide features `(B, 110, 4)` from strictly public state.
+
+    Static dims [0..1] (exact engine metadata from `content_table.py`):
+      0: mandatory_defcon_drop   (#4 Duck & Cover, #50 We Will Bury You, #89 KAL-007)
+      1: indirect_defcon_suicide (#5 Five Year Plan, #26 CIA Created, #49 Missile Envy,
+                                  #62 Lone Gunman, #67 Grain Sales, #85 Star Wars, #91 Ortega)
+
+    Dynamic state-aware dims [2..3] (canonicalized to acting player's perspective):
+      2: defcon2_lethal_to_me    (DEFCON <= 2 AND (mandatory_drop OR opp-side indirect_defcon_suicide))
+      3: defcon2_trap_for_opp    (DEFCON <= 2 AND my-side (mandatory_drop OR indirect_defcon_suicide))
+    """
+    del card_ops  # kept in signature for clean compatibility
+    B = glob.shape[0]
+    dtype = glob.dtype
+
+    static_b = card_defcon_static.to(dtype=dtype).unsqueeze(0).expand(B, -1, -1)  # (B, 110, 2)
+    mandatory = static_b[..., 0]   # (B, 110)
+    indirect = static_b[..., 1]    # (B, 110)
+
+    # Public globals (verified against observation.cpp):
+    #   globals[1]  = state.defcon / 5.0
+    #   globals[61] = I_AM_US (1.0 for US, 0.0 for USSR)
+    defcon_le_2 = (glob[:, 1] < 0.45).unsqueeze(-1)  # (B, 1) bool
+
+    i_am_us = glob[:, 61] > 0.5
+    my_sign = torch.where(i_am_us, 1.0, -1.0).to(dtype).unsqueeze(-1)  # (B, 1)
+    rel_side = card_side.to(dtype).unsqueeze(0) * my_sign              # (B, 110): +1 my event, -1 opp event, 0 neutral
+    is_opp_card = rel_side < -0.5
+    is_my_card = rel_side > 0.5
+
+    # Dim 2: Lethal/high-risk DEFCON-1 hazard for ME if triggered on my Action Round at DEFCON <= 2
+    lethal_to_me = (defcon_le_2 & ((mandatory > 0.5) | ((indirect > 0.5) & is_opp_card))).to(dtype)
+
+    # Dim 3: Offensive DEFCON trap against the opponent at DEFCON <= 2
+    trap_for_opp = (defcon_le_2 & ((mandatory > 0.5) | (indirect > 0.5)) & is_my_card).to(dtype)
+
+    dyn = torch.stack([lethal_to_me, trap_for_opp], dim=-1)  # (B, 110, 2)
+    return torch.cat([static_b, dyn], dim=-1)  # (B, 110, 4)
 
 
 def default_region_scoring_tensor(device: torch.device) -> torch.Tensor:

@@ -175,3 +175,122 @@ def test_side_split_warm_start_isolation_and_muon() -> None:
     out_mix = split(obs, action_mask=masks, opp_true_hand=opp_h)
     (out_mix["logits"].masked_fill(masks == 0, 0.0).mean() + out_mix["value"].pow(2).mean()).backward()
     opt.step()
+
+
+def test_card_defcon_features_semantics_and_dynamics():
+    """Verify 4-dim focused DEFCON-suicide card state (mandatory -1 + indirect traps + DEFCON<=2 dynamics)."""
+    from alpha_struggle.content_table import build_static_content_tables
+    from alpha_struggle.features import CARD_DEFCON_FEAT_DIM, compute_card_defcon_features
+
+    tables = build_static_content_tables()
+    static = torch.from_numpy(tables.card_defcon_static)
+    card_ops = torch.from_numpy(tables.card_ops)
+    card_side = torch.from_numpy(tables.card_side)
+
+    # Static sanity checks (0-indexed = card_id - 1): ONLY mandatory -1 and classic indirect traps
+    assert static.shape == (110, 2)
+    assert int(static[:, 0].sum().item()) == 3   # #4, #50, #89
+    assert int(static[:, 1].sum().item()) == 7   # #5, #26, #49, #62, #67, #85, #91
+    for cid in (4, 50, 89):
+        assert static[cid - 1, 0] == 1.0 and static[cid - 1, 1] == 0.0
+    for cid in (5, 26, 49, 62, 67, 85, 91):
+        assert static[cid - 1, 0] == 0.0 and static[cid - 1, 1] == 1.0
+    # Non-target DEFCON cards (e.g. SALT #43, NTB #34, Olympic #20, Junta #47) must be 0
+    for cid in (20, 34, 40, 43, 45, 46, 47, 57, 90, 96, 107):
+        assert static[cid - 1].sum().item() == 0.0
+
+    # Dynamic DEFCON=2 vs DEFCON=3, US vs USSR perspective checks
+    glob = torch.zeros(3, 100, dtype=torch.float32)
+    glob[0, 1] = 2.0 / 5.0
+    glob[0, 61] = 0.0  # USSR @ DEFCON 2
+    glob[1, 1] = 2.0 / 5.0
+    glob[1, 61] = 1.0  # US @ DEFCON 2
+    glob[2, 1] = 3.0 / 5.0
+    glob[2, 61] = 0.0  # USSR @ DEFCON 3
+
+    feat = compute_card_defcon_features(glob, static, card_ops, card_side)
+    assert feat.shape == (3, 110, CARD_DEFCON_FEAT_DIM)
+
+    # Row 0 (USSR @ DEFCON 2):
+    # - CIA Created (#26, US) & Grain Sales (#67, US): lethal_to_me=1, trap_for_opp=0
+    for cid in (5, 26, 67, 85):
+        assert feat[0, cid - 1, 2] == 1.0 and feat[0, cid - 1, 3] == 0.0
+    # - Lone Gunman (#62, USSR) & Ortega (#91, USSR): lethal_to_me=0, trap_for_opp=1
+    for cid in (62, 91):
+        assert feat[0, cid - 1, 2] == 0.0 and feat[0, cid - 1, 3] == 1.0
+    # - We Will Bury You (#50, USSR): mandatory drop -> lethal_to_me=1, trap_for_opp=1
+    assert feat[0, 50 - 1, 2] == 1.0 and feat[0, 50 - 1, 3] == 1.0
+
+    # Row 1 (US @ DEFCON 2):
+    # - Lone Gunman (#62, USSR) & Ortega (#91, USSR): lethal_to_me=1, trap_for_opp=0
+    for cid in (62, 91):
+        assert feat[1, cid - 1, 2] == 1.0 and feat[1, cid - 1, 3] == 0.0
+    # - Grain Sales (#67, US) & CIA Created (#26, US): lethal_to_me=0, trap_for_opp=1
+    for cid in (5, 26, 67, 85):
+        assert feat[1, cid - 1, 2] == 0.0 and feat[1, cid - 1, 3] == 1.0
+    # - Duck & Cover (#4, US) & KAL-007 (#89, US): mandatory drop -> lethal_to_me=1, trap_for_opp=1
+    for cid in (4, 89):
+        assert feat[1, cid - 1, 2] == 1.0 and feat[1, cid - 1, 3] == 1.0
+
+    # Row 2 (USSR @ DEFCON 3): all DEFCON<=2 dynamic flags must be 0
+    assert feat[2, :, 2:].sum().item() == 0.0
+
+
+def test_v4_defcon_warm_start_zero_leakage_and_grads():
+    """Verify bit-exact v3->v4 warm-start, zero Actor leakage, and gradient flow into DEFCON projections."""
+    torch.manual_seed(11)
+    v3_cfg = ModelConfig(
+        d_model=64, n_layers=2, n_heads=4, ff_mult=2, max_attended_cards=16,
+        hl_bins=32, priv_dropout=0.0, side_split=True, use_card_defcon_features=False,
+    )
+    v4_cfg = ModelConfig(
+        d_model=64, n_layers=2, n_heads=4, ff_mult=2, max_attended_cards=16,
+        hl_bins=32, priv_dropout=0.0, side_split=True, use_card_defcon_features=True,
+    )
+    v3 = AlphaStruggleNet(v3_cfg)
+    v4 = AlphaStruggleNet(v4_cfg)
+
+    # 1. Warm-start v4 from v3 state_dict -> zero-init DEFCON projections guarantee bit-exact parity at step 0
+    expanded = v4.load_weights_from_shared(v3.state_dict())
+    assert expanded is False
+    v3.eval()
+    v4.eval()
+
+    obs, masks, opp_h = _sample_real_batch(4)
+    obs[:, 3724 + 1] = 2.0 / 5.0  # Force DEFCON=2 so dynamic DEFCON features are active
+    obs[0, 3724 + 61] = 1.0
+    obs[1, 3724 + 61] = 0.0
+    obs[2, 3724 + 61] = 1.0
+    obs[3, 3724 + 61] = 0.0
+
+    with torch.no_grad():
+        o3 = v3(obs, action_mask=masks, opp_true_hand=opp_h)
+        o4 = v4(obs, action_mask=masks, opp_true_hand=opp_h)
+    assert torch.allclose(o3["logits"], o4["logits"], atol=1e-6)
+    assert torch.allclose(o3["value"], o4["value"], atol=1e-6)
+
+    # 2. Strict zero Actor leakage even after card_defcon_proj and priv_defcon_proj are non-zero
+    with torch.no_grad():
+        v4.card_defcon_proj.weight.normal_(0.0, 0.1)
+        v4.priv_defcon_proj.weight.normal_(0.0, 0.1)
+        v4.ussr_net.card_defcon_proj.weight.normal_(0.0, 0.1)
+        v4.ussr_net.priv_defcon_proj.weight.normal_(0.0, 0.1)
+    opp_h_alt = torch.ones_like(opp_h) - opp_h
+    with torch.no_grad():
+        oa = v4(obs, action_mask=masks, opp_true_hand=opp_h)
+        ob = v4(obs, action_mask=masks, opp_true_hand=opp_h_alt)
+    assert torch.equal(oa["logits"], ob["logits"])
+
+    # 3. Gradients flow cleanly into both US and USSR card_defcon_proj & priv_defcon_proj, and HybridMuonAdam covers all params
+    v4.train()
+    opt = HybridMuonAdam(v4, adam_lr=1e-3, muon_lr=1e-3, use_muon=True)
+    assert opt.muon_param_count + opt.adam_param_count == sum(p.numel() for p in v4.parameters())
+    opt.zero_grad()
+    out = v4(obs, action_mask=masks, opp_true_hand=opp_h)
+    loss = out["logits"].masked_fill(masks == 0, 0.0).mean() + out["value"].pow(2).mean()
+    loss.backward()
+    for mod in (v4, v4.ussr_net):
+        assert mod.card_defcon_proj.weight.grad is not None
+        assert mod.card_defcon_proj.weight.grad.abs().sum().item() > 0.0
+        assert mod.priv_defcon_proj.weight.grad is not None
+    opt.step()

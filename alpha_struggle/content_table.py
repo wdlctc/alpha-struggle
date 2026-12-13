@@ -51,6 +51,30 @@ REGION_PRIMARY_SCORING_CARD_IDX = np.array([1, 0, 2, 78, 36, 80], dtype=np.int64
 OPEC_COUNTRIES = frozenset({29, 25, 30, 28, 24, 27, 77})  # Egypt, Iran, Libya, Saudi, Iraq, Gulf, Venezuela
 MUSLIM_REV_COUNTRIES = frozenset({51, 25, 24, 29, 30, 28, 22, 26})
 
+# Engine-verified core DEFCON-suicide card sets (1-indexed card IDs, verified against rules/cards.json & events/*.cpp)
+# 1. Mandatory unconditional -1 DEFCON events (immediate DEFCON-1 loss if triggered at DEFCON 2)
+MANDATORY_DEFCON_DROP_CARDS = frozenset({
+    4,   # Duck and Cover (US 3op Early)
+    50,  # "We Will Bury You" (USSR 4op Mid)
+    89,  # Soviets Shoot Down KAL-007 (US 4op Late)
+})
+# 2. Classic Twilight Struggle indirect DEFCON-suicide traps (opponent conducts ops/coup or triggers
+# a DEFCON-degrading event during the phasing player's Action Round)
+INDIRECT_DEFCON_SUICIDE_CARDS = frozenset({
+    5,   # Five Year Plan (US 3op: USSR random discard triggers US event)
+    26,  # CIA Created (US 1op: US conducts 1-Op coup on USSR AR)
+    49,  # Missile Envy (Neutral 2op: forces play/exchange of opponent's highest-Op card)
+    62,  # "Lone Gunman" (USSR 1op: USSR conducts 1-Op coup on US AR)
+    67,  # Grain Sales to Soviets (US 2op: US plays USSR card or conducts 2-Op coup on USSR AR)
+    85,  # Star Wars (US 2op: US replays any discarded event incl. DEFCON degraders on USSR AR)
+    91,  # Ortega Elected in Nicaragua (USSR 2op: USSR free coup adjacent to Nicaragua incl. Cuba BG)
+})
+
+CARD_DEFCON_STATIC_NAMES = (
+    "mandatory_defcon_drop",
+    "indirect_defcon_suicide",
+)
+
 
 @dataclass(frozen=True)
 class StaticContentTables:
@@ -67,6 +91,8 @@ class StaticContentTables:
     card_side: np.ndarray            # (110,) int64 (+1 US, -1 USSR, 0 Neutral)
     country_feature_names: tuple[str, ...]
     card_feature_names: tuple[str, ...]
+    card_defcon_static: np.ndarray   # (110, 2) float32
+    card_defcon_static_names: tuple[str, ...] = CARD_DEFCON_STATIC_NAMES
 
 
 def _shortest_hops(adj: list[list[int]], seeds: list[int], n: int) -> np.ndarray:
@@ -233,6 +259,7 @@ def build_static_content_tables(rules_dir: Path | None = None) -> StaticContentT
         "tag_south_america",
     )
     card_table = np.zeros((NUM_CARDS, len(card_feature_names)), dtype=np.float32)
+    card_defcon_static = np.zeros((NUM_CARDS, len(CARD_DEFCON_STATIC_NAMES)), dtype=np.float32)
     card_ops = np.zeros(NUM_CARDS, dtype=np.float32)
     card_is_scoring = np.zeros(NUM_CARDS, dtype=np.float32)
     card_side = np.zeros(NUM_CARDS, dtype=np.int64)
@@ -240,6 +267,8 @@ def build_static_content_tables(rules_dir: Path | None = None) -> StaticContentT
     for c in cards_sorted:
         cid = int(c["id"])
         idx = cid - 1
+        card_defcon_static[idx, 0] = 1.0 if cid in MANDATORY_DEFCON_DROP_CARDS else 0.0
+        card_defcon_static[idx, 1] = 1.0 if cid in INDIRECT_DEFCON_SUICIDE_CARDS else 0.0
         ops = int(c["ops"])
         side = str(c["side"]).lower()
         age = str(c.get("age", "early war")).lower()
@@ -293,4 +322,5 @@ def build_static_content_tables(rules_dir: Path | None = None) -> StaticContentT
         card_side=card_side,
         country_feature_names=country_feature_names,
         card_feature_names=card_feature_names,
+        card_defcon_static=card_defcon_static,
     )

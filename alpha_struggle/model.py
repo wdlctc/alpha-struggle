@@ -47,6 +47,7 @@ from .features import (
     ACT_ROLL_DIE,
     BASE_ACTION_SIZE,
     BOARD_FEAT_DIM,
+    CARD_DEFCON_FEAT_DIM,
     CARD_FEAT_DIM,
     COUNTRY_CONSEQ_DIM,
     GLOBAL_FEAT_DIM,
@@ -56,6 +57,7 @@ from .features import (
     POOLED_CARD_SLOTS,
     REGION_FEAT_DIM,
     SLOT_ACTIVE_CARD,
+    compute_card_defcon_features,
     compute_country_consequences,
     compute_decision_is_macro,
     compute_privileged_scalars,
@@ -138,6 +140,8 @@ class ModelConfig:
     recycle: bool = False
     # Dedicated US vs USSR parameter towers (E9-style side split: 2x specialized capacity, 1x FLOPs/decision)
     side_split: bool = False
+    # Structured 8-dim DEFCON-degrading / suicide-trap / DEFCON=2 dynamic hazard card features (v4)
+    use_card_defcon_features: bool = False
 
 
 class _CandidateScorer(nn.Module):
@@ -226,6 +230,7 @@ class AlphaStruggleNet(nn.Module):
         self.register_buffer("card_ops", torch.from_numpy(tables.card_ops), persistent=False)
         self.register_buffer("card_is_scoring", torch.from_numpy(tables.card_is_scoring), persistent=False)
         self.register_buffer("card_side", torch.from_numpy(tables.card_side), persistent=False)
+        self.register_buffer("card_defcon_static", torch.from_numpy(tables.card_defcon_static), persistent=False)
         self.register_buffer(
             "region_scoring_card_idx",
             torch.from_numpy(REGION_PRIMARY_SCORING_CARD_IDX.copy()),
@@ -257,6 +262,10 @@ class AlphaStruggleNet(nn.Module):
         self.region_feat_proj = nn.Linear(REGION_FEAT_DIM, d)
         self.card_feat_proj = nn.Linear(CARD_FEAT_DIM, d)
         self.glob_feat_proj = nn.Linear(GLOBAL_FEAT_DIM, d)
+        if self.cfg.use_card_defcon_features:
+            # Zero-initialized so warm-starting from v3 checkpoints is bit-exact function-preserving at step 0
+            self.card_defcon_proj = nn.Linear(CARD_DEFCON_FEAT_DIM, d, bias=False)
+            nn.init.zeros_(self.card_defcon_proj.weight)
 
         # AlphaDefect-style identity-binding MLP before card-zone pooling (residual, zero-init out)
         self.bind_pool_in = nn.Linear(d, 2 * d)
@@ -305,6 +314,9 @@ class AlphaStruggleNet(nn.Module):
         if self.cfg.use_privileged_critic:
             self.priv_card_emb = nn.Embedding(NUM_CARDS, d)
             self.priv_content_proj = nn.Linear(c_card_dim, d, bias=False)
+            if self.cfg.use_card_defcon_features:
+                self.priv_defcon_proj = nn.Linear(CARD_DEFCON_FEAT_DIM, d, bias=False)
+                nn.init.zeros_(self.priv_defcon_proj.weight)
             self.priv_scalar_proj = nn.Linear(14, d)
             self.priv_fuse = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, d))
             nn.init.zeros_(self.priv_fuse[2].weight)
@@ -344,21 +356,43 @@ class AlphaStruggleNet(nn.Module):
         else:
             self.ussr_net = None
 
+    def _is_optional_warm_start_key(self, key: str) -> bool:
+        if not self.cfg.use_card_defcon_features:
+            return False
+        suffixes = ("card_defcon_proj.weight", "priv_defcon_proj.weight")
+        return any(key == s or key.endswith("." + s) for s in suffixes)
+
     def load_weights_from_shared(self, state_dict: dict[str, torch.Tensor]) -> bool:
         """Load either a matching state_dict or expand a shared (`side_split=False`) checkpoint into both US & USSR towers.
 
-        Returns True if a shared checkpoint was expanded into both side towers, False for direct strict load.
+        Also supports function-preserving warm-start when enabling `use_card_defcon_features=True`
+        on top of an existing v1/v2/v3 checkpoint (newly added zero-init DEFCON projections stay 0).
+
+        Returns True if a shared checkpoint was expanded into both side towers, False otherwise.
         """
         if self.ussr_net is not None and not any(k.startswith("ussr_net.") for k in state_dict):
             missing, unexpected = self.load_state_dict(state_dict, strict=False)
-            bad_missing = [k for k in missing if not k.startswith("ussr_net.")]
+            bad_missing = [
+                k for k in missing if not k.startswith("ussr_net.") and not self._is_optional_warm_start_key(k)
+            ]
             if bad_missing or unexpected:
                 raise RuntimeError(
                     f"Shared->side_split warm-start key mismatch: missing={bad_missing}, unexpected={unexpected}"
                 )
-            self.ussr_net.load_state_dict(state_dict, strict=True)
+            u_missing, u_unexpected = self.ussr_net.load_state_dict(state_dict, strict=False)
+            bad_u_missing = [k for k in u_missing if not self._is_optional_warm_start_key(k)]
+            if bad_u_missing or u_unexpected:
+                raise RuntimeError(
+                    f"Shared->side_split USSR tower mismatch: missing={bad_u_missing}, unexpected={u_unexpected}"
+                )
             return True
-        self.load_state_dict(state_dict, strict=True)
+
+        missing, unexpected = self.load_state_dict(state_dict, strict=False)
+        bad_missing = [k for k in missing if not self._is_optional_warm_start_key(k)]
+        if bad_missing or unexpected:
+            raise RuntimeError(
+                f"Checkpoint warm-start key mismatch: missing={bad_missing}, unexpected={unexpected}"
+            )
         return False
 
     def _encode_public(
@@ -398,6 +432,12 @@ class AlphaStruggleNet(nn.Module):
         if self.cfg.use_entity_identities:
             k_id = self.card_id_emb.weight + self.card_content_proj(self.card_content.to(dtype))
             card_e = card_e + k_id.unsqueeze(0)
+        card_defcon: torch.Tensor | None = None
+        if self.cfg.use_card_defcon_features:
+            card_defcon = compute_card_defcon_features(
+                glob, self.card_defcon_static.to(dtype), self.card_ops.to(dtype), self.card_side
+            )
+            card_e = card_e + self.card_defcon_proj(card_defcon)
 
         # 4. Five pooled card-zone slots with AlphaDefect identity-binding residual MLP
         card_bound = card_e + self.bind_pool_out(F.gelu(self.bind_pool_in(card_e)))  # (B, 110, d)
@@ -470,6 +510,7 @@ class AlphaStruggleNet(nn.Module):
             "active_card": active_repr,
             "is_macro": is_macro,
             "raw_glob": glob,
+            "card_defcon": card_defcon,
         }
 
     def _score_candidates(self, enc: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -505,6 +546,7 @@ class AlphaStruggleNet(nn.Module):
         batch_size: int,
         device: torch.device,
         dtype: torch.dtype,
+        card_defcon: torch.Tensor | None = None,
     ) -> torch.Tensor:
         d = self.cfg.d_model
         if not self.cfg.use_privileged_critic or opp_true_hand is None:
@@ -513,7 +555,11 @@ class AlphaStruggleNet(nn.Module):
         h = opp_true_hand.to(device=device, dtype=dtype)  # (B, 110)
         card_vecs = self.priv_card_emb.weight + self.priv_content_proj(self.card_content.to(dtype))  # (110, d)
         cnt = h.sum(dim=-1, keepdim=True).clamp(min=1.0)
-        hand_pool = torch.matmul(h, card_vecs) / cnt  # (B, d)
+        if self.cfg.use_card_defcon_features and card_defcon is not None:
+            dyn_vecs = card_vecs.unsqueeze(0) + self.priv_defcon_proj(card_defcon)  # (B, 110, d)
+            hand_pool = torch.bmm(h.unsqueeze(1), dyn_vecs).squeeze(1) / cnt       # (B, d)
+        else:
+            hand_pool = torch.matmul(h, card_vecs) / cnt  # (B, d)
 
         i_am_us = raw_glob[:, 61]
         priv_scalars = compute_privileged_scalars(
@@ -572,7 +618,9 @@ class AlphaStruggleNet(nn.Module):
         # Asymmetric Critic branch (privileged input NEVER touches policy logits)
         g = enc["glob"]
         if self.cfg.use_privileged_critic:
-            priv = self._encode_privileged(opp_true_hand, enc["raw_glob"], g.shape[0], g.device, g.dtype)
+            priv = self._encode_privileged(
+                opp_true_hand, enc["raw_glob"], g.shape[0], g.device, g.dtype, card_defcon=enc["card_defcon"]
+            )
             val_in = torch.cat([g, priv], dim=-1)
         else:
             val_in = g

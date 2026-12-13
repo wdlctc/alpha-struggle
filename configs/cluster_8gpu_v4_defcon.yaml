@@ -1,0 +1,78 @@
+# AlphaStruggle v4 (Side-Split 15.37M + Focused 4-dim DEFCON-Suicide Card State):
+#   - Dedicated US + USSR towers (side_split=true), warm-started bit-for-bit from v3 Mega SWA (1,778 Elo)
+#   - Focused 4-dim per-card DEFCON-suicide features ONLY:
+#       0: mandatory_defcon_drop   (#4 Duck & Cover, #50 We Will Bury You, #89 KAL-007)
+#       1: indirect_defcon_suicide (#5 Five Year Plan, #26 CIA Created, #49 Missile Envy,
+#                                   #62 Lone Gunman, #67 Grain Sales, #85 Star Wars, #91 Ortega)
+#       2: defcon2_lethal_to_me    (dynamic DEFCON<=2 lethal hazard to acting player)
+#       3: defcon2_trap_for_opp    (dynamic DEFCON<=2 offensive trap against opponent)
+#   - Gentle post-train LR schedule (adam=5e-5, muon=7.5e-5 -> halves at u=4000, 10000) & large 131k batch
+#     so zero-init DEFCON heads learn rapidly without perturbing the 1,778 Elo Nash equilibrium
+seed: 2028
+device: cuda
+
+model:
+  d_model: 256
+  n_layers: 6
+  n_heads: 4
+  ff_mult: 4
+  max_attended_cards: 32
+  separate_macro_micro: true
+  use_consequences: true
+  use_entity_identities: true
+  use_privileged_critic: true
+  priv_dropout: 0.1
+  use_hl_gauss: true
+  hl_bins: 128
+  hl_min: -1.5
+  hl_max: 1.5
+  hl_detach_trunk: false
+  use_opp_hand_aux: true
+  recycle: false
+  side_split: true
+  use_card_defcon_features: true
+
+ppo:
+  clip_eps: 0.2
+  ppo_epochs: 2
+  minibatch_size: 1024
+  grad_accum_steps: 1
+  target_kl: 0.03
+  value_loss_coef: 0.5
+  hl_value_loss_coef: 0.25
+  opp_hand_aux_coef: 0.25
+  ent_coef_macro: 0.020
+  ent_coef_micro: 0.006
+  max_grad_norm: 1.0
+  separate_adv_norm: true
+  adam_lr: 5.0e-5
+  muon_lr: 7.5e-5
+  use_muon: true
+  ema_decay: 0.999
+  ema_warmup_steps: 50
+  use_bf16: true
+  compile_model: false
+
+train:
+  total_updates: 16000
+  decisions_per_update: 131072
+  num_envs_per_rank: 256
+  self_play_ratio: 0.70
+  pfsp_uniform_mix: 0.05
+  obs_features: 4
+  gamma: 1.0
+  gae_lambda: 0.95
+  two_timescale_gae: true
+  macro_lambda: 0.95
+  cut_micro_at_macro: true
+  practice_ratio: 0.25
+  practice_capacity: 512
+  pool_add_every: 40
+  pool_max_size: 48
+  eval_every: 200
+  eval_seed_pairs: 25
+  eval_batch_envs: 50
+  eval_opponents: ["e8_300m", "e8_1b", "e8_13b_1539", "e81_b6_1573", "e9_20b_1636"]
+  save_every: 200
+  lr_halve_updates: [4000, 10000]
+  max_decisions_per_update: 131072
