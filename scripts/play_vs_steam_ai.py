@@ -1866,6 +1866,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
     last_hud_key: tuple[int, int, str] = (-1, -1, "")
     last_read_log_key: tuple[int, int] | None = None
     last_board_sync_key: tuple[int, int] | None = None
+    last_tehran_sync_key: tuple[int, int] | None = None
     effect_icon_cache: dict[str, int] = {}
     last_effect_sigs: list[str] = []
     last_ussr_floating_cid: tuple[int, int, int] | None = None  # (turn, ar, card_id)
@@ -2883,6 +2884,24 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             except Exception as exc:
                 print(f"[vs_ai] Pre-AR board alignment skipped ({exc})", flush=True)
 
+        # Our Man in Tehran (#108): sync Steam's real revealed top-5 Draw Deck row ([0.20, 0.50, 0.80, 0.72])
+        # into shadow PEEKED_TEMP BEFORE querying AlphaStruggle so the model evaluates the REAL 5 cards!
+        if (
+            int(shadow.get("resolving_card_id", 0)) == 108
+            and shadow.get("decision_type") == "SELECT_CARD"
+            and last_tehran_sync_key != ar_board_key
+        ):
+            tehran_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.20, 0.50, 0.80, 0.72])])
+            tehran_ids = [int(c["card_id"]) for c in tehran_cards if int(c["card_id"]) != 6]
+            if tehran_ids:
+                t_res = _req(f"{engine_url}/sync_peeked_cards", {"card_ids": tehran_ids})
+                if t_res.get("ok"):
+                    last_tehran_sync_key = ar_board_key
+                    print(
+                        f"[vs_ai] Synced Our Man in Tehran (#108) revealed deck ({len(tehran_ids)} cards): {[c['name'] for c in tehran_cards if c['card_id'] != 6]}",
+                        flush=True,
+                    )
+
         # Query 1573 Elo proposal and act!
         prop = _req(f"{engine_url}/propose_action")["proposal"]
         if prop is None or prop["side"] != "US":
@@ -2934,7 +2953,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 f_unzoom = _capture_raw(hud_url)
                 if f_unzoom is not None:
                     frame = f_unzoom
-            raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
+            # Our Man in Tehran (#108) displays the top-5 revealed Draw Deck cards in a floating row
+            # ABOVE the hand tray ([0.20, 0.50, 0.80, 0.72]), not inside the player hand tray!
+            card_scan_roi = [0.20, 0.50, 0.80, 0.72] if rcid == 108 else [0.06, 0.77, 0.94, 0.95]
+            raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, card_scan_roi)]
             clean_cards = _dedup_cards(raw_cards)
             dealt_ids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
             expected_deal = 8 if turn <= 3 else 9
@@ -3247,7 +3269,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             f_gl_closed2 = _capture_raw(hud_url)
                             if f_gl_closed2 is not None:
                                 frame = f_gl_closed2
-            raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
+            # Our Man in Tehran (#108) displays the top-5 revealed Draw Deck cards in a floating row
+            # ABOVE the hand tray ([0.20, 0.50, 0.80, 0.72]), not inside the player hand tray!
+            card_scan_roi = [0.20, 0.50, 0.80, 0.72] if rcid == 108 else [0.06, 0.77, 0.94, 0.95]
+            raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, card_scan_roi)]
             clean_cards = _dedup_cards(raw_cards)
             visible_ids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
             # During Turn-start HEADLINE, wait for the card-dealing animation to finish (>= 6 cards visible)
@@ -3447,17 +3472,22 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             steps += 1
             waits = 0
             if rcid != 0:
-                # In-event card selection (Blockade discard, UN Intervention, Bear Trap/Quagmire discard, Ask Not, etc.)
+                # In-event card selection (Blockade discard, UN Intervention, Bear Trap/Quagmire discard, Ask Not, Tehran, etc.)
+                # Restrict right-menu ROI to y<=0.65 & skip 'Do Not Discard' so bottom action banners are NEVER misclicked!
                 time.sleep(0.55)
                 f_ev = _capture_raw(hud_url)
                 if f_ev is not None:
-                    ev_right = ocr_roi(perceptor, f_ev, [0.65, 0.22, 0.99, 0.75])
+                    ev_right = [
+                        it
+                        for it in ocr_roi(perceptor, f_ev, [0.65, 0.22, 0.99, 0.65])
+                        if "do not" not in it[0].lower() and "donot" not in re.sub(r"[^a-z]", "", it[0].lower())
+                    ]
                     ev_btn = match_event_choice_button(ev_right, "event_confirm_card")
                     if ev_btn is not None:
                         print(f"[vs_ai] In-event card confirm -> clicking '{ev_btn[0]}' at {ev_btn[1]}", flush=True)
                         _req(f"{hud_url}/api/click_norm", {"nx": ev_btn[1][0], "ny": ev_btn[1][1], "label": f"EventConfirm {ev_btn[0]}"})
                         time.sleep(0.8)
-                    elif _has_glowing_right_circle(f_ev):
+                    elif rcid != 108 and _has_glowing_right_circle(f_ev):
                         _req(f"{hud_url}/api/click_norm", {"nx": 0.960, "ny": 0.420, "label": "EventConfirm Circle"})
                         time.sleep(0.8)
             elif target_cid in SCORING_CARD_IDS and prop.get("phase") != "HEADLINE":
@@ -3673,15 +3703,15 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if f_new is not None:
                     frame = f_new
             done_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
+            done_kws = ("donotdiscard", "donot", "return", "done", "decline", "skip", "pass", "cancel", "continue", "finish")
+            if rcid == 108:
+                done_kws = ("donotdiscard", "discard", "donot", "return", "done", "confirm", "continue", "finish")
             done_hit = next(
                 (
                     cxy
                     for t, _, cxy in done_items
                     if float(cxy[0]) >= 0.84
-                    and any(
-                        k in re.sub(r"[^a-z]", "", t.lower())
-                        for k in ("donotdiscard", "donot", "return", "done", "decline", "skip", "pass", "cancel", "continue", "finish")
-                    )
+                    and any(k in re.sub(r"[^a-z]", "", t.lower()) for k in done_kws)
                 ),
                 None,
             )

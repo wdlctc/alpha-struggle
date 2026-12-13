@@ -103,6 +103,9 @@ def make_handler(bridge: ShadowEngineBridge, lock: threading.Lock):
                             china_card_playable=data.get("china_card_playable"),
                         )
                         self._send_json(res)
+                    elif parsed.path == "/sync_peeked_cards":
+                        res = bridge.sync_peeked_cards(list(data.get("card_ids") or []))
+                        self._send_json(res)
                     elif parsed.path == "/sync_active_effects":
                         res = bridge.sync_active_effects(
                             active_card_ids=list(data.get("active_card_ids") or []),

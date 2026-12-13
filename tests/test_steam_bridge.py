@@ -1105,6 +1105,44 @@ def test_defcon2_self_heal_coup_never_clicks_battleground_cuba(monkeypatch):
                 assert meta["name"] not in lbl, f"DEFCON 2 self-heal clicked battleground {meta['name']}!"
 
 
+def test_sync_peeked_cards_for_our_man_in_tehran():
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.step_count = 0
+    bridge.synced_turns = {"US": 5, "USSR": 0}
+    bridge.history = []
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+
+    # Simulate Tehran (#108) revealing [2, 14, 31, 45, 104] in PEEKED_TEMP, while Steam actually revealed [74, 68, 5, 54, 76]
+    bridge.import_board_state({"turn": 5, "ar": 5, "phase": "ACTION_ROUND", "decision_player": "US", "us_hand": [19, 63, 40, 51]})
+    ctx = bridge.state.ctx()
+    ctx.resolving_card = 108
+    ctx.remaining_steps = 5
+    ctx.allow_early_stop = 1
+    for cid in (2, 14, 31, 45, 104):
+        bridge.state.set_card_location(cid, ts.CardLocation.PEEKED_TEMP)
+    ussr_before = len(bridge.get_hand_ids("USSR"))
+
+    res = bridge.sync_peeked_cards([74, 68, 5, 54, 76])
+    assert res["ok"] is True
+    assert set(res["peeked_ids"]) == {74, 68, 5, 54, 76}
+    assert len(bridge.get_hand_ids("USSR")) == ussr_before
+    legal_cids = {a.get("target_card_id") for a in bridge.legal_actions() if a.get("target_card_id") is not None}
+    assert legal_cids == {74, 68, 5, 54, 76}
+
+
+
 
 
 

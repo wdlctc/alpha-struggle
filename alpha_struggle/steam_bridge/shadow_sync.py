@@ -784,6 +784,61 @@ class ShadowEngineBridge:
         evicted = _evict_excess_unknown_scoring()
         return {"ok": True, "card_id": cid, "swapped_out": swapped_out, "evicted_scoring": evicted}
 
+    def sync_peeked_cards(self, observed_card_ids: list[int]) -> dict[str, Any]:
+        """Replace shadow's PEEKED_TEMP cards (e.g. Our Man in Tehran #108 top-5 Draw Deck peek) with the
+        exact cards revealed on Steam so AlphaStruggle evaluates & discards the real revealed deck cards!"""
+        ts = _get_ts()
+        obs_clean: list[int] = []
+        seen: set[int] = set()
+        us_hand = set(self.get_hand_ids("US"))
+        for raw in observed_card_ids:
+            cid = int(raw)
+            if cid == 6 or cid not in CARDS_BY_ID or cid in seen or cid in us_hand:
+                continue
+            seen.add(cid)
+            obs_clean.append(cid)
+        if not obs_clean:
+            return {"ok": False, "error": "no_valid_peeked_cards"}
+
+        obs_set = set(obs_clean)
+        prev_peeked = [c for c in range(1, 111) if self.state.get_card_location(c) == ts.CardLocation.PEEKED_TEMP]
+        # Return shadow's simulated PEEKED_TEMP cards not in Steam's real peek back to DRAW_DECK
+        returned_to_deck: list[int] = []
+        for c in prev_peeked:
+            if c not in obs_set:
+                self.state.set_card_location(c, ts.CardLocation.DRAW_DECK)
+                returned_to_deck.append(c)
+
+        # Move each observed Steam peek card into PEEKED_TEMP; if it was in USSR's guessed hand, swap in a DRAW_DECK card
+        ussr_hand_locs = (ts.CardLocation.HAND_USSR_UNKNOWN, ts.CardLocation.HAND_USSR_KNOWN)
+        swapped_from_ussr: list[int] = []
+        for cid in obs_clean:
+            cur_loc = self.state.get_card_location(cid)
+            if cur_loc in ussr_hand_locs:
+                repl = next(
+                    (
+                        k
+                        for k in returned_to_deck + list(range(1, 111))
+                        if k != 6
+                        and k not in obs_set
+                        and self.state.get_card_location(k) == ts.CardLocation.DRAW_DECK
+                    ),
+                    None,
+                )
+                if repl is not None:
+                    self.state.set_card_location(repl, cur_loc)
+                swapped_from_ussr.append(cid)
+            self.state.set_card_location(cid, ts.CardLocation.PEEKED_TEMP)
+
+        self._autosave()
+        return {
+            "ok": True,
+            "peeked": [CARDS_BY_ID[c]["name"] for c in obs_clean],
+            "peeked_ids": obs_clean,
+            "returned_to_deck": returned_to_deck,
+            "swapped_from_ussr": swapped_from_ussr,
+        }
+
     def legal_actions(self) -> list[dict[str, Any]]:
         """Return all currently legal flat actions with decoded UI intent and human-readable names."""
         ts = _get_ts()
