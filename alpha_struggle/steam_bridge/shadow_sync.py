@@ -793,10 +793,12 @@ class ShadowEngineBridge:
         us_hand = set(self.get_hand_ids("US"))
         for raw in observed_card_ids:
             cid = int(raw)
-            if cid == 6 or cid not in CARDS_BY_ID or cid in seen or cid in us_hand:
+            if cid in (6, 108) or cid not in CARDS_BY_ID or cid in seen or cid in us_hand:
                 continue
             seen.add(cid)
             obs_clean.append(cid)
+            if len(obs_clean) >= 5:
+                break
         if not obs_clean:
             return {"ok": False, "error": "no_valid_peeked_cards"}
 
