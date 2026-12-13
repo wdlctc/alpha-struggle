@@ -45,6 +45,7 @@ from alpha_struggle.steam_bridge.playdek_ui import (
     has_center_card_preview,
     has_modal_confirm_circle,
     has_olympic_choice_buttons,
+    has_zoomed_scoring_card_overlay,
     is_map_influence_prompt,
     is_player_hand_tab_active,
     match_event_choice_button,
@@ -1872,6 +1873,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
     last_ussr_floating_cid: tuple[int, int, int] | None = None  # (turn, ar, card_id)
     capture_misses = 0
     commit_streak = 0
+    modal_dismiss_streak = 0
     game_completed = False
 
     while steps < max_steps:
@@ -2274,16 +2276,33 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": rev_ids, "mark_known": True})
                         print(f"[vs_ai] Remembered USSR revealed hand ({len(rev_ids)} cards, mark_known=True): {[c['name'] for c in rev_cards if c['card_id'] != 6]}", flush=True)
                 if m_kind in ("view_hand", "defcon_change", "turn_summary", "generic_summary", "scoring_result", "coup_result", "war_result", "realign_result", "space_result", "olympic_result", "summit_result", "trap_result"):
-                    if m_kind != "scoring_result" and has_center_card_preview(frame):
-                        print(f"[vs_ai] Clearing center card preview covering modal '{m_kind}' -> clicking center (0.500, 0.450)", flush=True)
+                    modal_dismiss_streak += 1
+                    _need_uncover = (
+                        has_zoomed_scoring_card_overlay(frame)
+                        if m_kind == "scoring_result"
+                        else has_center_card_preview(frame)
+                    )
+                    if _need_uncover or modal_dismiss_streak >= 2:
+                        print(f"[vs_ai] Clearing center card preview covering modal '{m_kind}' (streak={modal_dismiss_streak}) -> clicking center (0.500, 0.450)", flush=True)
                         _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": f"Uncover {m_kind}"})
-                        time.sleep(0.5)
+                        time.sleep(0.65)
+                        f_unc2 = _capture_raw(hud_url)
+                        if f_unc2 is not None and (
+                            has_zoomed_scoring_card_overlay(f_unc2)
+                            if m_kind == "scoring_result"
+                            else has_center_card_preview(f_unc2)
+                        ):
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.742, "ny": 0.750, "label": f"Toggle Floating {m_kind}"})
+                            time.sleep(0.45)
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": f"Uncover Retry {m_kind}"})
+                            time.sleep(0.55)
                     mx, my = find_modal_confirm_xy(frame)
                     print(f"[vs_ai] Dismissing non-blocking modal '{m_kind}' -> clicking ({mx:.3f}, {my:.3f})", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss {m_kind}"})
                     waits = 0
                     time.sleep(0.8)
                     continue
+        modal_dismiss_streak = 0
 
         # 3. Check if it is USSR's (Steam AI's) turn OR a USSR/TURN_CLEANUP die roll in our shadow engine!
         w_die = shadow.get("waiting_for_die")
@@ -2497,13 +2516,29 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         modal_opp_die=modal_opp_die,
                     )
                 mx, my = find_modal_confirm_xy(frame)
-                if has_center_card_preview(frame):
-                    # On first encounter, click confirm directly after tapping card; on lingering retry, also toggle floating thumbnail (0.742, 0.750)
+                _ussr_need_uncover = (
+                    has_zoomed_scoring_card_overlay(frame)
+                    if modal_kind == "scoring_result"
+                    else has_center_card_preview(frame)
+                )
+                if _ussr_need_uncover:
+                    # Wait 0.65s after tapping center preview so Playdek finishes dismissing the zoomed scoring card
+                    # before clicking the right-side checkmark circle (0.964, 0.420)!
                     if is_lingering_hl or is_dup_modal_card:
                         _req(f"{hud_url}/api/click_norm", {"nx": 0.742, "ny": 0.750, "label": f"Toggle Preview {modal_kind}"})
-                        time.sleep(0.35)
+                        time.sleep(0.40)
                     _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": f"Uncover USSR {modal_kind}"})
-                    time.sleep(0.35)
+                    time.sleep(0.65)
+                    f_unc_u = _capture_raw(hud_url)
+                    if f_unc_u is not None and (
+                        has_zoomed_scoring_card_overlay(f_unc_u)
+                        if modal_kind == "scoring_result"
+                        else has_center_card_preview(f_unc_u)
+                    ):
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.742, "ny": 0.750, "label": f"Toggle Preview2 {modal_kind}"})
+                        time.sleep(0.40)
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": f"Uncover2 USSR {modal_kind}"})
+                        time.sleep(0.55)
                 _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss USSR {modal_kind}"})
                 waits = 0
                 time.sleep(0.9)

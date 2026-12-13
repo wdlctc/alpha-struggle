@@ -1142,6 +1142,21 @@ def test_sync_peeked_cards_for_our_man_in_tehran():
     assert legal_cids == {74, 68, 5, 54, 76}
 
 
+def test_has_zoomed_scoring_card_overlay_distinguishes_overlay_from_bare_scoring_panel():
+    from alpha_struggle.steam_bridge.playdek_ui import has_zoomed_scoring_card_overlay
+
+    # 1. Bare dark Scoring Summary panel (y=0.15..0.69) -> False
+    bare = np.full((640, 1024, 3), (65, 62, 58), dtype=np.uint8)
+    bare[int(0.15 * 640) : int(0.69 * 640), int(0.16 * 1024) : int(0.84 * 1024)] = (88, 84, 80)
+    assert has_zoomed_scoring_card_overlay(bare) is False
+
+    # 2. Zoomed white-bordered Scoring card preview sitting ON TOP of the panel (y=0.10..0.77, x=0.35..0.65) -> True
+    overlay = bare.copy()
+    overlay[int(0.10 * 640) : int(0.775 * 640), int(0.35 * 1024) : int(0.65 * 1024)] = (242, 236, 228)
+    assert has_zoomed_scoring_card_overlay(overlay) is True
+
+
+
 
 
 

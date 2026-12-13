@@ -453,6 +453,25 @@ def has_modal_confirm_circle(frame: np.ndarray) -> bool:
     return xy is not None
 
 
+def has_zoomed_scoring_card_overlay(frame: np.ndarray) -> bool:
+    """Detect a zoomed white-bordered Scoring card preview sitting ON TOP of Playdek's Scoring Summary modal.
+
+    Unlike generic `has_center_card_preview`, this checks BOTH the pure-white top margin (y=0.105..0.145,
+    strictly above the dark Scoring Summary header) and bottom margin (y=0.735..0.770), giving 0% false
+    positives on an uncovered Scoring Summary panel while reliably catching zoomed scoring card overlays.
+    """
+    h, w = frame.shape[:2]
+    if h < 100 or w < 200:
+        return False
+    top_border = frame[int(0.105 * h) : int(0.145 * h), int(0.38 * w) : int(0.62 * w)]
+    bot_border = frame[int(0.735 * h) : int(0.770 * h), int(0.38 * w) : int(0.62 * w)]
+    if top_border.size == 0 or bot_border.size == 0:
+        return False
+    top_w = float((cv2.cvtColor(top_border, cv2.COLOR_BGR2GRAY) > 210).mean())
+    bot_w = float((cv2.cvtColor(bot_border, cv2.COLOR_BGR2GRAY) > 210).mean())
+    return top_w >= 0.70 and bot_w >= 0.70
+
+
 def has_center_card_preview(frame: np.ndarray) -> bool:
     """Detect a large Playdek center card preview (normal or colored Scoring card) blocking progress/modals."""
     h, w = frame.shape[:2]
