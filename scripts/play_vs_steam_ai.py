@@ -2235,12 +2235,38 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
 
         if shadow.get("is_terminal"):
             # Never trust a phantom shadow-only terminal state without verifying Steam is actually Game Over!
+            # However, on a real ±20 VP walk-off (e.g. Space Race Box 5 -> VP=+20), Playdek may still be
+            # showing the final Space/Scoring result modal for ~1-2s before switching to "GAME RESULTS:".
+            term_hud = read_top_hud(perceptor, frame)
             full_lines = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])]
             scr_kind = classify_playdek_screen(full_lines)
-            if scr_kind in ("game_over", "offline_game_list", "main_menu"):
+            live_vp_20 = term_hud.get("vp") is not None and abs(int(term_hud["vp"])) >= 20
+            if scr_kind not in ("game_over", "offline_game_list", "main_menu") and (
+                abs(int(shadow.get("vp", 0))) >= 20 or live_vp_20
+            ):
+                for _t_try in range(2):
+                    if _has_colored_continue_btn(frame):
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.936, "ny": 0.7266, "label": "Advance Final Victory Banner"})
+                    elif _has_glowing_right_circle(frame) or has_modal_confirm_circle(frame):
+                        mx, my = find_modal_confirm_xy(frame)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Final Result Modal"})
+                    time.sleep(1.1)
+                    f_term = _capture_raw(hud_url)
+                    if f_term is None:
+                        break
+                    frame = f_term
+                    term_hud = read_top_hud(perceptor, frame)
+                    full_lines = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])]
+                    scr_kind = classify_playdek_screen(full_lines)
+                    live_vp_20 = term_hud.get("vp") is not None and abs(int(term_hud["vp"])) >= 20
+                    if scr_kind in ("game_over", "offline_game_list", "main_menu") or live_vp_20:
+                        break
+            if scr_kind in ("game_over", "offline_game_list", "main_menu") or (
+                abs(int(shadow.get("vp", 0))) >= 20 and live_vp_20
+            ):
                 print(
                     f"[vs_ai] === GAME OVER (CONFIRMED ON STEAM) === {shadow.get('ending_reason')} | "
-                    f"VP={shadow['vp']} | DEFCON={shadow['defcon']} | screen={scr_kind}",
+                    f"VP={shadow['vp']} (live_vp={term_hud.get('vp')}) | DEFCON={shadow['defcon']} | screen={scr_kind}",
                     flush=True,
                 )
                 game_completed = True
