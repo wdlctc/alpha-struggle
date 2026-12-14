@@ -2278,10 +2278,23 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         top_probe_txt = " ".join(t.lower() for t, _, _ in top_probe_items)
         top_probe_flat = re.sub(r"[^a-z]", "", top_probe_txt)
         fl_ev = read_floating_event_card(perceptor, frame) if (not is_player_hand_tab_active(frame) or has_center_card_preview(frame)) else None
-        is_discard_pile_pick = (not is_map_influence_prompt(top_probe_txt)) and (
-            any(k in top_probe_flat for k in ("discardpile", "fromthediscard", "eventcardfrom", "selectaneventcard"))
-            or (int(shadow.get("resolving_card_id") or 0) in (43, 85) and shadow.get("decision_type") == "SELECT_CARD")
-            or (fl_ev is not None and int(fl_ev[0]) in (43, 85))
+        is_discard_pile_pick = (
+            (not is_map_influence_prompt(top_probe_txt))
+            and (not _has_colored_continue_btn(frame))
+            and (
+                any(k in top_probe_flat for k in ("discardpile", "fromthediscard", "eventcardfrom", "selectaneventcard"))
+                or (
+                    shadow.get("decision_player") == "US"
+                    and int(shadow.get("resolving_card_id") or 0) in (43, 85)
+                    and shadow.get("decision_type") == "SELECT_CARD"
+                )
+                or (
+                    shadow.get("decision_player") == "US"
+                    and fl_ev is not None
+                    and int(fl_ev[0]) in (43, 85)
+                    and "waiting" not in top_probe_flat
+                )
+            )
         )
         if is_discard_pile_pick:
             if has_center_card_preview(frame):
@@ -2944,10 +2957,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     time.sleep(2.2)
                     continue
                 if "selectacardtoheadline" in top_flat and shadow.get("phase") == "HEADLINE" and waits >= 2:
-                    # Space Race Box 2 ("Opponent reveals Headline first"): USSR already committed its Headline card
+                    # Space Race Box 4 ("Opponent reveals Headline first"): USSR already committed its Headline card
                     # and Steam is prompting US to pick Headline! Sync USSR's revealed Headline card in-place FIRST so
                     # shadow keeps full deck/hand/effects AND AlphaStruggle sees USSR's actual revealed Headline!
-                    print("[vs_ai] Steam is on 'Select a Card to Headline' while shadow awaits USSR -> syncing USSR revealed Headline (Space Box 2) first", flush=True)
+                    print("[vs_ai] Steam is on 'Select a Card to Headline' while shadow awaits USSR -> syncing USSR revealed Headline (Space Box 4) first", flush=True)
                     aligned_hl = _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow)
                     if not aligned_hl:
                         print("[vs_ai] In-place Headline handoff did not reach US -> falling back to import_live_steam_state", flush=True)
