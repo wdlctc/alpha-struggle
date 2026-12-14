@@ -1679,6 +1679,120 @@ def test_launch_twilight_struggle_retries_steam_uri_after_crash_cloud_sync(monke
     assert launched_cmds[1] == ["open", "steam://rungameid/406290"]
 
 
+def test_read_space_and_milops_distinguishes_lit_gold_unlit_and_blackout():
+    from scripts.import_steam_state import read_space_and_milops
+
+    # 1. Blacked-out / dimmed overlay returns None for all tracks
+    black = np.zeros((640, 1024, 3), dtype=np.uint8)
+    assert read_space_and_milops(black) == {"us_space": None, "ussr_space": None, "us_mil_ops": None, "ussr_mil_ops": None}
+
+    # 2. Lit top HUD with US Space=3, USSR Space=1, US MilOps=2, USSR MilOps=4 (plus gold next-attempt pips!)
+    img = np.full((640, 1024, 3), (120, 120, 120), dtype=np.uint8)
+    h, w = img.shape[:2]
+    # Paint Space pips (BGR!)
+    for i in range(8):
+        cx = 0.293 + (i + 0.5) * 0.0170
+        x0, x1 = int((cx - 0.006) * w), int((cx + 0.006) * w)
+        # USSR top row: pip 0 lit red, pip 1 gold, 2..7 dark red
+        img[int(0.052 * h) : int(0.059 * h), x0:x1] = (25, 32, 132) if i < 1 else ((56, 120, 144) if i == 1 else (10, 14, 65))
+        # US bottom row: pips 0..2 lit blue, pips 3..4 gold, 5..7 dark blue
+        img[int(0.063 * h) : int(0.070 * h), x0:x1] = (134, 106, 64) if i < 3 else ((58, 120, 144) if i < 5 else (70, 58, 38))
+    # Paint MilOps pips (BGR!)
+    for i in range(5):
+        x0, x1 = int((0.588 + i * 0.0245) * w), int((0.588 + (i + 1) * 0.0245) * w)
+        # USSR top row: 0..3 lit red, 4 dark red
+        img[int(0.050 * h) : int(0.060 * h), x0:x1] = (35, 42, 110) if i < 4 else (20, 25, 60)
+        # US bottom row: 0..1 lit blue, 2 gold required gap, 3..4 dark blue
+        img[int(0.062 * h) : int(0.072 * h), x0:x1] = (120, 98, 62) if i < 2 else ((56, 108, 125) if i == 2 else (66, 58, 39))
+
+    assert read_space_and_milops(img) == {"us_space": 3, "ussr_space": 1, "us_mil_ops": 2, "ussr_mil_ops": 4}
+
+
+def test_import_board_state_activates_mid_late_war_deck_and_applies_discard_removed():
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.step_count = 0
+    bridge.synced_turns = {"US": 0, "USSR": 0}
+    bridge.history = []
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+
+    # Import Turn 8 with explicit DISCARD + REMOVED piles, Space & MilOps
+    bridge.import_board_state(
+        {
+            "turn": 8,
+            "ar": 3,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": 2,
+            "defcon": 2,
+            "us_space": 5,
+            "ussr_space": 1,
+            "us_mil_ops": 2,
+            "ussr_mil_ops": 3,
+            "countries": {"7": [5, 1], "8": [4, 1], "10": [3, 0], "14": [0, 3], "15": [0, 5], "25": [3, 2], "36": [4, 1], "44": [2, 3]},
+            "us_hand": [37, 45, 71, 88],  # Mid & Late War cards in hand
+            "discard_pile": [1, 4, 39, 57],  # Asia Scoring, Duck & Cover, Arms Race, ABM Treaty
+            "removed_pile": [21, 23, 55, 82],  # NATO, Marshall Plan, Willy Brandt, Iranian Hostage Crisis
+        }
+    )
+    st = bridge.state
+    assert int(st.us_space_track) == 5 and int(st.ussr_space_track) == 1
+    assert int(st.us_mil_ops) == 2 and int(st.ussr_mil_ops) == 3
+    for cid in (1, 4, 39, 57):
+        assert st.get_card_location(cid) == ts.CardLocation.DISCARD_PILE
+    for cid in (21, 23, 55, 82):
+        assert st.get_card_location(cid) == ts.CardLocation.REMOVED_FROM_GAME
+    # Mid War (#60 U-2 Incident) & Late War (#92 Terrorism) MUST be active in DRAW_DECK / HAND_USSR_UNKNOWN (NOT UNAVAILABLE)!
+    assert st.get_card_location(60) in (ts.CardLocation.DRAW_DECK, ts.CardLocation.HAND_USSR_UNKNOWN)
+    assert st.get_card_location(92) in (ts.CardLocation.DRAW_DECK, ts.CardLocation.HAND_USSR_UNKNOWN)
+
+
+def test_scan_card_pile_tab_scrolls_horizontally_and_merges_unique_cards(monkeypatch):
+    from scripts import import_steam_state as iss
+
+    class _CardObj:
+        def __init__(self, cid: int, x: float):
+            self._d = {"card_id": cid, "name": f"Card#{cid}", "click_norm": [x, 0.88], "match_score": 0.95}
+
+        def to_dict(self):
+            return dict(self._d)
+
+    # Page 1 has 9 cards -> triggers scroll -> Page 2 adds 2 new cards -> Page 3 adds 0 new cards -> stops!
+    pages = iter(
+        [
+            [_CardObj(c, 0.08 + i * 0.09) for i, c in enumerate([1, 2, 3, 4, 5, 7, 8, 9, 10])],
+            [_CardObj(c, 0.08 + i * 0.09) for i, c in enumerate([5, 7, 8, 9, 10, 11, 12, 13, 14])],
+            [_CardObj(c, 0.08 + i * 0.09) for i, c in enumerate([5, 7, 8, 9, 10, 11, 12, 13, 14])],
+        ]
+    )
+
+    class _FakePerceptor:
+        def detect_hand_cards(self, _f, _roi):
+            return next(pages)
+
+    drags: list[str] = []
+    monkeypatch.setattr(iss, "_req", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(iss, "_capture_raw", lambda _u: np.zeros((640, 1024, 3), dtype=np.uint8))
+    monkeypatch.setattr(iss, "_api_drag", lambda *a, **kw: drags.append(kw.get("label", "")) or True)
+    monkeypatch.setattr(iss.time, "sleep", lambda _s: None)
+
+    got = iss._scan_card_pile_tab("http://127.0.0.1:8770", _FakePerceptor(), 0.276, "DISCARD", exclude_ids={14})
+    assert got == [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13]
+    assert len(drags) == 2
+
+
+
 
 
 

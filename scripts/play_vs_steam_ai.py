@@ -1006,7 +1006,10 @@ def _read_latest_ussr_gamelog(
     for attempt in range(max_attempts):
         cur_f = frame if attempt == 0 else _capture_raw(hud_url)
         if cur_f is None:
-            break
+            time.sleep(0.25)
+            cur_f = _capture_raw(hud_url)
+            if cur_f is None:
+                break
         log_tabs = ocr_roi(perceptor, cur_f, [0.04, 0.935, 0.995, 0.999])
         target_xy = None
         target_hdr = ""

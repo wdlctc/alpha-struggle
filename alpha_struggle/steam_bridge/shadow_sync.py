@@ -391,8 +391,8 @@ class ShadowEngineBridge:
         for cid, meta in CARDS_BY_ID.items():
             if cid == 6:
                 continue
-            era = str(meta.get("era", "")).upper()
-            if (turn >= 4 and era == "MID") or (turn >= 8 and era == "LATE"):
+            age = str(meta.get("age", meta.get("era", ""))).lower()
+            if (turn >= 4 and ("mid" in age)) or (turn >= 8 and ("late" in age)):
                 if st.get_card_location(cid) == ts.CardLocation.UNAVAILABLE:
                     st.set_card_location(cid, ts.CardLocation.DRAW_DECK)
 

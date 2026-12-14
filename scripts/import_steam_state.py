@@ -369,6 +369,229 @@ def read_china_card_and_hand_counts(perceptor: ScreenPerceptor, frame: np.ndarra
     return {"china_card_holder": holder, "china_card_playable": playable, "ussr_hand_count": ussr_cnt}
 
 
+def read_space_and_milops(frame: np.ndarray) -> dict[str, int | None]:
+    """Read exact Space Race (0..8) and Military Operations (0..5) for both superpowers from Playdek's top bar.
+
+    Uses verified 16:10/4:3 pip RGB signatures:
+      - Space Race widget [x=0.293..0.429]:
+          * Upper row (y=0.053..0.058, 8 pips): USSR filled = bright red (r>100, g<70, b<55); gold/dark-red = unfilled
+          * Lower row (y=0.064..0.069, 8 pips): US filled = bright blue (b>100, b>r+35); gold/dark-blue = unfilled
+      - MilOps widget [x=0.588..0.710] under DEFCON:
+          * Upper row (y=0.051..0.059, 5 pips): USSR filled = bright red (r>85, g<70, b<60)
+          * Lower row (y=0.063..0.071, 5 pips): US filled = bright blue (b>95, b>r+25)
+    Returns None for any track if the top bar appears dimmed/occluded.
+    """
+    h, w = frame.shape[:2]
+    if h < 100 or w < 200:
+        return {"us_space": None, "ussr_space": None, "us_mil_ops": None, "ussr_mil_ops": None}
+
+    # Sanity check: ensure top HUD bar is not completely blacked out / dimmed under a full-screen overlay
+    bar_probe = frame[int(0.015 * h) : int(0.045 * h), int(0.32 * w) : int(0.43 * w)]
+    if bar_probe.size == 0 or float(bar_probe.mean()) < 40.0:
+        return {"us_space": None, "ussr_space": None, "us_mil_ops": None, "ussr_mil_ops": None}
+
+    ussr_space = 0
+    us_space = 0
+    for i in range(8):
+        cx = 0.293 + (i + 0.5) * 0.0170
+        x0, x1 = int((cx - 0.005) * w), int((cx + 0.005) * w)
+        p_r = frame[int(0.053 * h) : int(0.058 * h), x0:x1]
+        if p_r.size > 0:
+            br, gr, rr = float(p_r[:, :, 0].mean()), float(p_r[:, :, 1].mean()), float(p_r[:, :, 2].mean())
+            if rr > 100.0 and gr < 70.0 and br < 55.0:
+                ussr_space += 1
+        p_u = frame[int(0.064 * h) : int(0.069 * h), x0:x1]
+        if p_u.size > 0:
+            bu, _gu, ru = float(p_u[:, :, 0].mean()), float(p_u[:, :, 1].mean()), float(p_u[:, :, 2].mean())
+            if bu > 100.0 and bu > ru + 35.0:
+                us_space += 1
+
+    ussr_mil = 0
+    us_mil = 0
+    for i in range(5):
+        x0 = int((0.588 + i * 0.0245) * w)
+        x1 = int((0.588 + (i + 1) * 0.0245) * w)
+        p_mr = frame[int(0.051 * h) : int(0.059 * h), x0:x1]
+        if p_mr.size > 0:
+            br, gr, rr = float(p_mr[:, :, 0].mean()), float(p_mr[:, :, 1].mean()), float(p_mr[:, :, 2].mean())
+            if rr > 85.0 and gr < 70.0 and br < 60.0:
+                ussr_mil += 1
+        p_mu = frame[int(0.063 * h) : int(0.071 * h), x0:x1]
+        if p_mu.size > 0:
+            bu, _gu, ru = float(p_mu[:, :, 0].mean()), float(p_mu[:, :, 1].mean()), float(p_mu[:, :, 2].mean())
+            if bu > 95.0 and bu > ru + 25.0:
+                us_mil += 1
+
+    return {
+        "us_space": us_space,
+        "ussr_space": ussr_space,
+        "us_mil_ops": us_mil,
+        "ussr_mil_ops": ussr_mil,
+    }
+
+
+def _api_drag(
+    hud_url: str,
+    src_nx: float,
+    src_ny: float,
+    dst_nx: float,
+    dst_ny: float,
+    label: str = "import_drag",
+    duration: float = 0.35,
+) -> bool:
+    """Execute a drag through :8770 `/api/drag_norm` (inheriting daemon Accessibility permissions)."""
+    try:
+        res = _req(
+            f"{hud_url}/api/drag_norm",
+            {
+                "src_nx": float(src_nx),
+                "src_ny": float(src_ny),
+                "dst_nx": float(dst_nx),
+                "dst_ny": float(dst_ny),
+                "label": label,
+                "duration": float(duration),
+            },
+        )
+        return bool(isinstance(res, dict) and res.get("ok"))
+    except Exception:
+        return False
+
+
+def _scan_edge_map_countries(
+    hud_url: str,
+    perceptor: ScreenPerceptor,
+    countries_xy: dict[str, list[float]],
+    board: dict[int, tuple[int, int]],
+) -> dict[int, tuple[int, int]]:
+    """Pan map down (Nordics) and up (Argentina/far South) to capture all 84/84 countries, then recenter."""
+    merged = dict(board)
+    # 1. Pan DOWN to reveal Nordics (Norway, Sweden, Finland, Denmark: ny < 0.14)
+    if _api_drag(hud_url, 0.30, 0.28, 0.30, 0.66, label="FullScan Pan North (Nordics)", duration=0.38):
+        time.sleep(0.42)
+        f_top = _capture_raw(hud_url)
+        if f_top is not None:
+            top_board = read_board_countries_from_frame(perceptor, f_top, countries_xy, existing_board=merged)
+            for cid_str, (_nx, ny) in countries_xy.items():
+                cid = int(cid_str)
+                if cid in top_board and (cid not in merged or float(ny) < 0.14):
+                    merged[cid] = top_board[cid]
+
+    # 2. Pan UP twice to reveal far South (Argentina, Uruguay, Chile: ny > 0.72)
+    if _api_drag(hud_url, 0.30, 0.66, 0.30, 0.28, label="FullScan Pan South #1", duration=0.38):
+        time.sleep(0.35)
+        _api_drag(hud_url, 0.30, 0.66, 0.30, 0.28, label="FullScan Pan South #2", duration=0.38)
+        time.sleep(0.42)
+        f_bot = _capture_raw(hud_url)
+        if f_bot is not None:
+            bot_board = read_board_countries_from_frame(perceptor, f_bot, countries_xy, existing_board=merged)
+            for cid_str, (_nx, ny) in countries_xy.items():
+                cid = int(cid_str)
+                if cid in bot_board and (cid not in merged or float(ny) > 0.72):
+                    merged[cid] = bot_board[cid]
+
+    # 3. Closed-loop restore back to default center (|dy| < 0.008)
+    prev_dy: float | None = None
+    gain = 0.58
+    for attempt in range(5):
+        f_chk = _capture_raw(hud_url)
+        if f_chk is None:
+            break
+        cur_dy = detect_camera_dy(f_chk)
+        if abs(cur_dy) < 0.008:
+            break
+        if prev_dy is not None and (prev_dy * cur_dy < 0):
+            gain *= 0.5
+        prev_dy = cur_dy
+        mag = max(0.030, min(0.085, abs(cur_dy) * gain + 0.010))
+        if cur_dy > 0:
+            y0, y1 = 0.54, max(0.32, 0.54 - mag)
+        else:
+            y0, y1 = 0.36, min(0.58, 0.36 + mag)
+        _api_drag(hud_url, 0.30, y0, 0.30, y1, label=f"FullScan Recenter #{attempt + 1}", duration=0.40)
+        time.sleep(0.36)
+    return merged
+
+
+def _scan_card_pile_tab(
+    hud_url: str,
+    perceptor: ScreenPerceptor,
+    tab_x: float,
+    tab_label: str,
+    exclude_ids: set[int] | None = None,
+    max_scrolls: int = 4,
+) -> list[int]:
+    """Click Playdek's DISCARD or REMOVED tab, scroll horizontally if >= 9 cards, and return all detected card IDs."""
+    excl = set(exclude_ids or set()) | {6}
+    _req(f"{hud_url}/api/click_norm", {"nx": float(tab_x), "ny": 0.798, "label": f"Open {tab_label} Tab"})
+    time.sleep(0.45)
+    found: set[int] = set()
+    for s_idx in range(max_scrolls + 1):
+        f_tab = _capture_raw(hud_url)
+        if f_tab is None:
+            break
+        raw = [c.to_dict() for c in perceptor.detect_hand_cards(f_tab, [0.04, 0.81, 0.96, 0.95])]
+        clean = _dedup_cards(raw)
+        before = len(found)
+        for c in clean:
+            cid = int(c["card_id"])
+            if cid not in excl and float(c.get("match_score", 0.0)) >= 0.72:
+                found.add(cid)
+        if len(clean) < 9:
+            break
+        if s_idx > 0 and len(found) == before:
+            break
+        if s_idx < max_scrolls:
+            if not _api_drag(hud_url, 0.86, 0.88, 0.14, 0.88, label=f"Scroll {tab_label} Right #{s_idx + 1}", duration=0.35):
+                break
+            time.sleep(0.38)
+    return sorted(found)
+
+
+def _scan_active_effect_card_ids(
+    hud_url: str,
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+) -> list[int]:
+    """Read active persistent effect icons under the US/USSR bars by briefly opening & closing each icon's card popup."""
+    from alpha_struggle.steam_bridge.playdek_ui import detect_active_effect_icon_slots, match_card_name
+
+    slots = detect_active_effect_icon_slots(frame)
+    if not slots:
+        return []
+    active_cids: list[int] = []
+    for slot in slots:
+        sx, sy = float(slot["nx"]), float(slot["ny"])
+        _req(f"{hud_url}/api/click_norm", {"nx": sx, "ny": sy, "label": f"FullScan Effect {slot['side']}"})
+        time.sleep(0.38)
+        f_pop = _capture_raw(hud_url)
+        if f_pop is None:
+            continue
+        top_check = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_pop, [0.22, 0.06, 0.78, 0.14])))
+        if any(k in top_check for k in ("cuban", "missile", "cancelcuban", "westgermanyorturkey")):
+            # Clicked interactive US Cuban Missile Crisis icon -> back out cleanly without removing influence!
+            active_cids.append(40)
+            bot_items = ocr_roi(perceptor, f_pop, [0.76, 0.65, 0.99, 0.79])
+            cancel_xy = next(
+                (cxy for t, _, cxy in bot_items if float(cxy[0]) >= 0.84 and re.sub(r"[^a-z]", "", t.lower()) in ("cancel", "back", "decline")),
+                None,
+            )
+            if cancel_xy is not None:
+                _req(f"{hud_url}/api/click_norm", {"nx": cancel_xy[0], "ny": cancel_xy[1], "label": "Cancel CMC Effect Scan"})
+            else:
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.032, "ny": 0.420, "label": "Back CMC Effect Scan"})
+            time.sleep(0.40)
+            continue
+        pop_boxes = ocr_roi(perceptor, f_pop, [0.33, 0.15, 0.67, 0.33])
+        if pop_boxes:
+            best_m = match_card_name(" ".join(t for t, _, _ in pop_boxes), min_score=0.72)
+            if best_m is not None:
+                active_cids.append(int(best_m[0]))
+        if has_center_card_preview(f_pop):
+            _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Effect Popup"})
+            time.sleep(0.32)
+    return sorted(set(active_cids))
+
+
 def import_live_steam_state(
     hud_url: str,
     engine_url: str,
@@ -378,6 +601,7 @@ def import_live_steam_state(
     override_ar: int | None = None,
     min_turn: int | None = None,
     allow_turn_regression: bool = False,
+    full_scan: bool = False,
 ) -> dict[str, Any]:
     perceptor = ScreenPerceptor()
     frame = _capture_raw(hud_url)
@@ -454,6 +678,7 @@ def import_live_steam_state(
 
     hud = read_top_hud(perceptor, frame)
     cc = read_china_card_and_hand_counts(perceptor, frame)
+    sp_mil = read_space_and_milops(frame)
     board = read_board_countries_from_frame(perceptor, frame, countries_xy, existing_board=existing_board or None)
     raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
     clean_cards = _dedup_cards(raw_cards)
@@ -502,10 +727,33 @@ def import_live_steam_state(
             if len(us_hand) >= 6:
                 break
 
+    discard_pile: list[int] | None = None
+    removed_pile: list[int] | None = None
+    active_effect_cids: list[int] = []
+    if full_scan:
+        print("[import_steam] Full-state scan: panning edge countries (Nordics/South), DISCARD, REMOVED & active effect icons...", flush=True)
+        board = _scan_edge_map_countries(hud_url, perceptor, countries_xy, board)
+        us_hand_set = set(us_hand)
+        discard_pile = _scan_card_pile_tab(hud_url, perceptor, 0.276, "DISCARD", exclude_ids=us_hand_set)
+        removed_pile = _scan_card_pile_tab(hud_url, perceptor, 0.439, "REMOVED", exclude_ids=us_hand_set | set(discard_pile))
+        # Always switch back to PLAYER HAND tab cleanly before scanning active effect icons / starting play!
+        _req(f"{hud_url}/api/click_norm", {"nx": 0.112, "ny": 0.798, "label": "Return To Player Hand Tab"})
+        time.sleep(0.40)
+        f_back = _capture_raw(hud_url)
+        if f_back is not None:
+            active_effect_cids = _scan_active_effect_card_ids(hud_url, perceptor, f_back)
+        print(
+            f"[import_steam] Full scan piles -> DISCARD ({len(discard_pile)}): {[CARDS_BY_ID.get(c, {}).get('name', f'#{c}') for c in discard_pile]} | "
+            f"REMOVED ({len(removed_pile)}): {[CARDS_BY_ID.get(c, {}).get('name', f'#{c}') for c in removed_pile]} | "
+            f"Effects ({len(active_effect_cids)}): {[CARDS_BY_ID.get(c, {}).get('name', f'#{c}') for c in active_effect_cids]}",
+            flush=True,
+        )
+
     # Summarize non-zero countries
     populated = [(cid, COUNTRIES_BY_ID[cid]["name"], uv, rv) for cid, (uv, rv) in sorted(board.items()) if uv > 0 or rv > 0]
     print(
         f"[import_steam] Read T{turn} AR{ar} {phase} ({player}) | VP={hud.get('vp')} DEFCON={hud.get('defcon')} "
+        f"| Space={sp_mil['us_space']}/{sp_mil['ussr_space']} MilOps={sp_mil['us_mil_ops']}/{sp_mil['ussr_mil_ops']} "
         f"| China={cc['china_card_holder']}({'UP' if cc['china_card_playable'] else 'DOWN'}) "
         f"| US hand ({len(us_hand)}): {[c['name'] for c in clean_cards if c['card_id'] != 6]}",
         flush=True,
@@ -519,6 +767,10 @@ def import_live_steam_state(
         "decision_player": player,
         "vp": int(hud["vp"]) if hud.get("vp") is not None else 0,
         "defcon": int(hud["defcon"]) if hud.get("defcon") is not None else 5,
+        "us_space": sp_mil["us_space"],
+        "ussr_space": sp_mil["ussr_space"],
+        "us_mil_ops": sp_mil["us_mil_ops"],
+        "ussr_mil_ops": sp_mil["ussr_mil_ops"],
         "china_card_holder": cc["china_card_holder"],
         "china_card_playable": cc["china_card_playable"],
         "countries": {str(cid): [uv, rv] for cid, (uv, rv) in board.items()},
@@ -526,7 +778,16 @@ def import_live_steam_state(
         "ussr_hand_count": cc.get("ussr_hand_count"),
         "flags": list(flags or []),
     }
+    if discard_pile is not None:
+        payload["discard_pile"] = discard_pile
+    if removed_pile is not None:
+        payload["removed_pile"] = removed_pile
     res = _req(f"{engine_url}/import_board_state", payload)
+    if active_effect_cids:
+        try:
+            _req(f"{engine_url}/sync_active_effects", {"active_card_ids": active_effect_cids, "clear_missing": True})
+        except Exception:
+            pass
     print(f"[import_steam] Imported into shadow engine! legal_count={res.get('legal_count')}", flush=True)
     return res
 
@@ -539,6 +800,7 @@ def main() -> None:
     p.add_argument("--phase", default=None)
     p.add_argument("--player", default=None)
     p.add_argument("--ar", type=int, default=None)
+    p.add_argument("--fast", action="store_true", help="Skip panning edge countries & scanning DISCARD/REMOVED/effect tabs.")
     args = p.parse_args()
     flag_list = [x.strip() for x in args.flags.split(",") if x.strip()]
     import_live_steam_state(
@@ -549,6 +811,7 @@ def main() -> None:
         override_player=args.player,
         override_ar=args.ar,
         allow_turn_regression=True,
+        full_scan=not args.fast,
     )
 
 
