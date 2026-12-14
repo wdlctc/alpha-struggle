@@ -38,7 +38,7 @@ from alpha_struggle.steam_bridge.playdek_ui import (
     ocr_roi,
     read_top_hud,
 )
-from alpha_struggle.steam_bridge.shadow_sync import COUNTRIES_BY_ID
+from alpha_struggle.steam_bridge.shadow_sync import CARDS_BY_ID, COUNTRIES_BY_ID
 from scripts.auto_play_steam import _dedup_cards
 
 
@@ -551,18 +551,29 @@ def _scan_active_effect_card_ids(
     hud_url: str,
     perceptor: ScreenPerceptor,
     frame: np.ndarray,
-) -> list[int]:
-    """Read active persistent effect icons under the US/USSR bars by briefly opening & closing each icon's card popup."""
-    from alpha_struggle.steam_bridge.playdek_ui import detect_active_effect_icon_slots, match_card_name
+) -> dict[str, Any]:
+    """Read active persistent effect icons under the US/USSR bars by briefly opening & closing each icon's card popup.
+
+    Returns dict with `active_card_ids` plus side-specific flags (`purge_us`, `purge_ussr`, `cmc_us`, `cmc_ussr`).
+    """
+    from alpha_struggle.steam_bridge.playdek_ui import detect_active_effect_icon_slots, parse_effect_card_popup
 
     slots = detect_active_effect_icon_slots(frame)
+    out: dict[str, Any] = {
+        "active_card_ids": [],
+        "purge_us": None,
+        "purge_ussr": None,
+        "cmc_us": None,
+        "cmc_ussr": None,
+    }
     if not slots:
-        return []
+        return out
     active_cids: list[int] = []
     for slot in slots:
-        sx, sy = float(slot["nx"]), float(slot["ny"])
-        _req(f"{hud_url}/api/click_norm", {"nx": sx, "ny": sy, "label": f"FullScan Effect {slot['side']}"})
-        time.sleep(0.38)
+        sx, sy = float(slot["click_xy"][0]), float(slot["click_xy"][1])
+        side = str(slot.get("side", "left"))
+        _req(f"{hud_url}/api/click_norm", {"nx": sx, "ny": sy, "label": f"FullScan Effect {side}"})
+        time.sleep(0.42)
         f_pop = _capture_raw(hud_url)
         if f_pop is None:
             continue
@@ -570,6 +581,10 @@ def _scan_active_effect_card_ids(
         if any(k in top_check for k in ("cuban", "missile", "cancelcuban", "westgermanyorturkey")):
             # Clicked interactive US Cuban Missile Crisis icon -> back out cleanly without removing influence!
             active_cids.append(40)
+            if side == "left":
+                out["cmc_us"] = True
+            else:
+                out["cmc_ussr"] = True
             bot_items = ocr_roi(perceptor, f_pop, [0.76, 0.65, 0.99, 0.79])
             cancel_xy = next(
                 (cxy for t, _, cxy in bot_items if float(cxy[0]) >= 0.84 and re.sub(r"[^a-z]", "", t.lower()) in ("cancel", "back", "decline")),
@@ -581,15 +596,27 @@ def _scan_active_effect_card_ids(
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.032, "ny": 0.420, "label": "Back CMC Effect Scan"})
             time.sleep(0.40)
             continue
-        pop_boxes = ocr_roi(perceptor, f_pop, [0.33, 0.15, 0.67, 0.33])
-        if pop_boxes:
-            best_m = match_card_name(" ".join(t for t, _, _ in pop_boxes), min_score=0.72)
-            if best_m is not None:
-                active_cids.append(int(best_m[0]))
-        if has_center_card_preview(f_pop):
-            _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Effect Popup"})
-            time.sleep(0.32)
-    return sorted(set(active_cids))
+        roi = [0.00, 0.19, 0.24, 0.66] if side == "left" else [0.76, 0.19, 1.00, 0.66]
+        pop_lines = [t for t, _, _ in ocr_roi(perceptor, f_pop, roi)]
+        cid = parse_effect_card_popup(pop_lines)
+        if cid is not None:
+            cid_i = int(cid)
+            active_cids.append(cid_i)
+            if cid_i == 31:
+                if side == "left":
+                    out["purge_us"] = True
+                else:
+                    out["purge_ussr"] = True
+            elif cid_i == 40:
+                if side == "left":
+                    out["cmc_us"] = True
+                else:
+                    out["cmc_ussr"] = True
+        # Toggle the same icon again to close its side card tooltip cleanly
+        _req(f"{hud_url}/api/click_norm", {"nx": sx, "ny": sy, "label": f"Close Effect {side}"})
+        time.sleep(0.30)
+    out["active_card_ids"] = sorted(set(active_cids))
+    return out
 
 
 def import_live_steam_state(
@@ -604,19 +631,28 @@ def import_live_steam_state(
     full_scan: bool = False,
 ) -> dict[str, Any]:
     perceptor = ScreenPerceptor()
+    # Ensure :8770 actuator is armed for live clicks/drags before dismissing banners or scanning tabs!
+    try:
+        _req(f"{hud_url}/api/dry_run", {"dry_run": False})
+    except Exception:
+        pass
     frame = _capture_raw(hud_url)
     # Dismiss any Round/Turn Continue banner or open info/scoring modal covering the map before scanning!
-    cont_items = ocr_roi(perceptor, frame, [0.80, 0.67, 0.99, 0.78])
-    cont_hit = next((cxy for t, _, cxy in cont_items if "continue" in t.lower()), None)
-    if cont_hit is not None:
-        _req(f"{hud_url}/api/click_norm", {"nx": cont_hit[0], "ny": cont_hit[1], "label": "Dismiss Banner Before Import"})
-        time.sleep(0.55)
-        frame = _capture_raw(hud_url)
-    if has_modal_confirm_circle(frame):
-        mx, my = find_modal_confirm_xy(frame)
-        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Modal Before Import"})
-        time.sleep(0.55)
-        frame = _capture_raw(hud_url)
+    for _dismiss_i in range(3):
+        cont_items = ocr_roi(perceptor, frame, [0.80, 0.67, 0.99, 0.78])
+        cont_hit = next((cxy for t, _, cxy in cont_items if "continue" in t.lower()), None)
+        if cont_hit is not None:
+            _req(f"{hud_url}/api/click_norm", {"nx": cont_hit[0], "ny": cont_hit[1], "label": "Dismiss Banner Before Import"})
+            time.sleep(0.90)
+            frame = _capture_raw(hud_url)
+            continue
+        if has_modal_confirm_circle(frame):
+            mx, my = find_modal_confirm_xy(frame)
+            _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Modal Before Import"})
+            time.sleep(0.80)
+            frame = _capture_raw(hud_url)
+            continue
+        break
     # Clear any zoomed card preview, Game Log tooltip, and ensure PLAYER HAND tab is selected before scanning board & hand!
     changed = False
     if has_center_card_preview(frame):
@@ -729,7 +765,7 @@ def import_live_steam_state(
 
     discard_pile: list[int] | None = None
     removed_pile: list[int] | None = None
-    active_effect_cids: list[int] = []
+    active_effect_info: dict[str, Any] = {"active_card_ids": []}
     if full_scan:
         print("[import_steam] Full-state scan: panning edge countries (Nordics/South), DISCARD, REMOVED & active effect icons...", flush=True)
         board = _scan_edge_map_countries(hud_url, perceptor, countries_xy, board)
@@ -741,7 +777,8 @@ def import_live_steam_state(
         time.sleep(0.40)
         f_back = _capture_raw(hud_url)
         if f_back is not None:
-            active_effect_cids = _scan_active_effect_card_ids(hud_url, perceptor, f_back)
+            active_effect_info = _scan_active_effect_card_ids(hud_url, perceptor, f_back)
+        active_effect_cids = active_effect_info.get("active_card_ids") or []
         print(
             f"[import_steam] Full scan piles -> DISCARD ({len(discard_pile)}): {[CARDS_BY_ID.get(c, {}).get('name', f'#{c}') for c in discard_pile]} | "
             f"REMOVED ({len(removed_pile)}): {[CARDS_BY_ID.get(c, {}).get('name', f'#{c}') for c in removed_pile]} | "
@@ -777,15 +814,23 @@ def import_live_steam_state(
         "us_hand": us_hand,
         "ussr_hand_count": cc.get("ussr_hand_count"),
         "flags": list(flags or []),
+        "preserve_existing": not full_scan,
     }
     if discard_pile is not None:
         payload["discard_pile"] = discard_pile
     if removed_pile is not None:
         payload["removed_pile"] = removed_pile
     res = _req(f"{engine_url}/import_board_state", payload)
-    if active_effect_cids:
+    if full_scan and active_effect_info.get("active_card_ids"):
         try:
-            _req(f"{engine_url}/sync_active_effects", {"active_card_ids": active_effect_cids, "clear_missing": True})
+            eff_payload: dict[str, Any] = {
+                "active_card_ids": active_effect_info["active_card_ids"],
+                "clear_missing": True,
+            }
+            for k_side in ("purge_us", "purge_ussr", "cmc_us", "cmc_ussr"):
+                if active_effect_info.get(k_side) is not None:
+                    eff_payload[k_side] = active_effect_info[k_side]
+            _req(f"{engine_url}/sync_active_effects", eff_payload)
         except Exception:
             pass
     print(f"[import_steam] Imported into shadow engine! legal_count={res.get('legal_count')}", flush=True)

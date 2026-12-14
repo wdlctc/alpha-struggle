@@ -714,6 +714,7 @@ def test_scoring_card_disambiguation_3line_merge_and_drifted_camera_pan(monkeypa
 
     monkeypatch.setattr(wio, "find_twilight_window", lambda: object())
     monkeypatch.setattr(wio, "SafeActuator", FakeActuator)
+    monkeypatch.setattr(pvs, "_drag_norm", lambda _u, _x0, y0, _x1, y1, **kw: drags.append((y0, y1)) or True)
     monkeypatch.setattr(pvs, "_capture_raw", lambda _u: np.zeros((640, 1024, 3), dtype=np.uint8))
     monkeypatch.setattr(pvs, "detect_camera_dy", lambda _f: 0.0)
     monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
