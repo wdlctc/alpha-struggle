@@ -808,6 +808,20 @@ def _gamelog_popup_matches_target(page_lines: list[str], turn: int, ar: int) -> 
     return "headline" in body_flat or "adlinephase" in body_flat or "event" in body_flat
 
 
+def _right_menu_ocr_ready(right_items: list[tuple[str, float, list[float]]]) -> bool:
+    """Return True iff Playdek's right-hand card action menu buttons are actually present in OCR.
+
+    NEVER relies on `_has_right_action_menu(frame)` color saturation, because the bare map's red
+    China flag / yellow Asia countries inside [0.72..0.98, 0.26..0.58] false-positive on that check.
+    """
+    cur_right_txt = " ".join(t.lower() for t, _, _ in right_items)
+    cur_right_flat = "".join(ch for ch in cur_right_txt if ch.isalnum())
+    return any(
+        k in cur_right_txt or k in cur_right_flat
+        for k in ("influence", "coup", "realign", "space", "resolve", "playevent", "operations", "conduct")
+    )
+
+
 def _safe_gamelog_header_click_x(x0: float, x1: float, cx: float) -> float:
     """Choose an x inside an open Game Log popup header [x0, x1] that avoids the floating card dock (0.70..0.785)."""
     if 0.695 <= cx <= 0.790:
@@ -862,12 +876,12 @@ def _ensure_gamelog_popups_closed(
                 lbl = "Close Game Log Header"
             elif p_idx == 1:
                 click_x = round(min(0.95, max(0.06, cx)), 4)
-                click_y = 0.712
-                lbl = "Close Game Log Header Retry"
-            else:
-                click_x = round(min(0.95, max(0.06, cx)), 4)
                 click_y = 0.972
                 lbl = "Close Game Log Tab Fallback"
+            else:
+                click_x = round(min(0.95, max(0.06, cx)), 4)
+                click_y = 0.712
+                lbl = "Close Game Log Header Retry"
             print(
                 f"[vs_ai] Closing open Game Log popup [{x0:.2f}..{x1:.2f}]{tag} -> ({click_x:.3f}, {click_y:.3f})",
                 flush=True,
@@ -2362,12 +2376,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 continue
 
         if any(k in top_flat for k in ("selectuse", "foroperations", "useforevent")) or "select use" in top_txt:
-            # First check if the right-side OpMode/PlayMode buttons are ALREADY open (alongside the zoomed card preview)!
-            # Never close the card preview if clicking the floating card already opened the OpMode buttons!
-            cur_right_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.65, 0.22, 0.99, 0.72]))
-            _right_menu_ready = _has_right_action_menu(frame) or any(
-                k in cur_right_txt for k in ("influence", "coup", "realign", "space", "resolve")
-            )
+            # First check via OCR if the right-side OpMode/PlayMode buttons are ALREADY open
+            # (alongside the zoomed card preview)! Never use `_has_right_action_menu(frame)` here:
+            # China's red map flag inside [0.72..0.98, 0.26..0.58] triggers its saturation check
+            # even on a bare map, which would skip clicking the floating event/ops card!
+            cur_right_items = ocr_roi(perceptor, frame, [0.65, 0.22, 0.99, 0.72])
+            _right_menu_ready = _right_menu_ocr_ready(cur_right_items)
             if not _right_menu_ready and has_center_card_preview(frame):
                 print("[vs_ai] Closing zoomed card preview before 'Select Use' floating card -> (0.500, 0.450)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview For Floating Card"})
@@ -2375,10 +2389,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 f_new = _capture_raw(hud_url)
                 if f_new is not None:
                     frame = f_new
-                    cur_right_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.65, 0.22, 0.99, 0.72]))
-                    _right_menu_ready = _has_right_action_menu(frame) or any(
-                        k in cur_right_txt for k in ("influence", "coup", "realign", "space", "resolve")
-                    )
+                    cur_right_items = ocr_roi(perceptor, frame, [0.65, 0.22, 0.99, 0.72])
+                    _right_menu_ready = _right_menu_ocr_ready(cur_right_items)
             # If shadow is still awaiting a resolved opponent event die (e.g. US played Arab-Israeli War #13
             # ResolveEventFirst -> War die already finished on Steam and Steam now prompts 'Select Use' for US Ops!),
             # commit the die so shadow immediately hands off to US SELECT_OP_MODE (model plays the Ops itself!).
@@ -3865,6 +3877,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                                 time.sleep(0.55)
                                 reopened = True
                             break
+                    if not reopened and (
+                        any(k in top_flat for k in ("selectuse", "foroperations", "useforevent")) or "select use" in top_txt
+                    ):
+                        fx, fy = find_floating_event_card_xy(frame)
+                        print(f"[vs_ai] Reopening floating event/ops card for '{sem}' -> ({fx:.3f},{fy:.3f})", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": fx, "ny": fy, "label": "Reopen Floating Card"})
+                        time.sleep(0.60)
+                        reopened = True
                 if reopened:
                     waits += 1
                     continue

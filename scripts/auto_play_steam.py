@@ -152,7 +152,11 @@ def _has_glowing_right_circle(frame: np.ndarray) -> bool:
 
 
 def _has_right_action_menu(frame: np.ndarray) -> bool:
-    """Fast ~0.1ms check for Playdek's red/blue right-hand card action buttons at [0.72..0.98, 0.26..0.58]."""
+    """Fast ~0.1ms OCR pre-filter for Playdek's right-hand panel at [0.72..0.98, 0.26..0.58].
+
+    NOTE: Coarse pre-filter only (Asia/China red map pixels trigger saturation > 95 on a bare map).
+    NEVER use this return value as proof that the right-side action menu is open; verify via OCR!
+    """
     h, w = frame.shape[:2]
     crop = frame[int(0.26 * h) : int(0.58 * h), int(0.72 * w) : int(0.98 * w)]
     if crop.size == 0:

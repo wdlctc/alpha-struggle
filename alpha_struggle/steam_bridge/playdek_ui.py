@@ -872,7 +872,14 @@ def find_open_gamelog_popup_spans(frame: np.ndarray) -> list[tuple[float, float,
 
     m_mid = _nonblue_dark(frame[int(0.76 * hh) : int(0.92 * hh), :, :]).mean(axis=0)
     m_bot = _nonblue_dark(frame[int(0.945 * hh) : int(0.990 * hh), :, :]).mean(axis=0)
-    core = (m_mid >= 0.40) & (m_bot >= 0.65)
+    # Smooth m_bot horizontally across a narrow 5-7px window so 1-2px stacked bright beige text
+    # strokes inside a 2-line bottom log entry (e.g. "US/Japan Mutual Defense Pact*" with
+    # "USSR +1 in Japan" / "USSR +2 in Iraq") do not fracture a single popup into <0.10-wide
+    # fragments, while keeping m_mid unsmoothed so 2px dividers between adjacent popups stay split!
+    k_bot = max(5, int(0.007 * ww) | 1)
+    kern_bot = np.ones(k_bot, dtype=np.float32) / float(k_bot)
+    sm_bot = np.convolve(m_bot.astype(np.float32), kern_bot, mode="same")
+    core = (m_mid >= 0.40) & (sm_bot >= 0.65) & (m_bot >= 0.40)
     # Exclude left/right vertical region bars (CA/SA/Af and Eu/ME/As)
     x_min_px = int(0.038 * ww)
     x_max_px = int(0.965 * ww)
@@ -896,9 +903,9 @@ def find_open_gamelog_popup_spans(frame: np.ndarray) -> list[tuple[float, float,
 
     spans: list[tuple[float, float, float]] = []
     for a, b in runs:
-        while a > x_min_px and m_bot[a - 1] >= 0.70 and (b - a) / float(ww) < 0.205:
+        while a > x_min_px and sm_bot[a - 1] >= 0.70 and m_bot[a - 1] >= 0.45 and (b - a) / float(ww) < 0.205:
             a -= 1
-        while b < x_max_px and m_bot[b] >= 0.70 and (b - a) / float(ww) < 0.205:
+        while b < x_max_px and sm_bot[b] >= 0.70 and m_bot[b] >= 0.45 and (b - a) / float(ww) < 0.205:
             b += 1
         w_final = (b - a) / float(ww)
         if 0.13 <= w_final <= 0.25:

@@ -1331,6 +1331,55 @@ def test_gamelog_read_always_closes_popup_and_avoids_floating_card_dock(monkeypa
     assert 0.61 <= clicks[1]["nx"] < 0.690  # Safely clear of the floating card dock (0.70..0.785)!
 
 
+def test_right_menu_ocr_ready_ignores_bare_asia_map_and_detects_real_buttons():
+    from scripts import play_vs_steam_ai as pvs
+
+    # Exact OCR from bare map on T3 AR6 after De Gaulle ResolveEventFirst (China's red flag sits
+    # inside _has_right_action_menu's ROI, so only OCR button labels may mark the menu as open!)
+    bare_map_items = [
+        ("Asia", 0.87, [0.725, 0.353]),
+        ("ToU.S.A", 0.92, [0.957, 0.373]),
+        ("East", 0.99, [0.658, 0.458]),
+        ("South East Asia", 0.91, [0.747, 0.526]),
+        ("DE GAULLE", 0.94, [0.742, 0.706]),
+    ]
+    assert pvs._right_menu_ocr_ready(bare_map_items) is False
+
+    # Real open right-side PlayMode / OpMode buttons -> True
+    assert pvs._right_menu_ocr_ready([("Place Influence", 0.98, [0.865, 0.356]), ("Coup Attempt", 0.97, [0.865, 0.490])]) is True
+    assert pvs._right_menu_ocr_ready([("ResolveEventFirst", 0.96, [0.866, 0.291])]) is True
+
+
+def test_gamelog_popup_spans_survive_stacked_bottom_text_and_keep_adjacent_popups_split():
+    from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popup_spans
+
+    # 1. Single open USSR popup at [0.528..0.725] whose 2-line bright beige bottom text dips m_bot to ~0.52
+    # on a few 1px vertical stroke columns (exact regression from T1 AR3 US/Japan Mutual Defense Pact*).
+    base = np.full((640, 1024, 3), (120, 110, 100), dtype=np.uint8)
+    base[int(0.76 * 640) : int(0.935 * 640), :] = (70, 38, 22)
+    base[int(0.94 * 640) : 640, :] = (160, 158, 156)
+
+    single = base.copy()
+    single[int(0.74 * 640) : int(0.995 * 640), 541:742] = (32, 34, 48)
+    # Paint 1px vertical bright beige text strokes across ~45% of the bottom band (m_bot = 0.55 < 0.65)
+    y_bot0, y_bot1 = int(0.945 * 640), int(0.990 * 640)
+    stroke_end = y_bot0 + int(0.45 * (y_bot1 - y_bot0))
+    for col in (647, 651, 662):
+        single[y_bot0:stroke_end, col] = (205, 220, 232)
+    spans = find_open_gamelog_popup_spans(single)
+    assert len(spans) == 1
+    assert 0.52 <= spans[0][0] <= 0.54 and 0.71 <= spans[0][1] <= 0.73
+
+    # 2. Two adjacent side-by-side popups separated by a 2px bright border in y=0.76..0.92 MUST stay split!
+    dual = base.copy()
+    dual[int(0.74 * 640) : int(0.995 * 640), 313:713] = (32, 34, 48)
+    dual[int(0.76 * 640) : int(0.92 * 640), 511:513] = (175, 175, 175)
+    dual_spans = find_open_gamelog_popup_spans(dual)
+    assert len(dual_spans) == 2
+    assert dual_spans[0][2] < 0.45 and dual_spans[1][2] > 0.55
+
+
+
 
 
 
