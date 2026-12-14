@@ -239,11 +239,15 @@ def find_twilight_window(title_keywords: tuple[str, ...] = ("twilight struggle",
 
 
 def launch_twilight_struggle(
-    timeout_s: float = 60.0,
+    timeout_s: float = 75.0,
     app_id: int = 406290,
     log_fn: Any = print,
+    retry_interval_s: float = 20.0,
 ) -> WindowRect | None:
     """Launch Steam Twilight Struggle (AppID 406290) from scratch if not already open and wait for its window.
+
+    Re-triggers the Steam URI every `retry_interval_s` seconds so a launch fired right after a Playdek
+    crash (while Steam is still finishing cloud sync / cleanup) is never silently dropped.
 
     Cross-platform:
       - macOS:   `open steam://rungameid/406290`
@@ -257,24 +261,37 @@ def launch_twilight_struggle(
 
     steam_uri = f"steam://rungameid/{int(app_id)}"
     sys_name = platform.system()
-    log_fn(f"[launch] Twilight Struggle not running -> starting via Steam ({steam_uri})...")
-    if sys_name == "Darwin":
-        subprocess.Popen(["open", steam_uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    elif sys_name == "Windows":
-        try:
-            os.startfile(steam_uri)  # type: ignore[attr-defined]
-        except Exception:
-            subprocess.Popen(["cmd", "/c", "start", "", steam_uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        subprocess.Popen(["xdg-open", steam_uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    deadline = time.time() + float(timeout_s)
+    def _trigger_steam_uri(attempt_idx: int) -> None:
+        if attempt_idx == 0:
+            log_fn(f"[launch] Twilight Struggle not running -> starting via Steam ({steam_uri})...")
+        else:
+            log_fn(f"[launch] Window not visible yet -> retrying Steam launch ({steam_uri}, attempt {attempt_idx + 1})...")
+        if sys_name == "Darwin":
+            subprocess.Popen(["open", steam_uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif sys_name == "Windows":
+            try:
+                os.startfile(steam_uri)  # type: ignore[attr-defined]
+            except Exception:
+                subprocess.Popen(["cmd", "/c", "start", "", steam_uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["xdg-open", steam_uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    attempt = 0
+    _trigger_steam_uri(attempt)
+    now = time.time()
+    deadline = now + float(timeout_s)
+    next_retry = now + max(5.0, float(retry_interval_s))
     while time.time() < deadline:
         win = find_twilight_window()
         if win is not None:
             log_fn(f"[launch] Twilight Struggle window detected ({win.width}x{win.height}, pid={win.pid})")
             focus_window(win)
             return win
+        if time.time() >= next_retry and (deadline - time.time()) >= 5.0:
+            attempt += 1
+            _trigger_steam_uri(attempt)
+            next_retry = time.time() + max(5.0, float(retry_interval_s))
         time.sleep(1.0)
     return None
 

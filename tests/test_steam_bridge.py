@@ -1651,6 +1651,35 @@ def test_macos_drag_norm_holds_mousedown_and_hovers_before_mouseup(monkeypatch):
     assert events[3][3] is False  # mouseDownUp=False so hold + hover stays intact!
 
 
+def test_launch_twilight_struggle_retries_steam_uri_after_crash_cloud_sync(monkeypatch):
+    from alpha_struggle.steam_bridge import window_io as wio
+
+    now = [100.0]
+    launched_cmds: list[list[str]] = []
+    win_obj = wio.WindowRect(x=0, y=0, width=1024, height=640, pid=999)
+
+    def _fake_sleep(dt: float):
+        now[0] += dt
+
+    def _fake_find():
+        # Window only appears AFTER the 2nd Steam URI trigger (t >= 122s)
+        return win_obj if len(launched_cmds) >= 2 else None
+
+    monkeypatch.setattr(wio.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(wio.time, "time", lambda: now[0])
+    monkeypatch.setattr(wio.time, "sleep", _fake_sleep)
+    monkeypatch.setattr(wio, "find_twilight_window", _fake_find)
+    monkeypatch.setattr(wio, "focus_window", lambda _w: True)
+    monkeypatch.setattr(wio.subprocess, "Popen", lambda cmd, **kw: launched_cmds.append(list(cmd)))
+
+    res = wio.launch_twilight_struggle(timeout_s=45.0, retry_interval_s=20.0, log_fn=lambda _m: None)
+    assert res == win_obj
+    assert len(launched_cmds) == 2
+    assert launched_cmds[0] == ["open", "steam://rungameid/406290"]
+    assert launched_cmds[1] == ["open", "steam://rungameid/406290"]
+
+
+
 
 
 

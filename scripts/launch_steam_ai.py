@@ -46,8 +46,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 _CANDIDATE_CHECKPOINTS = (
-    ROOT / "runs" / "h100_v3" / "swa_wide_u19000_u22000.pt",
     ROOT / "runs" / "h100_v3" / "best.pt",
+    ROOT / "runs" / "h100_v3" / "swa_wide_u19000_u22000.pt",
     ROOT / "runs" / "h100_v3" / "swa_u14600_u16000.pt",
 )
 DEFAULT_CHECKPOINT = next((p for p in _CANDIDATE_CHECKPOINTS if p.exists()), _CANDIDATE_CHECKPOINTS[0])
@@ -174,9 +174,9 @@ def _ensure_game_ready(hud_url: str, allow_launch: bool = True, boot_timeout_s: 
             raise RuntimeError(
                 "Twilight Struggle window is not open! Launch Twilight Struggle on Steam first (or omit --no-launch-game)."
             )
-        win = launch_twilight_struggle(timeout_s=60.0)
+        win = launch_twilight_struggle(timeout_s=75.0, retry_interval_s=20.0)
         if win is None:
-            raise TimeoutError("Timed out after 60s waiting for Twilight Struggle window to appear after Steam launch.")
+            raise TimeoutError("Timed out after 75s waiting for Twilight Struggle window to appear after Steam launch.")
         freshly_launched = True
 
     focus_window(win)
@@ -408,10 +408,10 @@ def main(argv: list[str] | None = None) -> int:
                 crash_recoveries += 1
                 print(
                     f"[launch] Playdek client crashed (exit_code=3, recovery {crash_recoveries}/{args.max_crash_recoveries}) -> "
-                    f"auto-relaunching Steam & restarting Game {game_idx}/{target_games}...",
+                    f"waiting 6s for Steam cloud sync, then auto-relaunching & restarting Game {game_idx}/{target_games}...",
                     flush=True,
                 )
-                time.sleep(2.5)
+                time.sleep(6.0)
                 force_startup_next = True
                 continue
             return rc
