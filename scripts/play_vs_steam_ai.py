@@ -808,6 +808,80 @@ def _gamelog_popup_matches_target(page_lines: list[str], turn: int, ar: int) -> 
     return "headline" in body_flat or "adlinephase" in body_flat or "event" in body_flat
 
 
+def _safe_gamelog_header_click_x(x0: float, x1: float, cx: float) -> float:
+    """Choose an x inside an open Game Log popup header [x0, x1] that avoids the floating card dock (0.70..0.785)."""
+    if 0.695 <= cx <= 0.790:
+        left_x = x0 + 0.042
+        right_x = x1 - 0.035
+        if left_x < 0.690 and left_x < x1 - 0.02:
+            return round(left_x, 4)
+        if right_x > 0.795 and right_x > x0 + 0.02:
+            return round(right_x, 4)
+    return round(min(0.95, max(0.06, cx)), 4)
+
+
+def _ensure_gamelog_popups_closed(
+    hud_url: str,
+    initial_frame: np.ndarray | None = None,
+    *,
+    reason: str = "",
+    recheck_if_empty: bool = False,
+    max_passes: int = 3,
+) -> np.ndarray | None:
+    """Close ALL genuinely open Playdek Game Log popups and verify they are gone before returning.
+
+    Clicks each popup's top header bar at y=0.712 using an x coordinate that avoids the floating card
+    dock (x=0.70..0.785), verifies closure via `find_open_gamelog_popup_spans`, and falls back to center
+    header / bottom tab toggle if any popup remains open.
+    """
+    from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popup_spans
+
+    cur_f = initial_frame if initial_frame is not None else _capture_raw(hud_url)
+    if cur_f is None:
+        return None
+    spans = find_open_gamelog_popup_spans(cur_f)
+    if not spans and recheck_if_empty:
+        # After clicking a bottom Game Log tab, Playdek's slide-up animation can finish ~0.2-0.3s later;
+        # re-check once so a late-opening popup is NEVER left open covering hand/floating cards!
+        time.sleep(0.30)
+        f_re = _capture_raw(hud_url)
+        if f_re is not None:
+            cur_f = f_re
+            spans = find_open_gamelog_popup_spans(cur_f)
+    if not spans:
+        return cur_f
+
+    tag = f" ({reason})" if reason else ""
+    for p_idx in range(max_passes):
+        if not spans:
+            break
+        for x0, x1, cx in spans:
+            if p_idx == 0:
+                click_x = _safe_gamelog_header_click_x(x0, x1, cx)
+                click_y = 0.712
+                lbl = "Close Game Log Header"
+            elif p_idx == 1:
+                click_x = round(min(0.95, max(0.06, cx)), 4)
+                click_y = 0.712
+                lbl = "Close Game Log Header Retry"
+            else:
+                click_x = round(min(0.95, max(0.06, cx)), 4)
+                click_y = 0.972
+                lbl = "Close Game Log Tab Fallback"
+            print(
+                f"[vs_ai] Closing open Game Log popup [{x0:.2f}..{x1:.2f}]{tag} -> ({click_x:.3f}, {click_y:.3f})",
+                flush=True,
+            )
+            _req(f"{hud_url}/api/click_norm", {"nx": click_x, "ny": click_y, "label": lbl})
+            time.sleep(0.34)
+        f_chk = _capture_raw(hud_url)
+        if f_chk is None:
+            break
+        cur_f = f_chk
+        spans = find_open_gamelog_popup_spans(cur_f)
+    return cur_f
+
+
 def _find_opened_gamelog_popup_xspan(frame: np.ndarray, target_x: float) -> tuple[float, float] | None:
     """Locate the pixel-exact horizontal span [x0, x1] of an opened Game Log popup near target_x.
 
@@ -821,7 +895,8 @@ def _find_opened_gamelog_popup_xspan(frame: np.ndarray, target_x: float) -> tupl
     if not spans:
         return None
     best = min(spans, key=lambda item: abs(item[2] - target_x))
-    if abs(best[2] - target_x) > 0.20:
+    max_dx = 0.35 if len(spans) == 1 else 0.20
+    if abs(best[2] - target_x) > max_dx:
         return None
     return (max(0.01, best[0] - 0.004), min(0.995, best[1] + 0.004))
 
@@ -905,14 +980,10 @@ def _read_latest_ussr_gamelog(
             if not closed_open_once:
                 from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popups
 
-                open_gl_xs = find_open_gamelog_popups(cur_f)
-                if open_gl_xs:
+                if find_open_gamelog_popups(cur_f):
                     closed_open_once = True
-                    for sx_open in open_gl_xs:
-                        print(f"[vs_ai] Closing open Game Log popup covering bottom bar near x={sx_open:.2f} -> ({sx_open:.2f}, 0.715)", flush=True)
-                        _req(f"{hud_url}/api/click_norm", {"nx": sx_open, "ny": 0.715, "label": "Close Covering Game Log Popup"})
-                        time.sleep(0.32)
-                    time.sleep(0.25)
+                    _ensure_gamelog_popups_closed(hud_url, cur_f, reason="before_gamelog_scroll")
+                    time.sleep(0.20)
                     continue
             # Playdek's bottom Game Log bar only shows ~5 tabs at once and frequently hides the newest
             # USSR AR tab off the right edge! Scroll all the way right (drag mouse RIGHT->LEFT: 0.86->0.14)
@@ -982,66 +1053,81 @@ def _read_latest_ussr_gamelog(
     time.sleep(0.55)
     f_open = _capture_raw(hud_url)
     lines: list[str] = []
-    if f_open is not None:
-        exact_span = _find_opened_gamelog_popup_xspan(f_open, float(target_xy[0]))
-        if exact_span is not None:
-            x0, x1 = exact_span
-            popup_cx = min(0.95, max(0.08, 0.5 * (x0 + x1)))
-            page0_lines, max_by = _read_popup_page(f_open, x0, x1)
-            # Validate that the opened Game Log popup actually belongs to (turn, USSR, ar)
-            # (never an adjacent shifted 'Turn 1, US AR4' or stale 'Turn 2, USSR AR1' popup!).
-            flat_lines = re.sub(r"[^a-z0-9]", "", " ".join(page0_lines).lower())
-            if _gamelog_popup_matches_target(page0_lines, turn, ar):
-                pages: list[list[str]] = [page0_lines]
-                # Long entries (CIA Created* revealing 7-8 USSR cards, Lone Gunman, or multi-effect Headline Phase)
-                # overflow the fixed-height Game Log box -> scroll DOWN inside the popup body to capture every line!
-                needs_scroll = (
-                    ar == 0
-                    or max_by >= 0.915
-                    or len(page0_lines) >= 6
-                    or any(k in flat_lines for k in ("cia", "reveal", "hand", "gunman", "ames", "marshall", "decolon", "destalin"))
-                )
-                if needs_scroll:
-                    try:
-                        from alpha_struggle.steam_bridge.window_io import SafeActuator, find_twilight_window
+    exact_span: tuple[float, float] | None = None
+    f_last_open: np.ndarray | None = f_open
+    try:
+        if f_open is not None:
+            exact_span = _find_opened_gamelog_popup_xspan(f_open, float(target_xy[0]))
+            if exact_span is None:
+                # Playdek's popup slide-up animation right after Banner Continue can take >0.55s;
+                # wait once more so we BOTH read its full body AND guarantee closing it in `finally`!
+                time.sleep(0.35)
+                f_retry = _capture_raw(hud_url)
+                if f_retry is not None:
+                    f_open = f_retry
+                    f_last_open = f_retry
+                    exact_span = _find_opened_gamelog_popup_xspan(f_open, float(target_xy[0]))
+            if exact_span is not None:
+                x0, x1 = exact_span
+                popup_cx = min(0.95, max(0.08, 0.5 * (x0 + x1)))
+                page0_lines, max_by = _read_popup_page(f_open, x0, x1)
+                # Validate that the opened Game Log popup actually belongs to (turn, USSR, ar)
+                # (never an adjacent shifted 'Turn 1, US AR4' or stale 'Turn 2, USSR AR1' popup!).
+                flat_lines = re.sub(r"[^a-z0-9]", "", " ".join(page0_lines).lower())
+                if _gamelog_popup_matches_target(page0_lines, turn, ar):
+                    pages: list[list[str]] = [page0_lines]
+                    # Long entries (CIA Created* revealing 7-8 USSR cards, Lone Gunman, or multi-effect Headline Phase)
+                    # overflow the fixed-height Game Log box -> scroll DOWN inside the popup body to capture every line!
+                    needs_scroll = (
+                        ar == 0
+                        or max_by >= 0.915
+                        or len(page0_lines) >= 6
+                        or any(k in flat_lines for k in ("cia", "reveal", "hand", "gunman", "ames", "marshall", "decolon", "destalin"))
+                    )
+                    if needs_scroll:
+                        try:
+                            from alpha_struggle.steam_bridge.window_io import SafeActuator, find_twilight_window
 
-                        win_pop = find_twilight_window()
-                        if win_pop is not None:
-                            act_pop = SafeActuator(dry_run=False)
-                            prev_merged_len = len(page0_lines)
-                            for _scr_i in range(3):
-                                act_pop.drag_norm(
-                                    win_pop,
-                                    popup_cx,
-                                    0.92,
-                                    popup_cx,
-                                    0.76,
-                                    label=f"Scroll Game Log Popup Down #{_scr_i + 1}",
-                                    duration=0.28,
-                                )
-                                time.sleep(0.32)
-                                f_scr = _capture_raw(hud_url)
-                                if f_scr is None:
-                                    break
-                                pg_lines, _ = _read_popup_page(f_scr, x0, x1)
-                                if not pg_lines:
-                                    break
-                                pages.append(pg_lines)
-                                merged_now = _merge_scrolled_gamelog_pages(pages)
-                                if len(merged_now) <= prev_merged_len:
-                                    break
-                                prev_merged_len = len(merged_now)
-                    except Exception:
-                        pass
-                lines = _merge_scrolled_gamelog_pages(pages)
-            # Close the genuinely opened Game Log popup reliably (ONLY when exact_span confirmed a real popup
-            # opened — never blindly click (0.78, 0.715) onto the floating card dock when no popup opened!).
-            _req(f"{hud_url}/api/click_norm", {"nx": popup_cx, "ny": 0.715, "label": "Close Game Log Header"})
-            time.sleep(0.32)
-            f_chk_gl = _capture_raw(hud_url)
-            if f_chk_gl is not None and _find_opened_gamelog_popup_xspan(f_chk_gl, popup_cx) is not None:
-                _req(f"{hud_url}/api/click_norm", {"nx": popup_cx, "ny": 0.972, "label": "Close Game Log Tab Fallback"})
-                time.sleep(0.30)
+                            win_pop = find_twilight_window()
+                            if win_pop is not None:
+                                act_pop = SafeActuator(dry_run=False)
+                                prev_merged_len = len(page0_lines)
+                                for _scr_i in range(3):
+                                    act_pop.drag_norm(
+                                        win_pop,
+                                        popup_cx,
+                                        0.92,
+                                        popup_cx,
+                                        0.76,
+                                        label=f"Scroll Game Log Popup Down #{_scr_i + 1}",
+                                        duration=0.28,
+                                    )
+                                    time.sleep(0.32)
+                                    f_scr = _capture_raw(hud_url)
+                                    if f_scr is None:
+                                        break
+                                    f_last_open = f_scr
+                                    pg_lines, _ = _read_popup_page(f_scr, x0, x1)
+                                    if not pg_lines:
+                                        break
+                                    pages.append(pg_lines)
+                                    merged_now = _merge_scrolled_gamelog_pages(pages)
+                                    if len(merged_now) <= prev_merged_len:
+                                        break
+                                    prev_merged_len = len(merged_now)
+                        except Exception:
+                            pass
+                    lines = _merge_scrolled_gamelog_pages(pages)
+    finally:
+        # UNCONDITIONALLY close ANY open Game Log popup before returning — even when exact_span was None
+        # on the first frame, header validation failed, or scrolling raised an error — so a lingering popup
+        # can NEVER block the floating card dock or hand cards on subsequent actions!
+        _ensure_gamelog_popups_closed(
+            hud_url,
+            initial_frame=f_last_open,
+            reason="after_gamelog_read",
+            recheck_if_empty=(exact_span is None),
+        )
     if len(lines) < 2 and subtitle_lines:
         lines = [target_hdr] + subtitle_lines
     return lines if len(lines) >= 2 else None
@@ -2330,20 +2416,18 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 and shadow["decision_type"] in ("SELECT_PLAY_MODE", "SELECT_OP_MODE", "CHOOSE_TIMING_BRANCH")
             ):
                 if not _right_menu_ready:
-                    # Only clear a covering Game Log popup (if genuinely detected) or neutral tooltip on waits == 1;
-                    # never repeatedly click (0.120, 0.700) on every retry!
-                    if waits >= 1:
-                        from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popups
+                    # ALWAYS close any genuinely open Game Log popup BEFORE clicking the floating card
+                    # (even on waits == 0!), using the verified header-first closer that avoids the dock.
+                    from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popups
 
-                        open_gl_fc = find_open_gamelog_popups(frame)
-                        if open_gl_fc:
-                            print(f"[vs_ai] Closing Game Log popup near x={open_gl_fc[0]:.2f} covering floating card -> ({open_gl_fc[0]:.2f}, 0.972)", flush=True)
-                            _req(f"{hud_url}/api/click_norm", {"nx": open_gl_fc[0], "ny": 0.972, "label": "Close Game Log For Floating Card"})
-                            time.sleep(0.35)
-                        elif waits == 1 or waits % 4 == 0:
-                            print("[vs_ai] Clearing possible Game Log tooltip covering floating card -> (0.120, 0.700)", flush=True)
-                            _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": "Clear Tooltip"})
-                            time.sleep(0.35)
+                    if find_open_gamelog_popups(frame):
+                        f_fc_gl = _ensure_gamelog_popups_closed(hud_url, frame, reason="before_floating_card")
+                        if f_fc_gl is not None:
+                            frame = f_fc_gl
+                    elif waits == 1 or (waits > 1 and waits % 4 == 0):
+                        print("[vs_ai] Clearing possible Game Log tooltip covering floating card -> (0.120, 0.700)", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": "Clear Tooltip"})
+                        time.sleep(0.35)
                     print(f"[vs_ai] 'Select Use For Event/Ops Card' -> clicking floating card ({fx:.3f}, {fy:.3f})", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": fx, "ny": fy, "label": "Open Floating Card"})
                     waits += 1
@@ -3413,27 +3497,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             # Close ANY open bottom Game Log popup BEFORE scanning US hand cards so a lingering USSR Game Log
             # popup covering a hand slot can NEVER be OCR'd as a fake US card and trigger a bogus hand resync!
             if not is_trap_modal:
-                from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popups
-
-                open_gl_before = find_open_gamelog_popups(frame)
-                if open_gl_before:
-                    for sx_gl in open_gl_before:
-                        print(
-                            f"[vs_ai] Closing lingering Game Log popup near x={sx_gl:.2f} before scanning US hand -> ({sx_gl:.2f}, 0.972)",
-                            flush=True,
-                        )
-                        _req(f"{hud_url}/api/click_norm", {"nx": sx_gl, "ny": 0.972, "label": "Close Game Log Before Hand Scan"})
-                        time.sleep(0.35)
-                    f_gl_closed = _capture_raw(hud_url)
-                    if f_gl_closed is not None:
-                        frame = f_gl_closed
-                        rem_gl = find_open_gamelog_popups(frame)
-                        if rem_gl:
-                            _req(f"{hud_url}/api/click_norm", {"nx": rem_gl[0], "ny": 0.715, "label": "Close Game Log Header Before Hand Scan"})
-                            time.sleep(0.35)
-                            f_gl_closed2 = _capture_raw(hud_url)
-                            if f_gl_closed2 is not None:
-                                frame = f_gl_closed2
+                f_gl_closed = _ensure_gamelog_popups_closed(hud_url, frame, reason="before_hand_scan")
+                if f_gl_closed is not None:
+                    frame = f_gl_closed
             # Our Man in Tehran (#108) displays the top-5 revealed Draw Deck cards in a floating row
             # ABOVE the hand tray ([0.29, 0.54, 0.71, 0.69]), excluding map labels & the floating #108 card!
             card_scan_roi = [0.29, 0.54, 0.71, 0.69] if rcid == 108 else [0.06, 0.77, 0.94, 0.95]
@@ -3495,20 +3561,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     time.sleep(0.3)
                     continue
                 if rcid == 0 and len(visible_ids) < min_resync_cards and waits < 3:
-                    # A genuine neutral-charcoal Game Log popup may be covering part of the hand tray -> close it!
+                    # A genuine open Game Log popup may be covering part of the hand tray -> close it!
                     from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popups
 
-                    open_gl_xs = find_open_gamelog_popups(frame)
-                    closed_gl = False
-                    for sx_cand in open_gl_xs:
-                        print(
-                            f"[vs_ai] US Card #{target_cid} hidden by open Game Log popup near x={sx_cand:.2f} ({len(visible_ids)} < {min_resync_cards}) -> clicking ({sx_cand:.2f}, 0.715) to close",
-                            flush=True,
-                        )
-                        _req(f"{hud_url}/api/click_norm", {"nx": sx_cand, "ny": 0.715, "label": "Close Covering Game Log"})
-                        closed_gl = True
-                        break
-                    if not closed_gl:
+                    if find_open_gamelog_popups(frame):
+                        _ensure_gamelog_popups_closed(hud_url, frame, reason=f"missing_card_{target_cid}")
+                    else:
                         print(
                             f"[vs_ai] US Card #{target_cid} missing with partial hand scan ({len(visible_ids)} < {min_resync_cards}) -> clearing tooltips & re-scanning",
                             flush=True,
@@ -3790,17 +3848,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 hist = shadow.get("history") or []
                 reopened = False
                 if waits < 3 and (hud.get("active_side") != "USSR" or "playyouraction" in top_flat):
-                    # First close any genuine neutral-charcoal Game Log popup sitting over the hand tray (e.g. tall "Lone Gunman" popup)
-                    from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popups
-
-                    for sx_cand in find_open_gamelog_popups(frame):
-                        print(f"[vs_ai] Closing covering Game Log popup near x={sx_cand:.2f} before reopening card -> ({sx_cand:.2f}, 0.715)", flush=True)
-                        _req(f"{hud_url}/api/click_norm", {"nx": sx_cand, "ny": 0.715, "label": "Close Covering Game Log"})
-                        time.sleep(0.45)
-                        f_glc = _capture_raw(hud_url)
-                        if f_glc is not None:
-                            frame = f_glc
-                        break
+                    # First close any genuine open Game Log popup sitting over the hand tray (e.g. tall "Lone Gunman" popup)
+                    f_glc = _ensure_gamelog_popups_closed(hud_url, frame, reason="before_reopen_card")
+                    if f_glc is not None:
+                        frame = f_glc
                     for rec in reversed(hist[-6:]):
                         m = re.search(r"SelectCard #(\d+)", str(rec.get("action_name", "")))
                         if m and rec.get("side") == "US":

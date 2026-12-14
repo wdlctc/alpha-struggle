@@ -866,31 +866,42 @@ def find_open_gamelog_popup_spans(frame: np.ndarray) -> list[tuple[float, float,
         gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
         b = band[:, :, 0].astype(np.int16)
         r = band[:, :, 2].astype(np.int16)
-        return (gray < 95) & ((b - r) <= 12)
+        # Real open Game Log popups have neutral charcoal (B-R ~ 0) or warm maroon/brown (B-R < 0);
+        # dimmed navy hand trays under zoomed-card modals still keep B-R >= +10 -> <= 6 separates cleanly!
+        return (gray < 95) & ((b - r) <= 6)
 
     m_mid = _nonblue_dark(frame[int(0.76 * hh) : int(0.92 * hh), :, :]).mean(axis=0)
     m_bot = _nonblue_dark(frame[int(0.945 * hh) : int(0.990 * hh), :, :]).mean(axis=0)
     core = (m_mid >= 0.40) & (m_bot >= 0.65)
+    # Exclude left/right vertical region bars (CA/SA/Af and Eu/ME/As)
+    x_min_px = int(0.038 * ww)
+    x_max_px = int(0.965 * ww)
+    core[:x_min_px] = False
+    core[x_max_px:] = False
 
     runs: list[list[int]] = []
     start: int | None = None
-    for xi in range(ww):
+    for xi in range(x_min_px, x_max_px):
         if core[xi] and start is None:
             start = xi
         elif not core[xi] and start is not None:
-            if (xi - start) / float(ww) >= 0.10:
+            w_frac = (xi - start) / float(ww)
+            if 0.10 <= w_frac <= 0.25:
                 runs.append([start, xi])
             start = None
-    if start is not None and (ww - start) / float(ww) >= 0.10:
-        runs.append([start, ww])
+    if start is not None:
+        w_frac = (x_max_px - start) / float(ww)
+        if 0.10 <= w_frac <= 0.25:
+            runs.append([start, x_max_px])
 
     spans: list[tuple[float, float, float]] = []
     for a, b in runs:
-        while a > 0 and m_bot[a - 1] >= 0.70 and (b - a) / float(ww) < 0.205:
+        while a > x_min_px and m_bot[a - 1] >= 0.70 and (b - a) / float(ww) < 0.205:
             a -= 1
-        while b < ww and m_bot[b] >= 0.70 and (b - a) / float(ww) < 0.205:
+        while b < x_max_px and m_bot[b] >= 0.70 and (b - a) / float(ww) < 0.205:
             b += 1
-        if (b - a) / float(ww) >= 0.13:
+        w_final = (b - a) / float(ww)
+        if 0.13 <= w_final <= 0.25:
             x0 = round(a / float(ww), 4)
             x1 = round(b / float(ww), 4)
             cx = round(0.5 * (a + b) / float(ww), 4)

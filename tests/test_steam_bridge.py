@@ -1279,6 +1279,59 @@ def test_sync_live_hud_scalars_skips_during_pending_coup_die_and_destal_2_moves(
     assert "82" not in c_map               # ZERO phantom Argentina!
 
 
+def test_gamelog_read_always_closes_popup_and_avoids_floating_card_dock(monkeypatch):
+    from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popup_spans
+    from scripts import play_vs_steam_ai as pvs
+
+    # 1. Dimmed navy hand tray under zoomed-card modal (BGR: B=34, G=23, R=21 -> B-R=+13) MUST NOT trigger!
+    dimmed = np.full((640, 1024, 3), (45, 42, 40), dtype=np.uint8)
+    dimmed[int(0.76 * 640) : int(0.995 * 640), int(0.76 * 1024) : int(0.96 * 1024)] = (34, 23, 21)
+    assert find_open_gamelog_popup_spans(dimmed) == []
+
+    # 2. _safe_gamelog_header_click_x avoids the floating card dock (0.70..0.785) for popups under it!
+    hx_left = pvs._safe_gamelog_header_click_x(0.600, 0.795, 0.698)
+    assert 0.61 <= hx_left < 0.690
+    hx_right = pvs._safe_gamelog_header_click_x(0.696, 0.894, 0.785)
+    assert 0.80 <= hx_right <= 0.88
+
+    # 3. _read_latest_ussr_gamelog MUST close a late-animating popup even when the first f_open capture
+    #    returns no popup (simulating T2 Headline Nasser* & CIA Created* where popup opened >0.55s late)!
+    closed_frame = np.full((640, 1024, 3), (120, 110, 100), dtype=np.uint8)
+    closed_frame[int(0.76 * 640) : int(0.935 * 640), :] = (70, 38, 22)
+    closed_frame[int(0.94 * 640) : 640, :] = (160, 158, 156)
+
+    open_frame = closed_frame.copy()
+    open_frame[int(0.74 * 640) : int(0.995 * 640), int(0.600 * 1024) : int(0.795 * 1024)] = (34, 34, 34)
+
+    clicks: list[dict] = []
+    # Capture sequence after Open USSR Game Log:
+    # 1st capture (f_open): still closed (animating!)
+    # 2nd capture (f_retry): STILL closed (extra slow) -> triggers subtitle fallback
+    # 3rd capture (finally -> recheck_if_empty): NOW OPEN! -> MUST click safe header x (<0.690, y=0.712)!
+    # 4th capture (verify closed): closed!
+    captures = iter([closed_frame, closed_frame, open_frame, closed_frame])
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: next(captures))
+    monkeypatch.setattr(pvs, "_req", lambda url, body=None, method="POST": clicks.append(dict(body or {})) or {"ok": True})
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        pvs,
+        "ocr_roi",
+        lambda _p, _f, _roi: [
+            ("Turn 2, Headline Phase", 0.99, [0.698, 0.955]),
+            ("Nasser* & CIA Created*", 0.99, [0.698, 0.982]),
+        ],
+    )
+
+    lines = pvs._read_latest_ussr_gamelog("http://127.0.0.1:8770", None, closed_frame, turn=2, ar=0, retries=1)
+    assert lines == ["Turn 2, Headline Phase", "Nasser* & CIA Created*"]
+    assert len(clicks) == 2
+    assert clicks[0]["label"] == "Open USSR Game Log"
+    assert clicks[1]["label"] == "Close Game Log Header"
+    assert clicks[1]["ny"] == 0.712
+    assert 0.61 <= clicks[1]["nx"] < 0.690  # Safely clear of the floating card dock (0.70..0.785)!
+
+
+
 
 
 
