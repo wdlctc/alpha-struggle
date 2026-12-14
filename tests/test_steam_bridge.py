@@ -1769,12 +1769,16 @@ def test_scan_card_pile_tab_scrolls_horizontally_and_merges_unique_cards(monkeyp
         def to_dict(self):
             return dict(self._d)
 
-    # Page 1 has 9 cards -> triggers scroll -> Page 2 adds 2 new cards -> Page 3 adds 0 new cards -> stops!
+    # Start mid-tray (cards 5..14), scroll LEFT -> finds cards 1..4 (plus rejects Mid-War ghost #66 on Turn 2!),
+    # scroll LEFT again -> 0 new -> scroll RIGHT -> finds cards 15..16 -> unchanged x2 -> stops!
     pages = iter(
         [
+            [_CardObj(c, 0.08 + i * 0.09) for i, c in enumerate([5, 7, 8, 9, 10, 11, 12, 13, 14])],
+            [_CardObj(c, 0.08 + i * 0.09) for i, c in enumerate([1, 2, 3, 4, 5, 7, 8, 9, 10])] + [_CardObj(66, 0.72)],
             [_CardObj(c, 0.08 + i * 0.09) for i, c in enumerate([1, 2, 3, 4, 5, 7, 8, 9, 10])],
-            [_CardObj(c, 0.08 + i * 0.09) for i, c in enumerate([5, 7, 8, 9, 10, 11, 12, 13, 14])],
-            [_CardObj(c, 0.08 + i * 0.09) for i, c in enumerate([5, 7, 8, 9, 10, 11, 12, 13, 14])],
+            [_CardObj(c, 0.08 + i * 0.09) for i, c in enumerate([8, 9, 10, 11, 12, 13, 14, 15, 16])],
+            [_CardObj(c, 0.08 + i * 0.09) for i, c in enumerate([8, 9, 10, 11, 12, 13, 14, 15, 16])],
+            [_CardObj(c, 0.08 + i * 0.09) for i, c in enumerate([8, 9, 10, 11, 12, 13, 14, 15, 16])],
         ]
     )
 
@@ -1788,9 +1792,76 @@ def test_scan_card_pile_tab_scrolls_horizontally_and_merges_unique_cards(monkeyp
     monkeypatch.setattr(iss, "_api_drag", lambda *a, **kw: drags.append(kw.get("label", "")) or True)
     monkeypatch.setattr(iss.time, "sleep", lambda _s: None)
 
-    got = iss._scan_card_pile_tab("http://127.0.0.1:8770", _FakePerceptor(), 0.276, "DISCARD", exclude_ids={14})
-    assert got == [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13]
-    assert len(drags) == 2
+    got = iss._scan_card_pile_tab("http://127.0.0.1:8770", _FakePerceptor(), 0.276, "DISCARD", exclude_ids={14}, turn=2)
+    assert got == [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 15, 16]
+    assert 66 not in got  # Mid-War ghost filtered out on Turn 2!
+    assert any("Left" in d for d in drags) and any("Right" in d for d in drags)
+
+
+def test_restore_active_opponent_event_response_truman_doctrine():
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+    from scripts import import_steam_state as iss
+
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.step_count = 0
+    bridge.synced_turns = {"US": 2, "USSR": 2}
+    bridge.history = []
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+
+    bridge.import_board_state(
+        {
+            "turn": 2,
+            "ar": 6,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "vp": 10,
+            "defcon": 2,
+            "countries": {"13": [0, 1], "16": [0, 1], "18": [1, 1], "20": [0, 1]},  # Austria, Czech, Yugo, Bulgaria
+            "us_hand": [3, 11, 17],
+            "preserve_existing": False,
+        }
+    )
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(body["side"], body["card_id"])
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(body["flat_action_id"])}
+        return {"ok": True}
+
+    orig_req = iss._req
+    iss._req = _fake_req
+    try:
+        sh = iss._restore_active_opponent_event_response(
+            "http://fake-engine",
+            "ar 6: ussr remove influence in 1 countries",
+            (19, "Truman Doctrine"),
+            [3, 11, 17],
+            "USSR",
+            "ACTION_ROUND",
+        )
+    finally:
+        iss._req = orig_req
+
+    assert sh is not None
+    assert sh["decision_player"] == "US"
+    assert sh["decision_type"] == "POINT_NODE"
+    assert int(sh["resolving_card_id"]) == 19
+
 
 
 

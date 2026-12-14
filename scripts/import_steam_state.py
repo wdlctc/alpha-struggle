@@ -512,39 +512,163 @@ def _scan_edge_map_countries(
     return merged
 
 
+def _card_allowed_for_turn(card_id: int, turn: int) -> bool:
+    """Return True iff card_id belongs to an Era already shuffled into play by `turn`."""
+    meta = CARDS_BY_ID.get(int(card_id))
+    if not meta:
+        return False
+    age = str(meta.get("age", meta.get("era", ""))).lower()
+    if turn <= 3:
+        return "early" in age
+    if turn <= 7:
+        return ("early" in age) or ("mid" in age)
+    return True
+
+
 def _scan_card_pile_tab(
     hud_url: str,
     perceptor: ScreenPerceptor,
     tab_x: float,
     tab_label: str,
     exclude_ids: set[int] | None = None,
-    max_scrolls: int = 4,
+    max_scrolls: int = 5,
+    turn: int = 10,
 ) -> list[int]:
-    """Click Playdek's DISCARD or REMOVED tab, scroll horizontally if >= 9 cards, and return all detected card IDs."""
+    """Click Playdek's DISCARD or REMOVED tab, scroll BOTH left and right to cover the full tray,
+    filter out impossible future-era OCR glitches, and return all unique card IDs.
+    """
     excl = set(exclude_ids or set()) | {6}
     _req(f"{hud_url}/api/click_norm", {"nx": float(tab_x), "ny": 0.798, "label": f"Open {tab_label} Tab"})
     time.sleep(0.45)
     found: set[int] = set()
-    for s_idx in range(max_scrolls + 1):
+
+    def _collect_page() -> int:
         f_tab = _capture_raw(hud_url)
         if f_tab is None:
-            break
+            return 0
         raw = [c.to_dict() for c in perceptor.detect_hand_cards(f_tab, [0.04, 0.81, 0.96, 0.95])]
-        clean = _dedup_cards(raw)
-        before = len(found)
+        # Filter by era BEFORE slot-dedup so a future-era fuzzy ghost (e.g. 'Puppet Governments' on T2)
+        # never outscores the real Early War card ('Socialist Governments') at the same x-slot!
+        era_raw = [c for c in raw if _card_allowed_for_turn(int(c["card_id"]), turn)]
+        clean = _dedup_cards(era_raw)
         for c in clean:
             cid = int(c["card_id"])
             if cid not in excl and float(c.get("match_score", 0.0)) >= 0.72:
                 found.add(cid)
-        if len(clean) < 9:
-            break
-        if s_idx > 0 and len(found) == before:
-            break
-        if s_idx < max_scrolls:
-            if not _api_drag(hud_url, 0.86, 0.88, 0.14, 0.88, label=f"Scroll {tab_label} Right #{s_idx + 1}", duration=0.35):
+        return len(clean)
+
+    first_cnt = _collect_page()
+    if first_cnt >= 9:
+        # 1. Scroll ALL THE WAY LEFT first (Playdek remembers prior scroll position!)
+        for l_idx in range(3):
+            before_l = len(found)
+            if not _api_drag(hud_url, 0.14, 0.88, 0.86, 0.88, label=f"Scroll {tab_label} Left #{l_idx + 1}", duration=0.38):
                 break
             time.sleep(0.38)
+            _collect_page()
+            if len(found) == before_l and l_idx >= 1:
+                break
+        # 2. Scroll ALL THE WAY RIGHT to capture every card through the far right end!
+        unchanged_r = 0
+        for r_idx in range(max_scrolls):
+            before_r = len(found)
+            if not _api_drag(hud_url, 0.86, 0.88, 0.14, 0.88, label=f"Scroll {tab_label} Right #{r_idx + 1}", duration=0.38):
+                break
+            time.sleep(0.38)
+            _collect_page()
+            if len(found) == before_r:
+                unchanged_r += 1
+                if unchanged_r >= 2:
+                    break
+            else:
+                unchanged_r = 0
     return sorted(found)
+
+
+def _restore_active_opponent_event_response(
+    engine_url: str,
+    top_txt: str,
+    floating_card: tuple[int, str] | None,
+    us_hand: list[int],
+    player: str,
+    phase: str,
+) -> dict[str, Any] | None:
+    """If Steam is currently prompting US to respond to an opponent-played Event (e.g. USSR Truman Doctrine*
+    'Remove Influence in 1 Countries', Blockade 'Discard', CIA Created 'Select Use'), advance shadow from
+    USSR SELECT_CARD -> SelectCard #<fc_cid> -> EVENT_FIRST so shadow lands directly on US's response prompt!
+    """
+    from alpha_struggle.steam_bridge.playdek_ui import is_map_influence_prompt
+
+    if phase != "ACTION_ROUND" or player != "USSR" or floating_card is None:
+        return None
+    fc_cid, fc_name = int(floating_card[0]), str(floating_card[1])
+    if fc_cid == 6 or fc_cid in set(us_hand):
+        return None
+    top_flat = re.sub(r"[^a-z0-9]", "", top_txt.lower())
+    is_us_event_prompt = is_map_influence_prompt(top_txt) or any(
+        k in top_flat
+        for k in (
+            "discard",
+            "blockade",
+            "westgermany",
+            "selectuse",
+            "foroperations",
+            "useforevent",
+            "selectwar",
+            "selectaregion",
+            "chernobyl",
+            "olympic",
+            "summit",
+            "reveal",
+            "returnacard",
+        )
+    )
+    if not is_us_event_prompt:
+        return None
+    try:
+        ens = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": fc_cid})
+        if not ens.get("ok", True):
+            return None
+        legal = _req(f"{engine_url}/legal_actions").get("actions", [])
+        sel = next((a for a in legal if a.get("target_card_id") == fc_cid), None)
+        if sel is None:
+            return None
+        _req(f"{engine_url}/commit_action", {"flat_action_id": sel["flat_action_id"]})
+        for _ in range(3):
+            sh = _req(f"{engine_url}/summary")
+            if sh.get("decision_player") == "US":
+                print(
+                    f"[import_steam] Restored active opponent-event response -> USSR #{fc_cid} ({fc_name}) "
+                    f"EVENT_FIRST -> US {sh['decision_type']} (rcid={sh.get('resolving_card_id')})",
+                    flush=True,
+                )
+                return sh
+            if sh.get("decision_player") != "USSR":
+                break
+            leg2 = _req(f"{engine_url}/legal_actions").get("actions", [])
+            ev_act = next(
+                (
+                    a
+                    for a in leg2
+                    if a.get("semantic_button") in ("play_mode_event_first", "play_mode_event", "timing_event_first")
+                    or "event" in str(a.get("action_name", "")).lower()
+                ),
+                None,
+            )
+            if ev_act is None:
+                break
+            _req(f"{engine_url}/commit_action", {"flat_action_id": ev_act["flat_action_id"]})
+        sh_end = _req(f"{engine_url}/summary")
+        if sh_end.get("decision_player") == "US":
+            print(
+                f"[import_steam] Restored active opponent-event response -> USSR #{fc_cid} ({fc_name}) "
+                f"EVENT_FIRST -> US {sh_end['decision_type']} (rcid={sh_end.get('resolving_card_id')})",
+                flush=True,
+            )
+            return sh_end
+    except Exception as exc:
+        print(f"[import_steam] Opponent-event response restore skipped ({exc})", flush=True)
+    return None
 
 
 def _scan_active_effect_card_ids(
@@ -712,7 +836,11 @@ def import_live_steam_state(
         time.sleep(0.25)
         frame = _capture_raw(hud_url)
 
+    from alpha_struggle.steam_bridge.playdek_ui import read_floating_event_card
+
     hud = read_top_hud(perceptor, frame)
+    pre_top_txt = " ".join(t for t, _, _ in ocr_roi(perceptor, frame, [0.22, 0.06, 0.78, 0.14]))
+    floating_card = read_floating_event_card(perceptor, frame)
     cc = read_china_card_and_hand_counts(perceptor, frame)
     sp_mil = read_space_and_milops(frame)
     board = read_board_countries_from_frame(perceptor, frame, countries_xy, existing_board=existing_board or None)
@@ -770,8 +898,12 @@ def import_live_steam_state(
         print("[import_steam] Full-state scan: panning edge countries (Nordics/South), DISCARD, REMOVED & active effect icons...", flush=True)
         board = _scan_edge_map_countries(hud_url, perceptor, countries_xy, board)
         us_hand_set = set(us_hand)
-        discard_pile = _scan_card_pile_tab(hud_url, perceptor, 0.276, "DISCARD", exclude_ids=us_hand_set)
-        removed_pile = _scan_card_pile_tab(hud_url, perceptor, 0.439, "REMOVED", exclude_ids=us_hand_set | set(discard_pile))
+        if floating_card is not None:
+            us_hand_set.add(int(floating_card[0]))
+        discard_pile = _scan_card_pile_tab(hud_url, perceptor, 0.276, "DISCARD", exclude_ids=us_hand_set, turn=turn)
+        removed_pile = _scan_card_pile_tab(
+            hud_url, perceptor, 0.439, "REMOVED", exclude_ids=us_hand_set | set(discard_pile), turn=turn
+        )
         # Always switch back to PLAYER HAND tab cleanly before scanning active effect icons / starting play!
         _req(f"{hud_url}/api/click_norm", {"nx": 0.112, "ny": 0.798, "label": "Return To Player Hand Tab"})
         time.sleep(0.40)
@@ -833,6 +965,18 @@ def import_live_steam_state(
             _req(f"{engine_url}/sync_active_effects", eff_payload)
         except Exception:
             pass
+    # If Steam is mid-event waiting for US to respond to an opponent-played Event (e.g. USSR Truman Doctrine*
+    # prompting "Remove Influence in 1 Countries"), advance shadow into US's exact in-event decision!
+    ev_restored = _restore_active_opponent_event_response(
+        engine_url,
+        pre_top_txt,
+        floating_card,
+        us_hand,
+        player,
+        phase,
+    )
+    if ev_restored is not None:
+        res = ev_restored
     print(f"[import_steam] Imported into shadow engine! legal_count={res.get('legal_count')}", flush=True)
     return res
 
