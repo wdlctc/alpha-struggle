@@ -1625,6 +1625,33 @@ def test_blockade_empty_hand_import_and_pass_sync_advance_cleanly():
     assert s_after["ar"] >= 7 or s_after["turn"] >= 3
 
 
+def test_macos_drag_norm_holds_mousedown_and_hovers_before_mouseup(monkeypatch):
+    import sys
+    import types
+    from alpha_struggle.steam_bridge import window_io as wio
+
+    events: list[tuple] = []
+    fake_pag = types.SimpleNamespace(
+        FAILSAFE=True,
+        PAUSE=0.04,
+        moveTo=lambda x, y, duration=0.0: events.append(("moveTo", x, y)),
+        mouseDown=lambda x, y, button="left", _pause=False: events.append(("mouseDown", x, y, button)),
+        dragTo=lambda x, y, duration=0.0, button="left", mouseDownUp=True: events.append(("dragTo", x, y, mouseDownUp)),
+        mouseUp=lambda x, y, button="left", _pause=False: events.append(("mouseUp", x, y, button)),
+    )
+    monkeypatch.setitem(sys.modules, "pyautogui", fake_pag)
+    monkeypatch.setattr(wio.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(wio, "focus_window", lambda _r: True)
+    monkeypatch.setattr(wio.time, "sleep", lambda s: events.append(("sleep", round(s, 3))))
+
+    rect = wio.WindowRect(x=0, y=0, width=1024, height=640, pid=123)
+    act = wio.SafeActuator(dry_run=False, click_delay=0.0)
+    act.drag_norm(rect, 0.424, 0.875, 0.500, 0.468, label="Quagmire Drag", duration=0.55)
+    assert [e[0] for e in events] == ["moveTo", "mouseDown", "sleep", "dragTo", "sleep", "mouseUp"]
+    assert events[3][3] is False  # mouseDownUp=False so hold + hover stays intact!
+
+
+
 
 
 

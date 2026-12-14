@@ -3610,7 +3610,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     waits = 0
                     continue
             is_trap_modal = False
-            if not any(k in top_txt for k in ("play", "action", "headline", "select", "discard", "card", "choose", "return", "reveal")):
+            if "QUAGMIRE_ACTIVE" in (shadow.get("active_effects") or []) or not any(
+                k in top_txt for k in ("play", "action", "headline", "select", "discard", "card", "choose", "return", "reveal")
+            ):
                 trap_hdr = re.sub(
                     r"[^a-z]",
                     "",
@@ -3802,14 +3804,56 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             cx, cy = float(hit["click_norm"][0]), min(float(hit["click_norm"][1]), 0.888)
             print(f"[vs_ai] [US T{turn} AR{prop['ar']}] {prop['action_name']} -> ({cx:.3f},{cy:.3f}) | US win {prop['us_win_prob']*100:.1f}%", flush=True)
             if is_trap_modal and target_cid not in SCORING_CARD_IDS:
-                print(f"[vs_ai] Dragging #{target_cid} ({prop['target_card_name']}) into Quagmire target box (0.500, 0.468)", flush=True)
-                if not _drag_norm(hud_url, cx, cy, 0.500, 0.468, label=f"Quagmire Drag {prop['target_card_name']}", duration=0.45):
-                    _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": prop["target_card_name"]})
+                # Atomic Quagmire / Bear Trap card drag: retry up to 3 target offsets and ONLY commit
+                # `SelectCard` in shadow AFTER Steam confirms the drop (die circle appeared, dragged card
+                # left the hand tray, or "Break Trap / Drag Card To Target" modal header disappeared).
+                trap_targets = ((cx, min(cy, 0.875), 0.500, 0.468), (cx, 0.860, 0.500, 0.495), (cx, 0.885, 0.500, 0.435))
+                drag_accepted = False
+                f_tr: np.ndarray | None = None
+                for t_idx, (sx, sy, tx_d, ty_d) in enumerate(trap_targets):
+                    print(
+                        f"[vs_ai] Dragging #{target_cid} ({prop['target_card_name']}) into Quagmire target box "
+                        f"({tx_d:.3f}, {ty_d:.3f}) [attempt {t_idx + 1}/3]",
+                        flush=True,
+                    )
+                    _drag_norm(
+                        hud_url,
+                        sx,
+                        sy,
+                        tx_d,
+                        ty_d,
+                        label=f"Quagmire Drag {prop['target_card_name']}",
+                        duration=0.55 + 0.10 * t_idx,
+                    )
+                    time.sleep(0.75)
+                    f_tr = _capture_raw(hud_url)
+                    if f_tr is None:
+                        continue
+                    if _has_glowing_right_circle(f_tr) or has_modal_confirm_circle(f_tr):
+                        drag_accepted = True
+                        break
+                    post_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(f_tr, [0.06, 0.77, 0.94, 0.95])])
+                    post_ids = {int(c["card_id"]) for c in post_cards}
+                    if target_cid not in post_ids:
+                        drag_accepted = True
+                        break
+                    post_hdr = re.sub(
+                        r"[^a-z]",
+                        "",
+                        " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_tr, [0.16, 0.16, 0.84, 0.34])),
+                    )
+                    if not any(k in post_hdr for k in ("breaktrap", "dragcardtotarget", "quagmire", "beartrap")):
+                        drag_accepted = True
+                        break
+                if not drag_accepted:
+                    print(
+                        f"[vs_ai] Quagmire drag of #{target_cid} ({prop['target_card_name']}) was NOT accepted by Steam after 3 attempts -> pausing without desyncing shadow!",
+                        flush=True,
+                    )
+                    break
                 _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
                 steps += 1
                 waits = 0
-                time.sleep(0.85)
-                f_tr = _capture_raw(hud_url)
                 if f_tr is not None and (_has_glowing_right_circle(f_tr) or has_modal_confirm_circle(f_tr)):
                     mx, my = find_modal_confirm_xy(f_tr)
                     print(f"[vs_ai] Rolling Quagmire escape die -> ({mx:.3f}, {my:.3f})", flush=True)

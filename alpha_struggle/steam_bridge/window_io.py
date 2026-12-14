@@ -663,9 +663,22 @@ class SafeActuator:
         if not self.dry_run:
             import pyautogui
 
-            focus_window(rect)
-            pyautogui.moveTo(sx0, sy0, duration=0.12)
-            pyautogui.dragTo(sx1, sy1, duration=duration, button="left")
+            if (platform.system() == "Darwin" and rect.pid) or (platform.system() == "Windows" and rect.hwnd):
+                if not focus_window(rect):
+                    event["aborted"] = "target_window_not_focused"
+                    return event
+            pyautogui.moveTo(sx0, sy0, duration=0.10)
+            if platform.system() == "Darwin":
+                # Unity/Playdek on macOS needs a brief mouseDown hold (~80ms) before dragging so
+                # IBeginDragHandler latches onto cards (Quagmire/Bear Trap) and ScrollRects, plus a
+                # brief hover before mouseUp so IDropHandler registers the drop target cleanly.
+                pyautogui.mouseDown(x=sx0, y=sy0, button="left", _pause=False)
+                time.sleep(0.08)
+                pyautogui.dragTo(sx1, sy1, duration=duration, button="left", mouseDownUp=False)
+                time.sleep(0.08)
+                pyautogui.mouseUp(x=sx1, y=sy1, button="left", _pause=False)
+            else:
+                pyautogui.dragTo(sx1, sy1, duration=duration, button="left")
             if self.click_delay > 0:
                 time.sleep(self.click_delay)
         return event
