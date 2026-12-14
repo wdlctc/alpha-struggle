@@ -1549,6 +1549,83 @@ def test_drag_norm_posts_to_hud_api_endpoint_first(monkeypatch):
     assert calls[0][1]["src_nx"] == 0.86 and calls[0][1]["dst_nx"] == 0.14
 
 
+def test_blockade_empty_hand_import_and_pass_sync_advance_cleanly():
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+    from scripts import play_vs_steam_ai as pvs
+
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.step_count = 0
+    bridge.synced_turns = {"US": 2, "USSR": 2}
+    bridge.history = []
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+
+    # 1. Importing an explicit empty US hand on AR6 ACTION_ROUND (after Blockade discards US's last card)
+    # MUST keep us_hand == [] with CONFIRM_DONE / PASS legal (NOT leave 8 fake random cards)!
+    bridge.import_board_state(
+        {
+            "turn": 2,
+            "ar": 6,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": -5,
+            "defcon": 2,
+            "china_card_holder": "US",
+            "china_card_playable": False,
+            "countries": {"7": [4, 1]},
+            "us_hand": [],
+        }
+    )
+    assert bridge.get_hand_ids("US") == []
+    assert [a["ui_intent"] for a in bridge.legal_actions()] == ["confirm_done"]
+
+    # 2. _commit_empty_hand_pass_in_shadow advances a stale AR6 US SELECT_CARD state cleanly into End-of-Turn!
+    bridge.import_board_state(
+        {
+            "turn": 2,
+            "ar": 6,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": -5,
+            "defcon": 2,
+            "china_card_holder": "US",
+            "china_card_playable": False,
+            "countries": {"7": [4, 1]},
+            "us_hand": [34],
+        }
+    )
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/sync_observed_hand"):
+            return bridge.sync_observed_hand(body["side"], body["card_ids"])
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(body["flat_action_id"])}
+        return {"ok": True}
+
+    orig_req = pvs._req
+    pvs._req = _fake_req
+    try:
+        assert pvs._commit_empty_hand_pass_in_shadow("http://fake-engine", bridge.summary()) is True
+    finally:
+        pvs._req = orig_req
+
+    s_after = bridge.summary()
+    assert s_after["decision_player"] != "US"
+    assert s_after["ar"] >= 7 or s_after["turn"] >= 3
+
+
+
 
 
 

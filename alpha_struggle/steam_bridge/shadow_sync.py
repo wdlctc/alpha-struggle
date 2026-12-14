@@ -520,8 +520,12 @@ class ShadowEngineBridge:
         self.history = [{"step": 0, "turn": turn, "ar": ar, "side": "IMPORT", "action_name": f"Imported Steam T{turn} AR{ar}", "vp": int(st.victory_points), "defcon": int(st.defcon)}]
         self.synced_turns = {"US": 0, "USSR": 0}
 
-        if data.get("us_hand"):
-            self.sync_observed_hand("US", [int(c) for c in data["us_hand"] if int(c) != 6])
+        if "us_hand" in data and data["us_hand"] is not None:
+            us_hand_clean = [int(c) for c in data["us_hand"] if int(c) != 6]
+            # Honor an explicit empty US hand (`[]`) during ACTION_ROUND (e.g. AR6/AR7 after Blockade / UN Intervention
+            # discards US's last card, leaving only CONFIRM_DONE / PASS!). Only skip `[]` during HEADLINE (mid-deal).
+            if us_hand_clean or phase_str != "HEADLINE":
+                self.sync_observed_hand("US", us_hand_clean)
         if data.get("ussr_hand"):
             self.sync_observed_hand("USSR", [int(c) for c in data["ussr_hand"] if int(c) != 6], mark_known=bool(data.get("ussr_hand_known", False)))
         else:

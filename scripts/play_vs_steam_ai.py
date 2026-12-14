@@ -1541,7 +1541,9 @@ def _align_shadow_to_us_event(
     if phase == "ACTION_ROUND" and shadow.get("decision_player") == "USSR":
         # Guard: if Steam's top HUD is STILL on US's own active AR (e.g. a leftover Op click from US's own card
         # like Marshall Plan), NEVER misread US's floating card as USSR playing that same card on the next AR!
-        if hud.get("active_side") == "US" or (
+        # Exception: when `ev_cid_hint` is explicitly known (e.g. USSR Blockade #10 prompting US to discard!),
+        # Playdek's top HUD already says "AR6: US Discard...", so do NOT reject on active_side == "US"!
+        if (ev_cid_hint is None and hud.get("active_side") == "US") or (
             hud.get("ar") is not None and int(hud["ar"]) < int(shadow.get("ar", 1))
         ):
             return False
@@ -2039,6 +2041,31 @@ def _handle_unexpected_choice_modal(
     return False
 
 
+def _commit_empty_hand_pass_in_shadow(engine_url: str, shadow: dict[str, Any]) -> bool:
+    """When US has 0 playable cards on AR6/AR7 (e.g. after Blockade/UN Intervention discard) and clicks Pass
+    on Steam, sync empty US hand and commit `CONFIRM_DONE / PASS` in shadow so both advance to End-of-Turn together.
+    """
+    if (
+        shadow.get("decision_player") != "US"
+        or shadow.get("phase") != "ACTION_ROUND"
+        or shadow.get("decision_type") != "SELECT_CARD"
+        or int(shadow.get("resolving_card_id") or 0) != 0
+    ):
+        return False
+    try:
+        if shadow.get("us_hand"):
+            _req(f"{engine_url}/sync_observed_hand", {"side": "US", "card_ids": []})
+        leg = _req(f"{engine_url}/legal_actions").get("actions", [])
+        pass_act = next((a for a in leg if a.get("ui_intent") == "confirm_done"), None)
+        if pass_act is not None:
+            rec = _req(f"{engine_url}/commit_action", {"flat_action_id": pass_act["flat_action_id"]})["record"]
+            print(f"[vs_ai] Synced US empty-hand AR Pass into shadow -> {rec['action_name']}", flush=True)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _is_coup_realign_war_prompt(top_flat: str) -> bool:
     """Unified predicate for Playdek's Select Coup / Realignment / War target prompts."""
     return any(k in top_flat for k in ("selectcoup", "selectrealign", "attemptrealign", "selectwar"))
@@ -2364,6 +2391,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         frame = f_new
                 print(f"[vs_ai] Right-bottom action banner '{opt_hit[0]}' -> clicking {opt_hit[1]}", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": opt_hit[1][0], "ny": opt_hit[1][1], "label": f"Banner {opt_hit[0]}"})
+                if re.sub(r"[^a-z]", "", opt_hit[0].lower()) in ("pass", "endturn"):
+                    _commit_empty_hand_pass_in_shadow(engine_url, shadow)
                 waits = 0
                 time.sleep(0.45)
                 continue
@@ -2881,7 +2910,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     waits = 0
                     continue
             if any(k in top_flat for k in ("discard", "reveal", "returnacard")) and "headline" not in top_flat:
-                if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
+                ev_hint_disc = (
+                    10
+                    if any(k in top_flat for k in ("blockade", "westgermany", "3ops", "3or"))
+                    else None
+                )
+                if _align_shadow_to_us_event(
+                    hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=ev_hint_disc
+                ):
                     waits = 0
                     continue
                 if _resolve_unexpected_discard_prompt(
@@ -3752,6 +3788,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     if pass_hit is not None:
                         print(f"[vs_ai] Empty hand tray -> clicking right-bottom '{pass_items}' at {pass_hit}", flush=True)
                         _req(f"{hud_url}/api/click_norm", {"nx": pass_hit[0], "ny": pass_hit[1], "label": "Empty-Hand Pass"})
+                        _commit_empty_hand_pass_in_shadow(engine_url, shadow)
                         waits = 0
                         time.sleep(1.0)
                         continue
