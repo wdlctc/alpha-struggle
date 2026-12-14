@@ -1379,6 +1379,177 @@ def test_gamelog_popup_spans_survive_stacked_bottom_text_and_keep_adjacent_popup
     assert dual_spans[0][2] < 0.45 and dual_spans[1][2] > 0.55
 
 
+def test_scoring_card_ids_include_sea_scoring_38_and_not_iran_iraq_war_102():
+    from alpha_struggle.steam_bridge.shadow_sync import CARDS_BY_ID
+    from scripts.auto_play_steam import SCORING_CARD_IDS
+
+    assert 38 in SCORING_CARD_IDS  # Southeast Asia Scoring
+    assert 102 not in SCORING_CARD_IDS  # Iran-Iraq War (NOT a scoring card!)
+    assert SCORING_CARD_IDS == {1, 2, 3, 37, 38, 79, 81}
+    for cid in SCORING_CARD_IDS:
+        assert "scoring" in CARDS_BY_ID[cid]["name"].lower()
+        assert int(CARDS_BY_ID[cid]["ops"]) == 0
+
+
+def test_unexpected_discard_respects_blockade_3ops_threshold_and_declines_low_ops(monkeypatch):
+    from scripts import play_vs_steam_ai as pvs
+
+    class _CardObj:
+        def __init__(self, cid: int, name: str, x: float):
+            self._d = {"card_id": cid, "name": name, "click_norm": [x, 0.888], "match_score": 0.99}
+
+        def to_dict(self):
+            return dict(self._d)
+
+    class _FakePerceptor:
+        def detect_hand_cards(self, _f, _roi):
+            # Only 1-Op cards in hand (exact T3 AR6 Blockade scenario: Nasser + Truman Doctrine!)
+            return [_CardObj(15, "Nasser", 0.45), _CardObj(19, "Truman Doctrine", 0.58)]
+
+    dummy_frame = np.zeros((640, 1024, 3), dtype=np.uint8)
+    clicks: list[dict] = []
+    monkeypatch.setattr(pvs, "_req", lambda url, body=None, method="POST": clicks.append(dict(body or {})) or {"ok": True})
+    monkeypatch.setattr(pvs, "ocr_roi", lambda _p, _f, _roi: [("Decline", 0.99, [0.89, 0.72])])
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    assert pvs._effective_us_card_ops(15, ()) == 1
+    assert pvs._effective_us_card_ops(13, ("CONTAINMENT_ACTIVE",)) == 3  # 2-Op + Containment = 3 Ops!
+    assert pvs._effective_us_card_ops(34, ("PURGE_US_ACTIVE",)) == 3  # 4-Op - Red Scare = 3 Ops!
+
+    ok = pvs._resolve_unexpected_discard_prompt(
+        "http://127.0.0.1:8770",
+        _FakePerceptor(),
+        dummy_frame,
+        top_txt="ar6:us discard a card of 3 ops or greater (blockade)",
+        active_effects=(),
+    )
+    assert ok is True
+    assert len(clicks) == 1
+    assert "Decline Discard" in clicks[0]["label"]
+    assert all("Nasser" not in c["label"] and "Truman" not in c["label"] for c in clicks)
+
+
+def test_unexpected_coup_realign_checks_attemptrealign_and_advances_past_rejected_target(monkeypatch):
+    from scripts import play_vs_steam_ai as pvs
+
+    assert pvs._is_coup_realign_war_prompt("ar2usattemptrealignment") is True
+    assert pvs._is_coup_realign_war_prompt("ar2usselectcoupcountry") is True
+    assert pvs._is_coup_realign_war_prompt("ar2usplayyouractionround") is False
+
+    dummy_frame = np.zeros((640, 1024, 3), dtype=np.uint8)
+    countries = {"23": [0.531, 0.370], "24": [0.578, 0.365]}
+    clicked: list[str] = []
+    # First click (#23 Israel) is rejected (banner STILL shows Attempt Realignment!);
+    # Second click (#24 Iraq) is accepted (banner switches to Play Your Action Round)!
+    ocr_seq = iter(
+        [
+            [("Select Country to Attempt Realignment", 0.99, [0.5, 0.1])],
+            [("Play Your Action Round", 0.99, [0.5, 0.1])],
+        ]
+    )
+    monkeypatch.setattr(pvs, "detect_camera_dy", lambda _f: 0.0)
+    monkeypatch.setattr(pvs, "find_glowing_countries", lambda _f, _c: [23, 24])
+    monkeypatch.setattr(pvs, "_req", lambda url, body=None, method="POST": clicked.append((body or {}).get("label", "")) or {"ok": True})
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: dummy_frame)
+    monkeypatch.setattr(pvs, "ocr_roi", lambda *a, **kw: next(ocr_seq))
+    monkeypatch.setattr(pvs, "_has_glowing_right_circle", lambda _f: False)
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda _f: False)
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    ok = pvs._resolve_unexpected_coup_or_realign(
+        "http://127.0.0.1:8770",
+        perceptor=None,
+        countries=countries,
+        initial_frame=dummy_frame,
+        top_flat="ar2usattemptrealignment",
+        cur_defcon=2,
+    )
+    assert ok is True
+    assert len(clicked) == 2
+    assert "Israel" in clicked[0] and "Iraq" in clicked[1]
+
+
+def test_abm_treaty_ussr_defcon2_battleground_coup_syncs_event_first():
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+    from scripts import play_vs_steam_ai as pvs
+
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.step_count = 0
+    bridge.synced_turns = {"US": 5, "USSR": 5}
+    bridge.history = []
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+
+    bridge.import_board_state(
+        {
+            "turn": 5,
+            "ar": 4,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "vp": -5,
+            "defcon": 2,
+            "countries": {"70": [3, 1]},  # Panama (battleground) with US influence
+            "us_hand": [37, 62, 71, 80],
+        }
+    )
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(body["side"], body["card_id"])
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(body["flat_action_id"])}
+        if url.endswith("/commit_die_roll"):
+            return {"record": bridge.commit_die_roll(body["roller_die"], body.get("opp_die", 1))}
+        return {"ok": True}
+
+    orig_req = pvs._req
+    pvs._req = _fake_req
+    try:
+        ok = pvs._sync_ussr_from_gamelog_lines(
+            "http://fake-engine",
+            ["COUP ATTEMPT IN PANAMA", "ABM TREATY"],
+            bridge.summary(),
+            modal_card_id=57,
+            modal_mode="coup",
+            modal_country_id=70,
+            modal_die=1,
+        )
+    finally:
+        pvs._req = orig_req
+
+    assert ok is True
+    s = bridge.summary()
+    # ABM Treaty Event improved DEFCON 2->3, then Coup Panama degraded 3->2 (NOT DEFCON 1 game over!)
+    assert s["is_terminal"] is False
+    assert s["defcon"] == 2
+    assert s["decision_player"] == "US"
+
+
+def test_drag_norm_posts_to_hud_api_endpoint_first(monkeypatch):
+    from scripts import play_vs_steam_ai as pvs
+
+    calls: list[tuple[str, dict]] = []
+    monkeypatch.setattr(pvs, "_req", lambda url, body=None, method="POST": calls.append((url, dict(body or {}))) or {"ok": True})
+    assert pvs._drag_norm("http://127.0.0.1:8770", 0.86, 0.972, 0.14, 0.972, label="Scroll", duration=0.35) is True
+    assert len(calls) == 1
+    assert calls[0][0] == "http://127.0.0.1:8770/api/drag_norm"
+    assert calls[0][1]["src_nx"] == 0.86 and calls[0][1]["dst_nx"] == 0.14
+
+
+
 
 
 

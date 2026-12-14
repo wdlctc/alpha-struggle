@@ -475,6 +475,33 @@ def import_live_steam_state(
     phase = override_phase or ("HEADLINE" if is_hl else "ACTION_ROUND")
     player = override_player or (hud.get("active_side") or "US")
 
+    # Guard 1: If a modal / Turn Summary / card preview covered the board during import,
+    # NEVER wipe a healthy 20-50 country shadow board down to 0/1/12 countries!
+    prev_pop = sum(1 for u, r in existing_board.values() if u > 0 or r > 0)
+    cur_pop = sum(1 for u, r in board.values() if u > 0 or r > 0)
+    if prev_pop >= 10 and cur_pop < max(6, prev_pop // 2):
+        print(
+            f"[import_steam] Board scan appears occluded by modal ({cur_pop} < {prev_pop} populated) -> preserving existing shadow board!",
+            flush=True,
+        )
+        board = dict(existing_board)
+
+    # Guard 2: During HEADLINE, never import a 1-card mid-deal snapshot (which causes shadow to
+    # think US ran out of cards after AR1 and hallucinate jumping ahead to the next Turn!).
+    if phase == "HEADLINE" and len(us_hand) < 6:
+        for _deal_retry in range(4):
+            time.sleep(0.55)
+            f_deal = _capture_raw(hud_url)
+            if f_deal is None:
+                break
+            rc_d = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(f_deal, [0.06, 0.77, 0.94, 0.95])])
+            uh_d = [int(c["card_id"]) for c in rc_d if int(c["card_id"]) != 6]
+            if len(uh_d) > len(us_hand):
+                clean_cards = rc_d
+                us_hand = uh_d
+            if len(us_hand) >= 6:
+                break
+
     # Summarize non-zero countries
     populated = [(cid, COUNTRIES_BY_ID[cid]["name"], uv, rv) for cid, (uv, rv) in sorted(board.items()) if uv > 0 or rv > 0]
     print(

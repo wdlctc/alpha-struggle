@@ -166,7 +166,7 @@ def _has_right_action_menu(frame: np.ndarray) -> bool:
     return float((hsv[:, :, 1] > 95).mean()) > 0.18 or float((hsv[:, :, 2] < 120).mean()) > 0.45
 
 
-SCORING_CARD_IDS = {1, 2, 3, 37, 79, 81, 102}  # Asia, Europe, ME, CA, SA, Africa, SEA Scoring
+SCORING_CARD_IDS = {1, 2, 3, 37, 38, 79, 81}  # Asia, Europe, ME, CA, SEA (#38), Africa, SA Scoring
 
 
 def _dedup_cards(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:

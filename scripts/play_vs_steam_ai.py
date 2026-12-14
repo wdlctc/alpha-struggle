@@ -586,11 +586,28 @@ def _sync_ussr_from_gamelog_lines(
         if dt in ("SELECT_PLAY_MODE", "SELECT_OP_MODE"):
             # For UN Intervention (#32) played as Event + paired Ops card, SELECT_PLAY_MODE must choose EVENT first,
             # while the subsequent SELECT_OP_MODE (for the paired card's Ops) chooses `mode` (influence/coup/realign)!
+            # Likewise for ABM Treaty (#57) played at DEFCON <= 2 to coup a battleground: USSR MUST have played
+            # ABM Treaty as EVENT (+1 DEFCON -> 3, then 4 Ops coup) rather than pure OPS_COUP (which would be DEFCON 1 suicide!).
             cur_mode = mode
+            pend_cid = int(summary.get("pending_op_card_id", 0))
             if (
                 dt == "SELECT_PLAY_MODE"
-                and int(summary.get("pending_op_card_id", 0)) == 32
-                and ("event:" in low_ns or "unintervention" in low_ns and "plays" in low_ns)
+                and pend_cid == 32
+                and ("event:" in low_ns or ("unintervention" in low_ns and "plays" in low_ns))
+            ):
+                cur_mode = "event"
+            elif (
+                dt == "SELECT_PLAY_MODE"
+                and pend_cid == 57
+                and cur_mode == "coup"
+                and (
+                    "event:" in low_ns
+                    or (
+                        int(summary.get("defcon", 5)) <= 2
+                        and modal_country_id is not None
+                        and bool(COUNTRIES_BY_ID.get(int(modal_country_id), {}).get("battleground"))
+                    )
+                )
             ):
                 cur_mode = "event"
             wanted = sem_prefs.get(cur_mode, ("play_mode_event",))
@@ -808,6 +825,56 @@ def _gamelog_popup_matches_target(page_lines: list[str], turn: int, ar: int) -> 
     return "headline" in body_flat or "adlinephase" in body_flat or "event" in body_flat
 
 
+def _drag_norm(
+    hud_url: str,
+    src_nx: float,
+    src_ny: float,
+    dst_nx: float,
+    dst_ny: float,
+    *,
+    label: str = "drag",
+    duration: float = 0.30,
+) -> bool:
+    """Perform a normalized mouse drag via :8770 `/api/drag_norm` (inheriting daemon OS permissions).
+
+    Falls back to local `SafeActuator.drag_norm` only if `/api/drag_norm` is unavailable (e.g. older daemon).
+    """
+    try:
+        res = _req(
+            f"{hud_url}/api/drag_norm",
+            {
+                "src_nx": float(src_nx),
+                "src_ny": float(src_ny),
+                "dst_nx": float(dst_nx),
+                "dst_ny": float(dst_ny),
+                "label": label,
+                "duration": float(duration),
+            },
+        )
+        if isinstance(res, dict) and res.get("ok"):
+            return True
+    except Exception:
+        pass
+    try:
+        from alpha_struggle.steam_bridge.window_io import SafeActuator, find_twilight_window
+
+        win = find_twilight_window()
+        if win is not None:
+            SafeActuator(dry_run=False).drag_norm(
+                win,
+                float(src_nx),
+                float(src_ny),
+                float(dst_nx),
+                float(dst_ny),
+                label=label,
+                duration=float(duration),
+            )
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _right_menu_ocr_ready(right_items: list[tuple[str, float, list[float]]]) -> bool:
     """Return True iff Playdek's right-hand card action menu buttons are actually present in OCR.
 
@@ -1014,19 +1081,10 @@ def _read_latest_ussr_gamelog(
                 unchanged_drags = 0
             if log_tabs and unchanged_drags < 2:
                 last_rightmost_sig = cur_rightmost
-                try:
-                    from alpha_struggle.steam_bridge.window_io import SafeActuator, find_twilight_window
-
-                    win_gl = find_twilight_window()
-                    if win_gl is not None:
-                        print(f"[vs_ai] Scrolling bottom Game Log bar right (attempt {attempt + 1}) -> drag (0.86->0.14, 0.972)", flush=True)
-                        SafeActuator(dry_run=False).drag_norm(
-                            win_gl, 0.86, 0.972, 0.14, 0.972, label="Scroll Game Log Far Right", duration=0.35
-                        )
-                        time.sleep(0.42)
-                        continue
-                except Exception:
-                    pass
+                print(f"[vs_ai] Scrolling bottom Game Log bar right (attempt {attempt + 1}) -> drag (0.86->0.14, 0.972)", flush=True)
+                if _drag_norm(hud_url, 0.86, 0.972, 0.14, 0.972, label="Scroll Game Log Far Right", duration=0.35):
+                    time.sleep(0.42)
+                    continue
             else:
                 # Already at far right edge of Game Log bar -> no point scrolling further
                 break
@@ -1100,35 +1158,31 @@ def _read_latest_ussr_gamelog(
                     )
                     if needs_scroll:
                         try:
-                            from alpha_struggle.steam_bridge.window_io import SafeActuator, find_twilight_window
-
-                            win_pop = find_twilight_window()
-                            if win_pop is not None:
-                                act_pop = SafeActuator(dry_run=False)
-                                prev_merged_len = len(page0_lines)
-                                for _scr_i in range(3):
-                                    act_pop.drag_norm(
-                                        win_pop,
-                                        popup_cx,
-                                        0.92,
-                                        popup_cx,
-                                        0.76,
-                                        label=f"Scroll Game Log Popup Down #{_scr_i + 1}",
-                                        duration=0.28,
-                                    )
-                                    time.sleep(0.32)
-                                    f_scr = _capture_raw(hud_url)
-                                    if f_scr is None:
-                                        break
-                                    f_last_open = f_scr
-                                    pg_lines, _ = _read_popup_page(f_scr, x0, x1)
-                                    if not pg_lines:
-                                        break
-                                    pages.append(pg_lines)
-                                    merged_now = _merge_scrolled_gamelog_pages(pages)
-                                    if len(merged_now) <= prev_merged_len:
-                                        break
-                                    prev_merged_len = len(merged_now)
+                            prev_merged_len = len(page0_lines)
+                            for _scr_i in range(3):
+                                if not _drag_norm(
+                                    hud_url,
+                                    popup_cx,
+                                    0.92,
+                                    popup_cx,
+                                    0.76,
+                                    label=f"Scroll Game Log Popup Down #{_scr_i + 1}",
+                                    duration=0.28,
+                                ):
+                                    break
+                                time.sleep(0.32)
+                                f_scr = _capture_raw(hud_url)
+                                if f_scr is None:
+                                    break
+                                f_last_open = f_scr
+                                pg_lines, _ = _read_popup_page(f_scr, x0, x1)
+                                if not pg_lines:
+                                    break
+                                pages.append(pg_lines)
+                                merged_now = _merge_scrolled_gamelog_pages(pages)
+                                if len(merged_now) <= prev_merged_len:
+                                    break
+                                prev_merged_len = len(merged_now)
                         except Exception:
                             pass
                     lines = _merge_scrolled_gamelog_pages(pages)
@@ -1651,12 +1705,6 @@ def _pan_map_for_country(hud_url: str, ny: float, cam_dy: float) -> tuple[float,
     if 0.112 <= ny + cam_dy <= 0.758:
         return cam_dy, None
     try:
-        from alpha_struggle.steam_bridge.window_io import SafeActuator, find_twilight_window
-
-        win = find_twilight_window()
-        if win is None:
-            return cam_dy, None
-        act = SafeActuator(dry_run=False)
         cur_dy = cam_dy
         pan_dir: str | None = None
         for _drag_i in range(2):
@@ -1668,7 +1716,7 @@ def _pan_map_for_country(hud_url: str, ny: float, cam_dy: float) -> tuple[float,
                     f"[vs_ai] Country y={ny_adj:.3f} (ny={ny:.3f}, dy={cur_dy:+.3f}) clipped under top HUD -> panning map DOWN",
                     flush=True,
                 )
-                act.drag_norm(win, 0.30, 0.28, 0.30, 0.66, label="Pan Map Down (Top/Europe)", duration=0.35)
+                _drag_norm(hud_url, 0.30, 0.28, 0.30, 0.66, label="Pan Map Down (Top/Europe)", duration=0.35)
                 pan_dir = "down"
                 fallback_dy = 0.1031
             else:
@@ -1676,7 +1724,7 @@ def _pan_map_for_country(hud_url: str, ny: float, cam_dy: float) -> tuple[float,
                     f"[vs_ai] Country y={ny_adj:.3f} (ny={ny:.3f}, dy={cur_dy:+.3f}) clipped under hand tray -> panning map UP",
                     flush=True,
                 )
-                act.drag_norm(win, 0.30, 0.66, 0.30, 0.28, label="Pan Map Up (South)", duration=0.35)
+                _drag_norm(hud_url, 0.30, 0.66, 0.30, 0.28, label="Pan Map Up (South)", duration=0.35)
                 pan_dir = "up"
                 fallback_dy = -0.0828
             time.sleep(0.40)
@@ -1701,12 +1749,6 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> None:
     if pan_dir is None:
         return
     try:
-        from alpha_struggle.steam_bridge.window_io import SafeActuator, find_twilight_window
-
-        win = find_twilight_window()
-        if win is None:
-            return
-        act = SafeActuator(dry_run=False)
         print(f"[vs_ai] Restoring map camera back to default center (from {'Nordics' if pan_dir == 'down' else 'South'})", flush=True)
         prev_dy: float | None = None
         gain = 0.58
@@ -1731,7 +1773,7 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> None:
                 # Currently panned up (-dy, South visible) -> drag DOWN to increase dy back to 0
                 y0 = 0.36
                 y1 = min(0.58, y0 + mag)
-            act.drag_norm(win, 0.30, y0, 0.30, y1, label=f"Restore Map Center #{attempt+1}", duration=0.42)
+            _drag_norm(hud_url, 0.30, y0, 0.30, y1, label=f"Restore Map Center #{attempt+1}", duration=0.42)
             time.sleep(0.38)
         f_end = _capture_raw(hud_url)
         if f_end is not None:
@@ -1841,36 +1883,94 @@ def _resolve_unexpected_map_prompt(
     return clicked_any
 
 
-def _resolve_unexpected_discard_prompt(hud_url: str, perceptor: ScreenPerceptor, frame: np.ndarray) -> bool:
-    """Handle an unexpected US discard prompt (e.g. Blockade / Bear Trap / Quagmire) by picking a safe non-scoring card."""
-    # Check if there's an explicit Decline / Forfeit / Continue button on the right first only if no cards to discard
+def _effective_us_card_ops(card_id: int, active_effects: list[str] | tuple[str, ...] = ()) -> int:
+    """Compute US effective Ops for a card under Containment (+1) / Red Scare (-1)."""
+    base_ops = int(CARDS_BY_ID.get(int(card_id), {}).get("ops", 0))
+    if base_ops <= 0:
+        return 0
+    eff_set = {str(e).upper() for e in (active_effects or ())}
+    delta = 0
+    if any("CONTAINMENT" in e for e in eff_set):
+        delta += 1
+    if any(("PURGE_US" in e or "RED_SCARE_US" in e) for e in eff_set):
+        delta -= 1
+    return max(1, min(4, base_ops + delta))
+
+
+def _resolve_unexpected_discard_prompt(
+    hud_url: str,
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+    *,
+    top_txt: str = "",
+    active_effects: list[str] | tuple[str, ...] = (),
+    engine_url: str | None = None,
+) -> bool:
+    """Handle an unexpected US discard prompt (e.g. Blockade / Bear Trap / Quagmire).
+
+    Strictly respects effective-Ops thresholds (Blockade >= 3 Ops, Quagmire/Bear Trap >= 2 Ops):
+    when US holds NO qualifying card, declines/skips immediately instead of clicking unclickable 1-Op cards!
+    """
+    top_low = top_txt.lower()
+    top_flat = re.sub(r"[^a-z0-9]", "", top_low)
+    min_ops = 1
+    if any(k in top_flat for k in ("quagmire", "beartrap", "2ops", "2or")) or " 2 " in f" {top_low} ":
+        min_ops = 2
+    elif any(k in top_flat for k in ("blockade", "westgermany", "3ops", "3or")) or " 3 " in f" {top_low} ":
+        min_ops = 3
+    elif "discard" in top_flat and not any(k in top_flat for k in ("asknot", "tehran", "fiveyear", "terrorism", "reveal")):
+        # Unrecognized standalone discard prompt (typically Blockade when top banner truncated to "Discard a card...")
+        min_ops = 3
+
     raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.81, 0.94, 0.95])]
-    clean_cards = [c for c in _dedup_cards(raw_cards) if int(c["card_id"]) not in SCORING_CARD_IDS and int(c["card_id"]) != 6]
+    clean_cards = [
+        c
+        for c in _dedup_cards(raw_cards)
+        if int(c["card_id"]) not in SCORING_CARD_IDS
+        and int(c["card_id"]) != 6
+        and _effective_us_card_ops(int(c["card_id"]), active_effects) >= min_ops
+    ]
     if not clean_cards:
-        # Click Decline / Continue / Glowing circle if no discardable card is available
+        # No card meets the effective-Ops threshold (e.g. Blockade with only 1-2 Op cards) ->
+        # NEVER click unclickable low-Op cards! Click Decline / Pass / Cancel / Continue / Glowing circle!
         btn_items = ocr_roi(perceptor, frame, [0.66, 0.22, 0.99, 0.78])
-        hit = next((cxy for t, _, cxy in btn_items if any(k in t.lower() for k in ("decline", "skip", "continue", "done", "cancel", "no"))), None)
+        hit = next(
+            (
+                (t, cxy)
+                for t, _, cxy in btn_items
+                if any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("decline", "skip", "pass", "continue", "done", "cancel", "donot", "forfeit", "remove"))
+            ),
+            None,
+        )
         if hit is not None:
-            _req(f"{hud_url}/api/click_norm", {"nx": hit[0], "ny": hit[1], "label": "Decline Discard"})
+            print(f"[vs_ai] Unexpected discard prompt (min_ops={min_ops}, no qualifying card) -> clicking '{hit[0]}' {hit[1]}", flush=True)
+            _req(f"{hud_url}/api/click_norm", {"nx": hit[1][0], "ny": hit[1][1], "label": f"Decline Discard ({hit[0]})"})
             time.sleep(0.85)
             return True
-        if _has_glowing_right_circle(frame):
-            _req(f"{hud_url}/api/click_norm", {"nx": 0.960, "ny": 0.420, "label": "Decline Discard Circle"})
+        if _has_colored_continue_btn(frame):
+            print(f"[vs_ai] Unexpected discard prompt (min_ops={min_ops}, no qualifying card) -> Banner Continue [0.936, 0.727]", flush=True)
+            _req(f"{hud_url}/api/click_norm", {"nx": 0.936, "ny": 0.7266, "label": "Decline Discard Banner"})
+            time.sleep(0.85)
+            return True
+        if _has_glowing_right_circle(frame) or has_modal_confirm_circle(frame):
+            mx, my = find_modal_confirm_xy(frame)
+            print(f"[vs_ai] Unexpected discard prompt (min_ops={min_ops}, no qualifying card) -> confirm circle ({mx:.3f}, {my:.3f})", flush=True)
+            _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Decline Discard Circle"})
             time.sleep(0.85)
             return True
         return False
 
-    # Prefer discarding a 3+ Ops USSR/Neutral card (satisfies Blockade/Quagmire/Bear Trap), else first non-scoring card
+    # Prefer discarding the lowest qualifying Ops USSR/Neutral card (saves 4-Op US cards while satisfying Blockade/Trap)
     def _discard_rank(c: dict[str, Any]) -> tuple[int, int]:
-        meta = CARDS_BY_ID.get(int(c["card_id"]), {})
-        ops = int(meta.get("ops", 1))
-        side_str = str(meta.get("side", "NEUTRAL")).upper()
+        cid_c = int(c["card_id"])
+        eff = _effective_us_card_ops(cid_c, active_effects)
+        side_str = str(CARDS_BY_ID.get(cid_c, {}).get("side", "NEUTRAL")).upper()
         is_ussr = 1 if side_str == "USSR" else 0
-        return (1 if ops >= 3 else 0, is_ussr)
+        return (is_ussr, -eff)
 
     chosen = max(clean_cards, key=_discard_rank)
     cx, cy = float(chosen["click_norm"][0]), min(float(chosen["click_norm"][1]), 0.888)
-    print(f"[vs_ai] Unexpected discard prompt -> discarding #{chosen['card_id']} ({chosen['name']})", flush=True)
+    print(f"[vs_ai] Unexpected discard prompt (min_ops={min_ops}) -> discarding #{chosen['card_id']} ({chosen['name']})", flush=True)
     _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": f"Discard {chosen['name']}"})
     time.sleep(0.55)
     f_after = _capture_raw(hud_url)
@@ -1883,6 +1983,17 @@ def _resolve_unexpected_discard_prompt(hud_url: str, perceptor: ScreenPerceptor,
         elif _has_glowing_right_circle(f_after):
             _req(f"{hud_url}/api/click_norm", {"nx": 0.960, "ny": 0.420, "label": "Confirm Discard Circle"})
             time.sleep(0.85)
+    # Sync remaining US hand into shadow so shadow doesn't later try to play the discarded card!
+    if engine_url:
+        try:
+            f_post = _capture_raw(hud_url)
+            if f_post is not None:
+                rem_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(f_post, [0.06, 0.77, 0.94, 0.95])])
+                rem_ids = [int(c["card_id"]) for c in rem_cards if int(c["card_id"]) != 6]
+                if int(chosen["card_id"]) not in rem_ids:
+                    _req(f"{engine_url}/sync_observed_hand", {"side": "US", "card_ids": rem_ids})
+        except Exception:
+            pass
     return True
 
 
@@ -1928,6 +2039,11 @@ def _handle_unexpected_choice_modal(
     return False
 
 
+def _is_coup_realign_war_prompt(top_flat: str) -> bool:
+    """Unified predicate for Playdek's Select Coup / Realignment / War target prompts."""
+    return any(k in top_flat for k in ("selectcoup", "selectrealign", "attemptrealign", "selectwar"))
+
+
 def _resolve_unexpected_coup_or_realign(
     hud_url: str,
     perceptor: ScreenPerceptor,
@@ -1955,7 +2071,7 @@ def _resolve_unexpected_coup_or_realign(
         stab2_other = [cid for cid, meta in COUNTRIES_BY_ID.items() if int(meta.get("stability", 9)) <= 2]
         seen_w: set[int] = set()
         cands: list[int] = []
-        for cid in war_priority + stab2_glow + stab2_bgs + stab2_other + glow:
+        for cid in stab2_glow + war_priority + stab2_bgs + stab2_other:
             if cid not in seen_w:
                 seen_w.add(cid)
                 cands.append(cid)
@@ -1986,7 +2102,7 @@ def _resolve_unexpected_coup_or_realign(
             if cid not in seen_c:
                 seen_c.add(cid)
                 cands.append(cid)
-        max_tries = 10
+        max_tries = 12
     for cid in cands[:max_tries]:
         xy = countries.get(str(cid))
         if not xy:
@@ -2001,7 +2117,7 @@ def _resolve_unexpected_coup_or_realign(
             return True
         t2 = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f2, [0.24, 0.06, 0.76, 0.13]))
         t2f = re.sub(r"[^a-z]", "", t2)
-        if "selectcoup" not in t2f and "selectrealign" not in t2f and "selectwar" not in t2f:
+        if not _is_coup_realign_war_prompt(t2f):
             # Target accepted! If Roll Die preview appeared, roll and dismiss cleanly
             if _has_glowing_right_circle(f2) or has_modal_confirm_circle(f2):
                 mx, my = find_modal_confirm_xy(f2)
@@ -2014,6 +2130,11 @@ def _resolve_unexpected_coup_or_realign(
                     _req(f"{hud_url}/api/click_norm", {"nx": mx3, "ny": my3, "label": "Dismiss Healed Coup/Realign/War"})
                     time.sleep(0.8)
             return True
+    # All candidates rejected -> back out via Undo/Cancel/Done if available instead of spinning forever on candidate #0
+    if _has_colored_continue_btn(frame):
+        _req(f"{hud_url}/api/click_norm", {"nx": 0.936, "ny": 0.7266, "label": "Finish Healed Coup/Realign/War"})
+        time.sleep(0.7)
+        return True
     return False
 
 
@@ -2356,7 +2477,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         commit_streak = 0
 
         # Self-heal if Steam is prompting 'Select Coup / Realignment / War Country' while shadow is not on US POINT_NODE
-        if any(k in top_flat for k in ("selectcoup", "selectrealign", "attemptrealign", "selectwar")) and (
+        if _is_coup_realign_war_prompt(top_flat) and (
             shadow["decision_player"] != "US" or shadow["decision_type"] != "POINT_NODE" or shadow.get("waiting_for_die") is not None
         ):
             if "selectwar" in top_flat and shadow["decision_player"] == "USSR":
@@ -2763,7 +2884,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
                     waits = 0
                     continue
-                if _resolve_unexpected_discard_prompt(hud_url, perceptor, frame):
+                if _resolve_unexpected_discard_prompt(
+                    hud_url,
+                    perceptor,
+                    frame,
+                    top_txt=top_txt,
+                    active_effects=shadow.get("active_effects") or (),
+                    engine_url=engine_url,
+                ):
                     waits = 0
                     continue
             # If a blue "Headline <Card>" confirm button is already visible on the right (e.g. after Headline-vs-AR offset), click it!
@@ -3116,7 +3244,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         for cid_c, pair_c in live_board.items()
                         if existing_board.get(cid_c, (0, 0)) != pair_c
                     )
-                    if prev_pop >= 12 and (pop_cnt < prev_pop - 3 or changed_est >= 10):
+                    is_board_recovery = prev_pop < 25 and pop_cnt >= prev_pop + 10
+                    if prev_pop >= 12 and not is_board_recovery and (pop_cnt < prev_pop - 3 or changed_est >= 10):
                         print(
                             f"[vs_ai] Pre-AR{ar_board_key[1]} board alignment rejected suspicious mass diff "
                             f"(changed={changed_est}, pop={prev_pop}->{pop_cnt}) — skipping to protect shadow board!",
@@ -3207,7 +3336,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             # If a zoomed card preview is open (e.g. clicking a Headline card right before Playdek finished
             # entering Headline popped it out of the hand tray into center preview!), close it first so
             # the card returns to the hand tray before scanning!
-            if has_center_card_preview(frame):
+            if has_center_card_preview(frame) and rcid != 108:
                 print("[vs_ai] Closing zoomed card preview before scanning US hand -> (0.500, 0.450)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Hand Scan"})
                 time.sleep(0.30)
@@ -3434,7 +3563,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     waits = 0
                     continue
             if rcid == 0 and "discard" in top_txt:
-                if _resolve_unexpected_discard_prompt(hud_url, perceptor, frame):
+                if _resolve_unexpected_discard_prompt(
+                    hud_url,
+                    perceptor,
+                    frame,
+                    top_txt=top_txt,
+                    active_effects=shadow.get("active_effects") or (),
+                    engine_url=engine_url,
+                ):
                     waits = 0
                     continue
             is_trap_modal = False
@@ -3499,7 +3635,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             # If a zoomed card preview is open (e.g. clicking a Headline card right before Playdek finished
             # entering Headline popped it out of the hand tray into center preview!), close it first so
             # the card returns to the hand tray before scanning!
-            if has_center_card_preview(frame) and not is_trap_modal:
+            if has_center_card_preview(frame) and not is_trap_modal and rcid != 108:
                 print("[vs_ai] Closing zoomed card preview before scanning US hand -> (0.500, 0.450)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Hand Scan"})
                 time.sleep(0.45)
@@ -3563,13 +3699,35 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 except Exception:
                     pass
                 min_resync_cards = 6 if prop.get("phase") == "HEADLINE" else max(1, (live_us_cnt if live_us_cnt is not None else cur_shadow_hand_len - 1))
-                if rcid == 0 and len(visible_ids) >= min_resync_cards and waits == 0:
+                # If Steam has ALREADY advanced to a newer Turn or HEADLINE (e.g. after empty-hand Pass on AR6!)
+                # while shadow is still stuck on the old turn's ACTION_ROUND, import live Steam state cleanly!
+                live_turn_miss = int(hud.get("turn") or 0)
+                steam_advanced_past_shadow = (
+                    rcid == 0
+                    and prop.get("phase") == "ACTION_ROUND"
+                    and len(visible_ids) >= 6
+                    and (live_turn_miss > turn or bool(hud.get("is_headline")))
+                )
+                if steam_advanced_past_shadow:
+                    print(
+                        f"[vs_ai] US Card #{target_cid} missing & Steam already at T{live_turn_miss} "
+                        f"{'HEADLINE' if hud.get('is_headline') else 'AR'} (shadow T{turn} AR) -> re-syncing live state!",
+                        flush=True,
+                    )
+                    try:
+                        import_live_steam_state(hud_url, engine_url)
+                    except Exception as exc:
+                        print(f"[vs_ai] Turn-advance re-sync failed ({exc})", flush=True)
+                    waits = 0
+                    time.sleep(0.35)
+                    continue
+                if rcid == 0 and len(visible_ids) >= min_resync_cards and waits <= 3:
                     print(
                         f"[vs_ai] US Card #{target_cid} ({prop['target_card_name']}) missing from screen -> auto-resyncing hand ({len(visible_ids)} cards, live_cnt={live_us_cnt})!",
                         flush=True,
                     )
                     _req(f"{engine_url}/sync_observed_hand", {"side": "US", "card_ids": visible_ids})
-                    waits += 1
+                    waits = 4
                     time.sleep(0.3)
                     continue
                 if rcid == 0 and len(visible_ids) < min_resync_cards and waits < 3:
@@ -3607,13 +3765,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             cx, cy = float(hit["click_norm"][0]), min(float(hit["click_norm"][1]), 0.888)
             print(f"[vs_ai] [US T{turn} AR{prop['ar']}] {prop['action_name']} -> ({cx:.3f},{cy:.3f}) | US win {prop['us_win_prob']*100:.1f}%", flush=True)
             if is_trap_modal and target_cid not in SCORING_CARD_IDS:
-                from alpha_struggle.steam_bridge.window_io import SafeActuator, find_twilight_window
-
-                win_t = find_twilight_window()
-                if win_t is not None:
-                    print(f"[vs_ai] Dragging #{target_cid} ({prop['target_card_name']}) into Quagmire target box (0.500, 0.468)", flush=True)
-                    SafeActuator(dry_run=False).drag_norm(win_t, cx, cy, 0.500, 0.468, label=f"Quagmire Drag {prop['target_card_name']}", duration=0.45)
-                else:
+                print(f"[vs_ai] Dragging #{target_cid} ({prop['target_card_name']}) into Quagmire target box (0.500, 0.468)", flush=True)
+                if not _drag_norm(hud_url, cx, cy, 0.500, 0.468, label=f"Quagmire Drag {prop['target_card_name']}", duration=0.45):
                     _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": prop["target_card_name"]})
                 _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
                 steps += 1
@@ -3669,12 +3822,20 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         hl_confirmed = True
                         break
                     if _match_right_button(hl_right, "play_mode_ops_influence") is not None or _match_right_button(hl_right, "play_mode_event") is not None:
-                        # Steam is ALREADY in ACTION_ROUND (not Headline) -> cancel card popup and re-sync live state!
+                        # Steam is ALREADY in ACTION_ROUND (not Headline) -> cancel card popup cleanly and re-sync live AR state!
                         print("[vs_ai] Detected ACTION_ROUND menu during shadow HEADLINE -> cancelling menu & re-syncing live AR state!", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview During Headline Offset"})
+                        time.sleep(0.35)
                         _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": "Cancel AR Menu During Headline"})
                         time.sleep(0.45)
                         try:
-                            import_live_steam_state(hud_url, engine_url, override_phase="ACTION_ROUND", override_player="US")
+                            import_live_steam_state(
+                                hud_url,
+                                engine_url,
+                                override_phase="ACTION_ROUND",
+                                override_player="US",
+                                allow_turn_regression=True,
+                            )
                         except Exception as exc:
                             print(f"[vs_ai] AR re-sync failed ({exc})", flush=True)
                         waits = 0
@@ -3931,7 +4092,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             continue
 
         if intent == "confirm_done":
-            if has_center_card_preview(frame):
+            if has_center_card_preview(frame) and rcid != 108:
                 print("[vs_ai] Closing zoomed card preview before Confirm Done -> (0.500, 0.450)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Confirm Done"})
                 time.sleep(0.50)

@@ -1028,6 +1028,39 @@ def make_handler(ctrl: PassPlayController):
                     ev = ctrl.actuator.click_norm(ctrl.window_rect, nx, ny, label=label, clicks=clicks)
                     ctrl._log(f"API click {label}: ({nx:.3f}, {ny:.3f}) dry_run={ctrl.actuator.dry_run}")
                 self._send_json({"ok": True, "event": ev})
+            elif parsed.path == "/api/drag_norm":
+                data = self._read_json()
+                src_nx = float(data["src_nx"])
+                src_ny = float(data["src_ny"])
+                dst_nx = float(data["dst_nx"])
+                dst_ny = float(data["dst_ny"])
+                label = str(data.get("label", "api_drag"))
+                duration = float(data.get("duration", 0.30))
+                with ctrl.lock:
+                    ctrl.permissions = check_os_permissions()
+                    fresh_rect = find_twilight_window()
+                    if fresh_rect is not None:
+                        ctrl.window_rect = fresh_rect
+                    if ctrl.window_rect is None:
+                        self._send_json({"ok": False, "error": "No Twilight Struggle window found"})
+                        return
+                    if not ctrl.actuator.dry_run and not ctrl.permissions.get("accessibility_ok", True):
+                        msg = "macOS Accessibility permission not granted. Enable it in System Settings -> Privacy & Security -> Accessibility."
+                        ctrl.status_message = msg
+                        ctrl._log(msg)
+                        self._send_json({"ok": False, "error": msg})
+                        return
+                    ev = ctrl.actuator.drag_norm(
+                        ctrl.window_rect,
+                        src_nx,
+                        src_ny,
+                        dst_nx,
+                        dst_ny,
+                        label=label,
+                        duration=duration,
+                    )
+                    ctrl._log(f"API drag {label}: ({src_nx:.3f},{src_ny:.3f})->({dst_nx:.3f},{dst_ny:.3f}) dry_run={ctrl.actuator.dry_run}")
+                self._send_json({"ok": True, "event": ev})
             elif parsed.path == "/api/update_profile":
                 data = self._read_json()
                 with ctrl.lock:
