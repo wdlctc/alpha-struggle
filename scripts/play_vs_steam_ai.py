@@ -2278,8 +2278,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         if any(k in top_flat for k in ("selectuse", "foroperations", "useforevent")) or "select use" in top_txt:
             # First check if the right-side OpMode/PlayMode buttons are ALREADY open (alongside the zoomed card preview)!
             # Never close the card preview if clicking the floating card already opened the OpMode buttons!
-            cur_right_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.76, 0.22, 0.99, 0.65]))
-            _right_menu_ready = any(k in cur_right_txt for k in ("influence", "coup", "realign", "space", "resolve"))
+            cur_right_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.65, 0.22, 0.99, 0.72]))
+            _right_menu_ready = _has_right_action_menu(frame) or any(
+                k in cur_right_txt for k in ("influence", "coup", "realign", "space", "resolve")
+            )
             if not _right_menu_ready and has_center_card_preview(frame):
                 print("[vs_ai] Closing zoomed card preview before 'Select Use' floating card -> (0.500, 0.450)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview For Floating Card"})
@@ -2287,8 +2289,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 f_new = _capture_raw(hud_url)
                 if f_new is not None:
                     frame = f_new
-                    cur_right_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.76, 0.22, 0.99, 0.65]))
-                    _right_menu_ready = any(k in cur_right_txt for k in ("influence", "coup", "realign", "space", "resolve"))
+                    cur_right_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.65, 0.22, 0.99, 0.72]))
+                    _right_menu_ready = _has_right_action_menu(frame) or any(
+                        k in cur_right_txt for k in ("influence", "coup", "realign", "space", "resolve")
+                    )
             # If shadow is still awaiting a resolved opponent event die (e.g. US played Arab-Israeli War #13
             # ResolveEventFirst -> War die already finished on Steam and Steam now prompts 'Select Use' for US Ops!),
             # commit the die so shadow immediately hands off to US SELECT_OP_MODE (model plays the Ops itself!).
@@ -2326,16 +2330,24 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 and shadow["decision_type"] in ("SELECT_PLAY_MODE", "SELECT_OP_MODE", "CHOOSE_TIMING_BRANCH")
             ):
                 if not _right_menu_ready:
-                    # If a Game Log tooltip popup is covering the floating card dock (e.g. from hovering bottom bar),
-                    # click neutral empty ocean (0.12, 0.70) to dismiss the tooltip first!
+                    # Only clear a covering Game Log popup (if genuinely detected) or neutral tooltip on waits == 1;
+                    # never repeatedly click (0.120, 0.700) on every retry!
                     if waits >= 1:
-                        print("[vs_ai] Clearing possible Game Log tooltip covering floating card -> (0.120, 0.700)", flush=True)
-                        _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": "Clear Tooltip"})
-                        time.sleep(0.35)
+                        from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popups
+
+                        open_gl_fc = find_open_gamelog_popups(frame)
+                        if open_gl_fc:
+                            print(f"[vs_ai] Closing Game Log popup near x={open_gl_fc[0]:.2f} covering floating card -> ({open_gl_fc[0]:.2f}, 0.972)", flush=True)
+                            _req(f"{hud_url}/api/click_norm", {"nx": open_gl_fc[0], "ny": 0.972, "label": "Close Game Log For Floating Card"})
+                            time.sleep(0.35)
+                        elif waits == 1 or waits % 4 == 0:
+                            print("[vs_ai] Clearing possible Game Log tooltip covering floating card -> (0.120, 0.700)", flush=True)
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": "Clear Tooltip"})
+                            time.sleep(0.35)
                     print(f"[vs_ai] 'Select Use For Event/Ops Card' -> clicking floating card ({fx:.3f}, {fy:.3f})", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": fx, "ny": fy, "label": "Open Floating Card"})
                     waits += 1
-                    time.sleep(0.55)
+                    time.sleep(0.65)
                     continue
             else:
                 # Last-resort fallback if floating card could not be aligned into shadow
