@@ -69,6 +69,9 @@ train:
   cut_micro_at_macro: true
   practice_ratio: 0.25
   practice_capacity: 512
+  # Official GMT Turn-8 Late War Scenario (15% of self-play envs, 50% mild jitter; Saved-State weights unchanged)
+  late_war_scenario_ratio: 0.15
+  late_war_scenario_jitter: 0.50
   pool_add_every: 40
   pool_max_size: 48
   eval_every: 200

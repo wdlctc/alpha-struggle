@@ -97,6 +97,8 @@ def main() -> None:
     cut_micro_at_macro = bool(train_cfg.get("cut_micro_at_macro", True))
     practice_ratio = float(train_cfg.get("practice_ratio", 0.0))
     practice_capacity = int(train_cfg.get("practice_capacity", 256))
+    late_war_scenario_ratio = float(train_cfg.get("late_war_scenario_ratio", 0.0))
+    late_war_scenario_jitter = float(train_cfg.get("late_war_scenario_jitter", 0.5))
     pool_add_every = int(train_cfg.get("pool_add_every", 25))
     pool_max_size = int(train_cfg.get("pool_max_size", 32))
     pfsp_uniform_mix = float(train_cfg.get("pfsp_uniform_mix", 0.05))
@@ -130,8 +132,17 @@ def main() -> None:
 
     if args.resume:
         learner.load_checkpoint(args.resume, load_optimizer=True, load_ema=True, restore_counters=True)
+        # Fast-forward batch doubling schedule for any halving updates already passed before resume
+        for u_h in sorted(lr_halve_updates):
+            if u_h <= learner.update_count:
+                decisions_per_update = min(max_decisions_per_update, decisions_per_update * 2)
+        local_decisions = max(1, decisions_per_update // world_size)
         if is_main:
-            print(f"[train] Resumed from {args.resume} at update={learner.update_count}")
+            print(
+                f"[train] Resumed from {args.resume} at update={learner.update_count} "
+                f"(decisions_per_update={decisions_per_update:,}, "
+                f"late_war_scenario_ratio={late_war_scenario_ratio:.2f})"
+            )
     elif args.init_weights:
         payload = torch.load(args.init_weights, map_location=device, weights_only=False)
         src_sd = dict(payload["model"])
@@ -167,13 +178,32 @@ def main() -> None:
         cut_micro_at_macro=cut_micro_at_macro,
         practice_ratio=practice_ratio,
         practice_pool=practice_pool,
+        late_war_scenario_ratio=late_war_scenario_ratio,
+        late_war_scenario_jitter=late_war_scenario_jitter,
         use_privileged_critic=model_cfg.use_privileged_critic,
         device=device,
         amp_dtype=learner.amp_dtype,
     )
 
     pool = PFSPOpponentPool(max_size=pool_max_size, uniform_mix=pfsp_uniform_mix, seed=seed + rank)
-    # Seed PFSP pool with initial weights
+    # On --resume, re-seed PFSP pool with up to 16 evenly-spaced historical checkpoints to keep full opponent diversity
+    if args.resume:
+        hist_ckpts = sorted((run_dir / "checkpoints").glob("ckpt_u*.pt"))
+        if hist_ckpts:
+            idxs = np.linspace(0, len(hist_ckpts) - 1, num=min(16, len(hist_ckpts)), dtype=int)
+            seeded = 0
+            for idx in sorted(set(idxs.tolist())):
+                hp = torch.load(str(hist_ckpts[idx]), map_location="cpu", weights_only=False)
+                h_sd = dict(hp["model"])
+                if "ema" in hp and hp["ema"].get("shadow"):
+                    for k, v in hp["ema"]["shadow"].items():
+                        if k in h_sd:
+                            h_sd[k] = v.to(dtype=h_sd[k].dtype)
+                pool.add_checkpoint(h_sd, update_step=int(hp.get("update_count", 0)))
+                seeded += 1
+            if is_main:
+                print(f"[train] Re-seeded PFSP pool with {seeded} historical checkpoints from {run_dir / 'checkpoints'}")
+    # Seed PFSP pool with current weights
     pool.add_checkpoint(learner.raw_model.state_dict(), update_step=learner.update_count)
 
     if is_main:

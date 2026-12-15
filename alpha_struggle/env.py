@@ -15,6 +15,7 @@ from .features import BASE_ACTION_SIZE, BASE_OBS_SIZE
 from .model import AlphaStruggleNet
 from .pfsp import PFSPOpponentPool, PoolEntry
 from .practice import SavedStatePracticePool
+from .scenarios import build_late_war_scenario_state
 
 PLAYER_US = 1
 PLAYER_USSR = -1
@@ -171,12 +172,15 @@ class VectorizedSelfPlayCollector:
         cut_micro_at_macro: bool = True,
         practice_ratio: float = 0.0,
         practice_pool: SavedStatePracticePool | None = None,
+        late_war_scenario_ratio: float = 0.0,
+        late_war_scenario_jitter: float = 0.5,
         use_privileged_critic: bool = True,
         device: torch.device | str = "cpu",
         amp_dtype: torch.dtype | None = None,
     ):
         self.ts = load_ts_engine()
         self.num_envs = int(num_envs)
+        self.obs_features = int(obs_features)
         self.gamma = float(gamma)
         self.gae_lambda = float(gae_lambda)
         self.two_timescale_gae = bool(two_timescale_gae)
@@ -184,6 +188,8 @@ class VectorizedSelfPlayCollector:
         self.cut_micro_at_macro = bool(cut_micro_at_macro)
         self.practice_ratio = float(practice_ratio)
         self.practice_pool = practice_pool
+        self.late_war_scenario_ratio = float(late_war_scenario_ratio)
+        self.late_war_scenario_jitter = float(late_war_scenario_jitter)
         self.use_privileged_critic = bool(use_privileged_critic)
         self.device = torch.device(device)
         self.amp_dtype = amp_dtype
@@ -206,6 +212,15 @@ class VectorizedSelfPlayCollector:
         if n_practice > 0:
             self.is_practice_env[:n_practice] = True
 
+        # Mark disjoint self-play envs starting in the Official Turn-8 Late War Scenario
+        n_lw = int(round(n_sp * self.late_war_scenario_ratio)) if self.late_war_scenario_ratio > 0.0 else 0
+        n_lw = min(n_lw, max(0, n_sp - n_practice))
+        self.is_late_war_scenario_env = np.zeros(self.num_envs, dtype=bool)
+        if n_lw > 0:
+            self.is_late_war_scenario_env[n_practice : n_practice + n_lw] = True
+            for ei in range(n_practice, n_practice + n_lw):
+                self._reset_late_war_scenario(ei)
+
         # Preallocated buffers for privileged opponent hand extraction
         self._choices_buf = np.zeros(self.num_envs, dtype=np.uint8)
         self._opp_hands_buf = np.zeros((self.num_envs, 110), dtype=np.uint8)
@@ -220,6 +235,13 @@ class VectorizedSelfPlayCollector:
         # Active PFSP opponent snapshot (shared across PFSP envs during a rollout for fast batched inference)
         self._opp_entry: PoolEntry | None = None
         self._opp_net: AlphaStruggleNet | None = None
+
+    def _reset_late_war_scenario(self, env_idx: int) -> None:
+        use_jitter = bool(self.rng.random() < self.late_war_scenario_jitter)
+        lw_state = build_late_war_scenario_state(
+            self.ts, self.rng, jitter=use_jitter, obs_features=self.obs_features
+        )
+        self.runner.set_state(env_idx, lw_state)
 
     def _ensure_opp_net(self, learner: Any) -> AlphaStruggleNet:
         if self._opp_net is None:
@@ -356,6 +378,7 @@ class VectorizedSelfPlayCollector:
             traj.clear()
 
         practice_resets = 0
+        late_war_scenario_resets = 0
 
         while collected < target_decisions:
             obs = self.runner.get_observations()       # (N, obs_width) view
@@ -395,6 +418,7 @@ class VectorizedSelfPlayCollector:
                     if (
                         self.practice_pool is not None
                         and not self.is_practice_env[ei]
+                        and not self.is_late_war_scenario_env[ei]
                         and is_m
                     ):
                         self.practice_pool.maybe_capture(
@@ -457,7 +481,10 @@ class VectorizedSelfPlayCollector:
                         pfsp_games += 1
                         pfsp_wins += won_score
 
-                if (
+                if self.is_late_war_scenario_env[ei]:
+                    self._reset_late_war_scenario(ei)
+                    late_war_scenario_resets += 1
+                elif (
                     self.is_practice_env[ei]
                     and self.practice_pool is not None
                     and self.practice_pool.is_ready()
@@ -512,6 +539,7 @@ class VectorizedSelfPlayCollector:
             "pfsp_games": int(pfsp_games),
             "pfsp_win_rate": float(pfsp_wins / max(pfsp_games, 1)) if pfsp_games > 0 else float("nan"),
             "practice_resets": int(practice_resets),
+            "late_war_scenario_resets": int(late_war_scenario_resets),
             "ending_reasons": dict(ending_reasons),
         }
 
