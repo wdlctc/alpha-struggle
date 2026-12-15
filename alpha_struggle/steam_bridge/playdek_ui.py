@@ -325,10 +325,17 @@ def is_map_influence_prompt(top_txt: str) -> bool:
 
 def extract_prompt_count(top_txt: str) -> int | None:
     """Extract remaining count N from prompts like 'Place 7 Influence' / 'place6moreinfluence' / 'Remove 3 Influence'."""
-    m = re.search(r"(?:place|add|remove)\s*(\d{1,2})\s*(?:more\s*)?[il1]nf", top_txt.lower())
+    low = top_txt.lower()
+    m = re.search(r"(?:place|add|remove)\s*(\d{1,2})\s*(?:more\s*)?[il1]nf", low)
     if m:
         return int(m.group(1))
-    m2 = re.search(r"\b(\d{1,2})\b", top_txt)
+    # Handle single-digit OCR confusion where '1' is read as 'l'/'i'/'|' (e.g. 'place l influence')
+    if re.search(r"(?:place|add|remove)\s*[il|]\s*(?:more\s*)?[il1]nf", low):
+        return 1
+    # Strip Action Round / Turn prefixes and '5.5.r.' (OCR for 'U.S.S.R.') before bare-digit fallback
+    cleaned = re.sub(r"\b(?:turn|ar)\s*\d{1,2}\b", " ", low)
+    cleaned = re.sub(r"\b5\s*\.?\s*5\s*\.?\s*r\.?\b", " ", cleaned)
+    m2 = re.search(r"\b(\d{1,2})\b", cleaned)
     return int(m2.group(1)) if m2 else None
 
 
@@ -385,16 +392,21 @@ def get_event_candidate_countries(card_id: int | None, countries: dict[str, list
     return cands
 
 
-def find_glowing_countries(frame: np.ndarray, countries: dict[str, list[float]]) -> list[int]:
+def find_glowing_countries(
+    frame: np.ndarray,
+    countries: dict[str, list[float]],
+    cam_dy: float = 0.0,
+) -> list[int]:
     """Detect countries currently highlighted with Playdek's bright-white legal-target glow."""
     h, w = frame.shape[:2]
     ry = max(8, int(round(14 * h / 768.0)))
     rx = max(12, int(round(22 * w / 1024.0)))
     scored: list[tuple[float, int]] = []
     for cid_str, (nx, ny) in countries.items():
-        if not (0.04 <= nx <= 0.96 and 0.11 <= ny <= 0.77):
+        ny_adj = float(ny) + float(cam_dy)
+        if not (0.04 <= nx <= 0.96 and 0.11 <= ny_adj <= 0.77):
             continue
-        px, py = int(nx * w), int(ny * h)
+        px, py = int(nx * w), int(ny_adj * h)
         patch = frame[max(0, py - ry) : min(h, py + ry), max(0, px - rx) : min(w, px + rx)]
         if patch.size == 0:
             continue
@@ -521,10 +533,23 @@ def _detect_modal_confirm_circle(frame: np.ndarray) -> tuple[tuple[float, float]
     if h < 100 or w < 200:
         return None, 0.0
     narrow_x = _scale_center_x(0.855, w, h)
+    # Real Playdek narrow center modals dim the entire map behind the dialog (making the left Pacific Ocean
+    # margin [0.03..0.11, 0.28..0.52] noticeably darker <128 vs ~150-190 on an undimmed bare map).
+    # Checking this prevents US-controlled blue Asia tiles (Laos/Vietnam near x=0.796, y=0.420) from
+    # false-triggering narrow modal detection on a bare map!
+    ocean_margin = frame[int(0.28 * h) : int(0.52 * h), int(0.03 * w) : int(0.11 * w)]
+    backdrop_dimmed = (
+        float(cv2.cvtColor(ocean_margin, cv2.COLOR_BGR2GRAY).mean()) < 128.0
+        if ocean_margin.size > 0
+        else True
+    )
     cands = [(0.964, 0.420), (round(narrow_x, 4), 0.420)]
     best_xy: tuple[float, float] | None = None
     best_score = 0.0
     for cx, cy in cands:
+        is_narrow = cx < 0.90
+        if is_narrow and not backdrop_dimmed:
+            continue
         x0 = max(0, int((cx - 0.032) * w))
         x1 = min(w, int((cx + 0.032) * w))
         y0 = max(0, int((cy - 0.055) * h))
@@ -535,8 +560,10 @@ def _detect_modal_confirm_circle(frame: np.ndarray) -> tuple[tuple[float, float]
         hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
         blue_frac = float(((hsv[:, :, 0] >= 95) & (hsv[:, :, 0] <= 125) & (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 80)).mean())
         white_frac = float(((hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 195)).mean())
-        score = blue_frac + (white_frac if blue_frac >= 0.12 else 0.0)
-        if score > best_score and blue_frac >= 0.12:
+        min_blue = 0.16 if is_narrow else 0.12
+        min_white = 0.05 if is_narrow else 0.03
+        score = blue_frac + (white_frac if blue_frac >= min_blue else 0.0)
+        if score > best_score and blue_frac >= min_blue and white_frac >= min_white:
             best_score = score
             best_xy = (cx, cy)
     return best_xy, best_score

@@ -708,10 +708,14 @@ class ShadowEngineBridge:
             "swapped_from_opp": [CARDS_BY_ID[c]["name"] for c in swapped_from_opp],
         }
 
-    def ensure_card_in_hand(self, side: str, card_id: int) -> dict[str, Any]:
+    def ensure_card_in_hand(self, side: str, card_id: int, force_from_opp: bool = False) -> dict[str, Any]:
         """Ensure `card_id` is in `side`'s hand (used when replaying an external AI opponent's card play).
 
-        Never steals a card that is currently in the opponent's known/observed hand (every TS card is unique!).
+        By default never steals a card that is currently in the opponent's known/observed hand (every TS
+        card is unique!). When `force_from_opp=True` (used ONLY when an authoritative Playdek Game Log
+        confirms `side` actually played `card_id`, e.g. after a drifted draw/discard put a phantom copy
+        into `opp_side`'s shadow hand), cleanly replaces that stale slot in `opp_side`'s hand from
+        DRAW_DECK before moving `card_id` into `side`'s hand.
         Also evicts excess unknown/guessed scoring cards when `side` actually plays a non-scoring card
         (including The China Card #6) on late ARs so guessed scoring cards never block legal observed plays.
         """
@@ -721,6 +725,7 @@ class ShadowEngineBridge:
         cid = int(card_id)
         target_loc = ts.CardLocation.HAND_US_UNKNOWN if side == "US" else ts.CardLocation.HAND_USSR_UNKNOWN
         known_loc = ts.CardLocation.HAND_US_KNOWN if side == "US" else ts.CardLocation.HAND_USSR_KNOWN
+        opp_target_loc = ts.CardLocation.HAND_USSR_UNKNOWN if side == "US" else ts.CardLocation.HAND_US_UNKNOWN
         hand_locs = (target_loc, known_loc)
         scoring_ids = {k for k, v in CARDS_BY_ID.items() if int(v.get("ops", -1)) == 0}
 
@@ -778,8 +783,25 @@ class ShadowEngineBridge:
         if cid in cur_hand:
             evicted = _evict_excess_unknown_scoring()
             return {"ok": True, "card_id": cid, "already_in_hand": True, "evicted_scoring": evicted}
+        pulled_from_opp = False
         if cid in self.get_hand_ids(opp_side):
-            return {"ok": False, "card_id": cid, "error": f"card_in_{opp_side.lower()}_hand"}
+            if not force_from_opp:
+                return {"ok": False, "card_id": cid, "error": f"card_in_{opp_side.lower()}_hand"}
+            # Replace the stale phantom card in opp_side's hand with an era-legal non-scoring card from DRAW_DECK
+            opp_repl = next(
+                (
+                    k
+                    for k in sorted(CARDS_BY_ID.keys())
+                    if k != 6
+                    and k != cid
+                    and k not in scoring_ids
+                    and self.state.get_card_location(k) == ts.CardLocation.DRAW_DECK
+                ),
+                None,
+            )
+            if opp_repl is not None:
+                self.state.set_card_location(opp_repl, opp_target_loc)
+            pulled_from_opp = True
         # Swap out one card from `side`'s hand back to DRAW_DECK so hand count stays exact;
         # prefer UNKNOWN cards first (and scoring cards when playing a non-scoring card), falling back to KNOWN
         # (e.g. when CIA Created revealed shadow's un-synced random USSR hand) so hand size never bloats.
@@ -796,7 +818,13 @@ class ShadowEngineBridge:
             self.state.set_card_location(swapped_out, ts.CardLocation.DRAW_DECK)
         self.state.set_card_location(cid, target_loc)
         evicted = _evict_excess_unknown_scoring()
-        return {"ok": True, "card_id": cid, "swapped_out": swapped_out, "evicted_scoring": evicted}
+        return {
+            "ok": True,
+            "card_id": cid,
+            "swapped_out": swapped_out,
+            "evicted_scoring": evicted,
+            "pulled_from_opp": pulled_from_opp,
+        }
 
     def sync_peeked_cards(self, observed_card_ids: list[int]) -> dict[str, Any]:
         """Replace shadow's PEEKED_TEMP cards (e.g. Our Man in Tehran #108 top-5 Draw Deck peek) with the

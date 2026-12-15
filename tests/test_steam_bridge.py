@@ -1902,6 +1902,324 @@ def test_import_board_state_does_not_fill_ussr_hidden_hand_with_scoring_cards():
     assert ussr_ids.isdisjoint({1, 2, 3, 37, 38, 79, 81}), f"USSR hidden hand got scoring cards: {ussr_ids}"
 
 
+def _make_test_bridge():
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.step_count = 0
+    bridge.synced_turns = {"US": 1, "USSR": 1}
+    bridge.history = []
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+    return bridge
+
+
+def test_bear_trap_discard_never_replays_ask_not_as_event(monkeypatch):
+    """Exact T6 AR1 regression: USSR discarding Ask Not (#77) for Bear Trap must NEVER run Ask Not as EVENT!"""
+    from scripts import play_vs_steam_ai as pvs
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 6,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "vp": 13,
+            "defcon": 3,
+            "us_hand": [81, 42, 54, 53, 73, 38, 21, 72],
+            "active_effects": [],
+            "preserve_existing": False,
+        }
+    )
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(payload["side"], payload["card_id"], force_from_opp=bool(payload.get("force_from_opp", False)))
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        if url.endswith("/commit_die_roll"):
+            return {"record": bridge.commit_die_roll(payload["roller_die"], payload.get("opp_die", 0))}
+        raise AssertionError(f"Unexpected call: {url} {payload}")
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    trap_lines = [
+        "Turn6,USSRAR1",
+        '"AskNotWhat Your Country.',
+        "Ⅱ*",
+        'USSRdiscards"AskNotWhat',
+        "YourCountry...*",
+        "TrapRoll:4<=4--Trap",
+        "Escaped",
+        "BearTrap*isnolongerinplay.",
+    ]
+    # 1. When Bear Trap is NOT active in shadow, must return False without firing #77 Ask Not or draining US hand!
+    ok = pvs._sync_ussr_from_gamelog_lines("http://mock", trap_lines, bridge.summary())
+    assert ok is False
+    assert set(bridge.get_hand_ids("US")) == {81, 42, 54, 53, 73, 38, 21, 72}
+    assert bridge.summary()["resolving_card_id"] == 0
+
+    # 2. When Bear Trap IS active in shadow, must select #77 and commit die=4 (escaped)!
+    bridge.import_board_state(
+        {
+            "turn": 6,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "vp": 13,
+            "defcon": 3,
+            "us_hand": [81, 42, 54, 53, 73, 38, 21, 72],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_active_effects([44])  # Bear Trap (#44) -> BEAR_TRAP_ACTIVE
+    ok_active = pvs._sync_ussr_from_gamelog_lines("http://mock", trap_lines, bridge.summary())
+    assert ok_active is True
+    assert bridge.summary()["decision_player"] == "US"
+    assert set(bridge.get_hand_ids("US")) == {81, 42, 54, 53, 73, 38, 21, 72}
+
+
+def test_panama_canal_returned_in_drifted_us_hand_recovered_from_gamelog(monkeypatch):
+    """Exact T6 AR3 regression: USSR playing Panama Canal Returned* (#64) while shadow's drifted us_hand
+    spuriously holds #64 must recover cleanly via Pass 2 + force_from_opp=True instead of looping!"""
+    from scripts import play_vs_steam_ai as pvs
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 6,
+            "ar": 3,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "vp": 13,
+            "defcon": 2,
+            "us_hand": [64, 21, 72, 81, 54, 53],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"77": [0, 2], "14": [0, 5], "15": [0, 5], "7": [5, 0]})  # Venezuela 0/2 so USSR +1 Venezuela is legal
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(
+                payload["side"], payload["card_id"], force_from_opp=bool(payload.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        raise AssertionError(f"Unexpected call: {url} {payload}")
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    lines = [
+        "Turn6.USSRAR3",
+        "Panama Canal Returned*",
+        "PlaceInfluence(1 Ops):",
+        "USSR+1inVenezuela[0][3]",
+        "Event:PanamaCanal",
+        "Returned*",
+        "US+1inPanama[1][0]",
+        "US+1inCostaRica[1][0]",
+        "US+1inVenezuela[1][3]",
+    ]
+    ok = pvs._sync_ussr_from_gamelog_lines("http://mock", lines, bridge.summary())
+    assert ok is True
+    assert bridge.summary()["decision_player"] == "US"
+    assert 64 not in bridge.get_hand_ids("US")
+
+
+def test_finish_ussr_substeps_prefers_influence_over_coup_no_phantom_norad(monkeypatch):
+    """Finishing an unobserved USSR OpMode substep (e.g. after Independent Reds) must prefer INFLUENCE over COUP
+    so shadow DEFCON does not drop 3->2 and trigger a phantom NORAD (#106) placement!"""
+    from scripts import play_vs_steam_ai as pvs
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 2,
+            "ar": 2,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "vp": 5,
+            "defcon": 3,
+            "us_hand": [32, 33, 4, 1, 15],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"0": [4, 0], "18": [0, 2], "14": [0, 3], "70": [1, 0]})  # Canada US-controlled -> NORAD armed!
+    bridge.sync_active_effects([106])  # NORAD (#106) -> NORAD_ACTIVE
+    bridge.ensure_card_in_hand("USSR", 22)
+    # USSR plays Independent Reds (#22) EVENT_FIRST -> US resolves Yugoslavia -> USSR left with 2 Ops SELECT_OP_MODE
+    sel = next(a for a in bridge.legal_actions() if a.get("target_card_id") == 22)
+    bridge.commit_action(sel["flat_action_id"])
+    evf = next(a for a in bridge.legal_actions() if a.get("semantic_button") in ("play_mode_event", "play_mode_event_first"))
+    bridge.commit_action(evf["flat_action_id"])
+    us_yugo = next(a for a in bridge.legal_actions() if a.get("target_country_id") == 18)
+    bridge.commit_action(us_yugo["flat_action_id"])
+    assert bridge.summary()["decision_player"] == "USSR"
+    assert bridge.summary()["decision_type"] == "SELECT_OP_MODE"
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/propose_action"):
+            # Even if model would prefer COUP, _finish_current_ussr_card_substeps must pick INFLUENCE!
+            acts = bridge.legal_actions()
+            coup_a = next((a for a in acts if a.get("semantic_button") == "op_mode_coup"), acts[0])
+            return {"proposal": {**coup_a, "side": "USSR"}}
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        raise AssertionError(f"Unexpected call: {url} {payload}")
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    n = pvs._finish_current_ussr_card_substeps("http://mock")
+    assert n > 0
+    sh = bridge.summary()
+    assert sh["decision_player"] == "US"
+    assert sh["defcon"] == 3
+    assert int(sh.get("resolving_card_id", 0)) != 106
+
+
+def test_restore_map_pan_converges_without_limit_cycle_oscillation(monkeypatch):
+    """Simulate Playdek macOS 2.4x Unity camera sensitivity from dy=-0.059: must converge cleanly
+    to |dy| < 0.015 without oscillating (-0.051 <-> +0.052)."""
+    from scripts import play_vs_steam_ai as pvs
+
+    state = {"dy": -0.059, "drags": 0}
+
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: np.zeros((10, 10, 3), dtype=np.uint8))
+    monkeypatch.setattr(pvs, "detect_camera_dy", lambda _f: round(state["dy"], 4))
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    def _fake_drag(_u, x0, y0, x1, y1, **_kw):
+        state["drags"] += 1
+        # Playdek Unity camera moves ~2.5x the vertical drag delta
+        state["dy"] += (y1 - y0) * 2.5
+        return True
+
+    monkeypatch.setattr(pvs, "_drag_norm", _fake_drag)
+    pvs._restore_map_pan("http://hud", "up")
+    assert abs(state["dy"]) < 0.015, f"Failed to converge: dy={state['dy']}"
+    assert state["drags"] <= 3
+
+
+def test_narrow_modal_confirm_circle_ignores_undimmed_bare_map_blue_tile():
+    """US-controlled blue tiles near (0.796, 0.420) on an undimmed bare map must NOT false-trigger
+    has_modal_confirm_circle, whereas a genuine dimmed narrow modal MUST be detected!"""
+    from alpha_struggle.steam_bridge.playdek_ui import has_modal_confirm_circle, find_modal_confirm_xy
+
+    # 1. Undimmed 16:10 bare map (bright beige ocean ~170 gray) with bright blue US-controlled tile at (0.796, 0.420)
+    bare = np.full((640, 1024, 3), (170, 175, 180), dtype=np.uint8)
+    bare[245:295, 790:840] = (210, 90, 20)  # solid blue BGR (H~110, S~230, V~210)
+    bare[262:278, 808:822] = (240, 240, 240)  # white digit inside tile
+    assert has_modal_confirm_circle(bare) is False
+
+    # 2. Genuine dimmed narrow modal (darkened map backdrop gray ~60) with blue+white confirm circle at (0.796, 0.420)
+    modal = np.full((640, 1024, 3), (60, 60, 60), dtype=np.uint8)
+    modal[245:295, 790:840] = (210, 90, 20)
+    modal[260:280, 805:825] = (245, 245, 245)
+    assert has_modal_confirm_circle(modal) is True
+    mx, my = find_modal_confirm_xy(modal)
+    assert abs(mx - 0.796) < 0.01 and abs(my - 0.420) < 0.01
+
+
+def test_extract_prompt_count_ignores_ar_and_ussr_ocr_digits():
+    """Exact T6 AR5 regression: 'ar 5' / '5.5.r.' must NEVER be returned as remaining influence count 5!"""
+    assert extract_prompt_count("ls ar 5:us place1lnfluence 5.5.r.") == 1
+    assert extract_prompt_count("ls ar 5:us place l influence 5.5.r.") == 1
+    assert extract_prompt_count("ls ar 5:us place influence 5.5.r.") is None
+    assert extract_prompt_count("ar 7:ussr place 3influence") == 3
+
+
+def test_sync_live_hud_scalars_filters_vp_leading_one_drop(monkeypatch):
+    """Exact T7 AR3 regression: 2-frame OCR misread of VP=16 as VP=6 must be ignored (requires 4 frames)."""
+    from scripts import play_vs_steam_ai as pvs
+
+    pvs._PENDING_VP_JUMP = None
+    pvs._PENDING_VP_JUMP_COUNT = 0
+    pvs._PENDING_DEFCON_JUMP = None
+
+    synced = []
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        synced.append(payload)
+        return {"changed": payload}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    sh = {"decision_player": "US", "waiting_for_die": None, "vp": 16, "defcon": 2}
+    # 3 consecutive frames of VP=6 must NOT mutate VP=16 -> 6
+    for _ in range(3):
+        pvs._sync_live_hud_scalars("http://mock", {"vp": 6, "defcon": 2}, sh)
+    assert synced == []
+    # 4th consecutive frame confirms a genuine -10 VP swing
+    pvs._sync_live_hud_scalars("http://mock", {"vp": 6, "defcon": 2}, sh)
+    assert synced == [{"vp": 6}]
+
+
+def test_puppet_governments_map_prompt_filters_empty_and_clicks_post_waiting_commit(monkeypatch):
+    """Exact T7 AR7 regression: Puppet Governments (#66) filters to (0,0) empty countries AND catches
+    Playdek's 1-frame 'waiting' flash -> 'Commit Your Decision' right after rem=1!"""
+    from scripts import play_vs_steam_ai as pvs
+
+    dummy = np.zeros((640, 1024, 3), dtype=np.uint8)
+    countries = {
+        "15": [0.487, 0.131],  # Poland (0/5 - occupied, must be filtered out!)
+        "24": [0.577, 0.369],  # Iraq (0/0 - empty battleground!)
+        "28": [0.593, 0.458],  # Saudi Arabia (0/0 - empty battleground!)
+        "27": [0.604, 0.413],  # Gulf States (0/0 - empty!)
+    }
+    # Populate >=8 countries so board filter activates; 24, 28, 27 are empty (0,0) while 15 is (0,5)
+    live_board = {15: (0, 5), 14: (0, 5), 10: (5, 8), 25: (0, 2), 36: (8, 4), 43: (9, 6), 77: (2, 4), 79: (4, 2), 24: (0, 0), 28: (0, 0), 27: (0, 0)}
+
+    top_seq = iter([
+        "ls ar 7:ussr place 3influence",
+        "ls ar 7:ussr place 2influence",
+        "ls ar 7:ussr place 1influence",
+        "ar7:ussr waitingforopponenttodecide...",  # 1-frame flash right after 3rd click!
+        "ar7:ussr commit your decision",           # Commit appears 0.45s later!
+    ])
+    clicks = []
+
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: dummy)
+    monkeypatch.setattr(pvs, "read_floating_event_card", lambda _p, _f: (66, "Puppet Governments"))
+    monkeypatch.setattr(pvs, "read_board_countries_from_frame", lambda _p, _f, _c: live_board)
+    monkeypatch.setattr(pvs, "detect_camera_dy", lambda _f: 0.0)
+    monkeypatch.setattr(pvs, "find_glowing_countries", lambda _f, _c, cam_dy=0.0: [15, 24, 28, 27])
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: False)
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda _f: False)
+    monkeypatch.setattr(pvs, "_has_colored_continue_btn", lambda _f: False)
+    monkeypatch.setattr(pvs, "_has_glowing_right_circle", lambda _f: False)
+    monkeypatch.setattr(pvs, "find_modal_confirm_xy", lambda _f: (0.960, 0.420))
+    monkeypatch.setattr(pvs, "ocr_roi", lambda _p, _f, _roi: [(next(top_seq, "commit"), 0.99, [0.5, 0.09])])
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(pvs, "_req", lambda _u, payload=None, **_kw: clicks.append(payload) or {"ok": True})
+
+    ok = pvs._resolve_unexpected_map_prompt("http://hud", object(), countries, "ls ar 7:ussr place 3influence", initial_frame=dummy)
+    assert ok is True
+    labels = [c["label"] for c in clicks]
+    # Must click the 3 empty countries first (NOT Poland!), then click Commit right after the 1-frame waiting flash!
+    assert not any("Poland" in lbl for lbl in labels), f"Should have filtered occupied Poland: {labels}"
+    assert any("Commit Puppet Governments" in lbl for lbl in labels), f"Missed post-waiting Commit: {labels}"
+
+
+
 
 
 

@@ -210,16 +210,18 @@ def _safe_match_card(
 
 _PENDING_DEFCON_JUMP: int | None = None
 _PENDING_VP_JUMP: int | None = None
+_PENDING_VP_JUMP_COUNT: int = 0
 
 
 def _sync_live_hud_scalars(engine_url: str, hud: dict[str, Any], shadow: dict[str, Any]) -> None:
     """Sync live Steam top-HUD VP and DEFCON into shadow engine whenever they diverge."""
-    global _PENDING_DEFCON_JUMP, _PENDING_VP_JUMP
+    global _PENDING_DEFCON_JUMP, _PENDING_VP_JUMP, _PENDING_VP_JUMP_COUNT
     # Never prematurely sync VP/DEFCON while shadow awaits USSR's card replay or ANY pending die roll
     # (TURN_CLEANUP, COUP, WAR_EVENT, etc.): otherwise Coup DEFCON drops or Scoring VP get double-counted!
     if shadow.get("decision_player") == "USSR" or shadow.get("waiting_for_die") is not None:
         _PENDING_DEFCON_JUMP = None
         _PENDING_VP_JUMP = None
+        _PENDING_VP_JUMP_COUNT = 0
         return
 
     payload: dict[str, Any] = {}
@@ -229,14 +231,27 @@ def _sync_live_hud_scalars(engine_url: str, hud: dict[str, Any], shadow: dict[st
     # Only sync non-terminal values (-19..19, DEFCON 2..5) so a misread digit never terminates the engine
     if live_vp is not None and -19 <= int(live_vp) <= 19 and int(live_vp) != cur_vp:
         lvp = int(live_vp)
-        # Filter single-frame 2-digit VP OCR drops (e.g. "14" -> "4"): require 2 consecutive agreeing frames for >=8 VP jumps
-        if abs(lvp - cur_vp) >= 8 and _PENDING_VP_JUMP != lvp:
-            _PENDING_VP_JUMP = lvp
+        # Filter 2-digit VP OCR leading-'1' drops (e.g. "16" -> "6", "-14" -> "-4"):
+        # require 4 consecutive agreeing frames for exact -10 magnitude drops, and 2 frames for other >=8 VP jumps.
+        is_leading_one_drop = abs(cur_vp) >= 10 and (cur_vp * lvp > 0) and (abs(cur_vp) - abs(lvp) == 10)
+        needed_frames = 4 if is_leading_one_drop else (2 if abs(lvp - cur_vp) >= 8 else 1)
+        if needed_frames > 1:
+            if _PENDING_VP_JUMP == lvp:
+                _PENDING_VP_JUMP_COUNT += 1
+            else:
+                _PENDING_VP_JUMP = lvp
+                _PENDING_VP_JUMP_COUNT = 1
+            if _PENDING_VP_JUMP_COUNT >= needed_frames:
+                payload["vp"] = lvp
+                _PENDING_VP_JUMP = None
+                _PENDING_VP_JUMP_COUNT = 0
         else:
             payload["vp"] = lvp
             _PENDING_VP_JUMP = None
+            _PENDING_VP_JUMP_COUNT = 0
     else:
         _PENDING_VP_JUMP = None
+        _PENDING_VP_JUMP_COUNT = 0
 
     cur_defcon = int(shadow.get("defcon", 5))
     if live_defcon is not None and 2 <= int(live_defcon) <= 5 and int(live_defcon) != cur_defcon:
@@ -502,7 +517,20 @@ def _sync_ussr_from_gamelog_lines(
         # If USSR's Headline immediately asks USSR for countries/branch (e.g. Decolonization, Socialist Governments,
         # Warsaw Pact, COMECON, De-Stalinization), fall through into Step 3/4 so the real Headline placements in
         # `lines` are committed into shadow instead of being guessed later!
+        # Sync final Headline DEFCON change (e.g. Missile Envy -> Nuclear Test Ban raising DEFCON to 5)
+        # BEFORE USSR AR1 runs so a subsequent AR1 battleground coup at real DEFCON 5 (5->4) never drops
+        # shadow DEFCON 3->2 and triggers a phantom NORAD (#106) placement!
         summary_hl = _req(f"{engine_url}/summary")
+        if summary_hl.get("phase") == "ACTION_ROUND":
+            hl_defcon_matches = re.findall(r"defcon(?:improves|degrades|set)?to([2-5])", re.sub(r"[^a-z0-9]", "", low))
+            if hl_defcon_matches:
+                hl_d = int(hl_defcon_matches[-1])
+                if hl_d != int(summary_hl.get("defcon", 5)):
+                    try:
+                        _req(f"{engine_url}/sync_scalars", {"defcon": hl_d})
+                        print(f"[vs_ai] Synced post-Headline DEFCON -> {hl_d} from Game Log", flush=True)
+                    except Exception:
+                        pass
         if not (
             summary_hl.get("phase") == "HEADLINE"
             and summary_hl.get("decision_player") == "USSR"
@@ -510,10 +538,29 @@ def _sync_ussr_from_gamelog_lines(
         ):
             return True
 
+    # Detect USSR Bear Trap / Quagmire discard entries BEFORE Case B so a trap-discarded US event card
+    # (e.g. "Ask Not What Your Country Can Do For You..." #77) is NEVER replayed as Mode=event!
+    low_ns = re.sub(r"[^a-z0-9:\-\+\(\)\*]", "", low)
+    is_trap_discard = (
+        any(k in low_ns for k in ("traproll", "trapescaped", "trapfailed"))
+        or ("ussrdiscards" in low_ns and "event:" not in low_ns and any(k in low_ns for k in ("beartrap", "quagmire", "trap")))
+    )
+
     # Case B: USSR Action Round / Event sub-steps
     summary = _req(f"{engine_url}/summary")
+    if is_trap_discard:
+        eff_u = {str(e).upper() for e in (summary.get("active_effects") or [])}
+        in_shadow_trap = ("BEAR_TRAP_ACTIVE" in eff_u) or (int(summary.get("resolving_card_id", 0)) == 44)
+        if not in_shadow_trap:
+            print(
+                f"[vs_ai] Observed USSR Bear Trap discard in Game Log while Bear Trap not active in shadow -> skipping Event replay (lines={lines})",
+                flush=True,
+            )
+            return False
+
     if summary["decision_player"] == "USSR" and summary["decision_type"] == "SELECT_CARD":
         cur_rcid = int(summary.get("resolving_card_id", 0))
+        from_gamelog_title = False
         if cur_rcid != 0:
             # Already inside a resolving USSR event asking for a secondary card (e.g. UN Intervention #32 -> NORAD*)!
             cid = _extract_paired_card_from_gamelog(lines, us_hand_ids | {cur_rcid})
@@ -526,11 +573,28 @@ def _sync_ussr_from_gamelog_lines(
                     m = _safe_match_card(ln, min_score=0.76, excluded_ids=us_hand_ids)
                     if m is not None:
                         cid = m[0]
+                        from_gamelog_title = True
+                        break
+            if cid is None:
+                # Pass 2: Playdek's Game Log title line (lines[1:4]) is ground truth — if shadow's US hand
+                # drifted and contains a phantom copy of USSR's played card (e.g. Panama Canal Returned* #64),
+                # still match the authoritative Game Log card title and pull it out of stale US shadow hand!
+                for ln in lines[:4]:
+                    ln_l = ln.lower()
+                    if ("turn" in ln_l and ("ar" in ln_l or "headline" in ln_l)) or ln_l.startswith(("place", "coup", "realign", "event:", "ussr+", "us+")):
+                        continue
+                    m = _safe_match_card(ln, min_score=0.84, excluded_ids=None)
+                    if m is not None:
+                        cid = m[0]
+                        from_gamelog_title = True
                         break
         if cid is None:
             print(f"[vs_ai] Could not identify USSR played card from lines={lines}", flush=True)
             return False
-        ens = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": cid})
+        ens = _req(
+            f"{engine_url}/ensure_card_in_hand",
+            {"side": "USSR", "card_id": cid, "force_from_opp": bool(from_gamelog_title and cid in us_hand_ids)},
+        )
         if not ens.get("ok", True):
             print(f"[vs_ai] Refused USSR SelectCard #{cid}: {ens}", flush=True)
             return False
@@ -538,6 +602,15 @@ def _sync_ussr_from_gamelog_lines(
         if rec is None:
             print(f"[vs_ai] SelectCard #{cid} was not legal in shadow engine!", flush=True)
             return False
+        if is_trap_discard:
+            sh_trap = _req(f"{engine_url}/summary")
+            if sh_trap.get("waiting_for_die"):
+                m_td = re.search(r"trap\s*roll\s*[:=]?\s*([1-6])", low)
+                trap_die = int(m_td.group(1)) if m_td else (3 if "escaped" in low_ns else 6)
+                rec_td = _req(f"{engine_url}/commit_die_roll", {"roller_die": trap_die, "opp_die": 0})["record"]
+                print(f"[vs_ai] Synced USSR Bear Trap roll -> {rec_td['action_name']} (VP={rec_td['vp']}, DEFCON={rec_td['defcon']})", flush=True)
+            sh_trap_after = _req(f"{engine_url}/summary")
+            return sh_trap_after["decision_player"] != "USSR" or sh_trap_after.get("is_terminal", False)
 
     # 2. Select Play Mode / Op Mode, Timing Branch, AND in-event secondary SELECT_CARD (e.g. UN Intervention #32 -> NORAD* -> Place Influence!)
     low_ns = low.replace(" ", "")
@@ -770,6 +843,18 @@ def _finish_current_ussr_card_substeps(engine_url: str, max_steps: int = 16) -> 
         if sh.get("allow_early_stop"):
             done_rec = _commit_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done", "EarlyStop Substep")
             if done_rec is not None:
+                n_done += 1
+                continue
+        # When finishing an unobserved residual OpMode/PlayMode substep (e.g. after US resolved Independent Reds),
+        # strongly prefer OPS_INFLUENCE over COUP so shadow NEVER invents a phantom battleground coup that drops
+        # DEFCON 3->2 and triggers a phantom NORAD (#106) placement!
+        if sh.get("decision_type") in ("SELECT_OP_MODE", "SELECT_PLAY_MODE"):
+            inf_rec = _commit_legal(
+                engine_url,
+                lambda a: a.get("semantic_button") in ("op_mode_influence", "play_mode_ops_influence"),
+                "SafeInfluence Substep",
+            )
+            if inf_rec is not None:
                 n_done += 1
                 continue
         p_u = _req(f"{engine_url}/propose_action")["proposal"]
@@ -1749,27 +1834,40 @@ def _pan_map_for_country(hud_url: str, ny: float, cam_dy: float) -> tuple[float,
 
 def _restore_map_pan(hud_url: str, pan_dir: str | None) -> None:
     """After temporarily panning to click an edge country (Nordics / Argentina), closed-loop drag the map
-    back to default center (|dy| < 0.015), compensating for Playdek's ~30px drag deadzone.
+    back to default center (|dy| < 0.015), adapting drag magnitude to Playdek's real scroll sensitivity
+    so the camera converges smoothly instead of oscillating (-0.05 <-> +0.05).
     """
     if pan_dir is None:
         return
     try:
         print(f"[vs_ai] Restoring map camera back to default center (from {'Nordics' if pan_dir == 'down' else 'South'})", flush=True)
         prev_dy: float | None = None
-        gain = 0.58
-        for attempt in range(5):
+        prev_mag: float | None = None
+        sens_est = 2.4  # Playdek macOS Unity drag moves camera ~2.4x the normalized drag distance
+        no_improve = 0
+        for attempt in range(4):
             f_chk = _capture_raw(hud_url)
             if f_chk is None:
                 break
             cur_dy = detect_camera_dy(f_chk)
-            if abs(cur_dy) < 0.007:
+            if abs(cur_dy) < 0.015:
                 print(f"[vs_ai] Map camera centered (dy={cur_dy:+.4f}) after {attempt} drag(s)", flush=True)
                 return
-            # If previous drag overshot across 0 (sign flipped), halve gain so camera converges smoothly instead of oscillating!
-            if prev_dy is not None and (prev_dy * cur_dy < 0):
-                gain *= 0.5
+            if prev_dy is not None and prev_mag is not None and prev_mag > 1e-4:
+                actual_delta = abs(cur_dy - prev_dy)
+                if actual_delta >= 0.005:
+                    sens_est = max(0.8, min(6.0, actual_delta / prev_mag))
+                if abs(cur_dy) >= abs(prev_dy) - 0.004:
+                    no_improve += 1
+                    if no_improve >= 2:
+                        print(f"[vs_ai] Map camera restore stopped early (dy={cur_dy:+.4f}, no further improvement)", flush=True)
+                        return
+                else:
+                    no_improve = 0
             prev_dy = cur_dy
-            mag = max(0.030, min(0.085, abs(cur_dy) * gain + 0.010))
+            # Proportional step with tiny 0.006 floor (NO large 0.030 floor that causes -0.05 <-> +0.05 limit cycles!)
+            mag = max(0.006, min(0.060, (abs(cur_dy) / sens_est) * 0.85))
+            prev_mag = mag
             if cur_dy > 0:
                 # Currently panned down (+dy, Nordics visible) -> drag UP to decrease dy back to 0
                 y0 = 0.54
@@ -1778,15 +1876,23 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> None:
                 # Currently panned up (-dy, South visible) -> drag DOWN to increase dy back to 0
                 y0 = 0.36
                 y1 = min(0.58, y0 + mag)
-            _drag_norm(hud_url, 0.30, y0, 0.30, y1, label=f"Restore Map Center #{attempt+1}", duration=0.42)
-            time.sleep(0.38)
+            _drag_norm(hud_url, 0.30, y0, 0.30, y1, label=f"Restore Map Center #{attempt+1}", duration=0.38)
+            time.sleep(0.36)
         f_end = _capture_raw(hud_url)
         if f_end is not None:
             end_dy = detect_camera_dy(f_end)
-            if abs(end_dy) >= 0.007:
+            if abs(end_dy) >= 0.015:
                 print(f"[vs_ai] Map camera restore finished with residual dy={end_dy:+.4f}", flush=True)
     except Exception:
         pass
+
+
+def _find_glowing_with_dy(frame: np.ndarray, countries: dict[str, list[float]], cam_dy: float) -> list[int]:
+    """Call `find_glowing_countries` with `cam_dy` while remaining compatible with 2-arg test monkeypatches."""
+    try:
+        return find_glowing_countries(frame, countries, cam_dy=cam_dy)
+    except TypeError:
+        return find_glowing_countries(frame, countries)
 
 
 def _resolve_unexpected_map_prompt(
@@ -1811,16 +1917,21 @@ def _resolve_unexpected_map_prompt(
     event_cid = floating[0] if floating is not None else None
     event_name = floating[1] if floating is not None else "UnknownEvent"
     event_cands = get_event_candidate_countries(event_cid, countries)
-    if "remove" in top_txt.lower() and not has_center_card_preview(f0) and not has_modal_confirm_circle(f0):
+    if ("remove" in top_txt.lower() or event_cid == 66) and not has_center_card_preview(f0) and not has_modal_confirm_circle(f0):
         try:
             lb = read_board_countries_from_frame(perceptor, f0, countries)
             if sum(1 for u, r in lb.values() if u or r) >= 8:
-                filtered = [c for c in event_cands if lb.get(c, (0, 0))[1] > 0]
+                if event_cid == 66:
+                    # Puppet Governments (#66): ONLY countries with 0 US and 0 USSR influence are legal!
+                    filtered = [c for c in event_cands if lb.get(c, (0, 0)) == (0, 0)]
+                else:
+                    filtered = [c for c in event_cands if lb.get(c, (0, 0))[1] > 0]
                 if filtered:
                     event_cands = filtered
         except Exception:
             pass
-    glow_cands = find_glowing_countries(f0, countries)
+    init_cam_dy = detect_camera_dy(f0)
+    glow_cands = _find_glowing_with_dy(f0, countries, init_cam_dy)
     glow_set = set(glow_cands)
     seen_c: set[int] = set()
     candidates: list[int] = []
@@ -1836,6 +1947,7 @@ def _resolve_unexpected_map_prompt(
 
     clicked_any = False
     cand_idx = 0
+    last_before_cnt: int | None = None
     # Up to 24 attempts handles 7-click Marshall Plan* or Ops remainders cleanly
     for _attempt in range(24):
         f = f0 if (_attempt == 0 and f0 is not None) else _capture_raw(hud_url)
@@ -1852,10 +1964,25 @@ def _resolve_unexpected_map_prompt(
             btn_items = ocr_roi(perceptor, f, [0.80, 0.67, 0.99, 0.78])
             done_hit = next((cxy for t, _, cxy in btn_items if any(k in t.lower() for k in ("done", "continue"))), None)
             if done_hit is not None and (clicked_any or cand_idx >= len(candidates)):
+                print(f"[vs_ai] Event {event_name} -> clicking Done/Continue {done_hit}", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": done_hit[0], "ny": done_hit[1], "label": f"Done {event_name}"})
                 time.sleep(0.8)
                 return True
         if not is_map_influence_prompt(cur_top):
+            # Right after the final click (rem=1 -> 0), Playdek briefly flashes 'waitingforopponenttodecide...'
+            # for ~0.35s BEFORE displaying 'Commit Your Decision' + the right-edge Commit checkmark circle!
+            # Wait once and click Commit if it appears so Puppet Governments / East European Unrest never hang!
+            if clicked_any and (last_before_cnt == 1 or _has_glowing_right_circle(f) or has_modal_confirm_circle(f)):
+                time.sleep(0.45)
+                f_chk_c = _capture_raw(hud_url)
+                if f_chk_c is not None:
+                    cur_top_c = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_chk_c, [0.24, 0.06, 0.76, 0.13]))
+                    if "commit" in cur_top_c or _has_glowing_right_circle(f_chk_c) or has_modal_confirm_circle(f_chk_c):
+                        mx, my = find_modal_confirm_xy(f_chk_c)
+                        print(f"[vs_ai] Event {event_name} post-click Commit -> clicking ({mx:.3f}, {my:.3f})", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Commit {event_name}"})
+                        time.sleep(0.85)
+                        return True
             if any(k in cur_top for k in ("play", "waiting", "headline", "select a card", "selectacard")):
                 return clicked_any
             # Transient OCR glitch on top bar: keep advancing candidates instead of resetting cand_idx to 0!
@@ -1868,6 +1995,7 @@ def _resolve_unexpected_map_prompt(
             break
 
         before_cnt = extract_prompt_count(cur_top)
+        last_before_cnt = before_cnt
         cid_g = candidates[cand_idx]
         cam_dy = detect_camera_dy(f)
         gx, gy = countries[str(cid_g)]
@@ -2215,6 +2343,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
     capture_misses = 0
     commit_streak = 0
     modal_dismiss_streak = 0
+    gamelog_fail_key: tuple[int, int] | None = None
+    gamelog_fail_count = 0
     game_completed = False
 
     while steps < max_steps:
@@ -2787,7 +2917,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     card_boxes = ocr_roi(perceptor, frame, [0.11, 0.31, 0.34, 0.50])
                     cm = _safe_match_card(" ".join(t for t, _, _ in card_boxes), min_score=0.65)
                     if cm:
-                        modal_card_id = cm[0]
+                        # A 1-Op card (e.g. Captured Nazi Scientist #18) is NEVER legal to Space Race unless
+                        # Brezhnev Doctrine is active — reject Space-table OCR false matches!
+                        eff_s = {str(e).upper() for e in (shadow.get("active_effects") or [])}
+                        c_ops = int(CARDS_BY_ID.get(int(cm[0]), {}).get("ops", 0))
+                        if c_ops >= 2 or any("BREZHNEV" in e for e in eff_s):
+                            modal_card_id = cm[0]
                     modal_mode = "space"
                     modal_die = count_playdek_die_pips(frame, roi=(0.838, 0.585, 0.892, 0.656))
                 else:
@@ -3121,6 +3256,17 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     continue
                 # Already tried this (turn, ar) and still on SELECT_CARD -> fall through to live re-import cleanly if US is ready
                 log_lines = None
+            elif (
+                not is_us_ready
+                and shadow.get("phase") == "ACTION_ROUND"
+                and hud.get("active_side") == "USSR"
+                and waits < 2
+            ):
+                # Steam HUD explicitly shows USSR is still taking its Action Round -> wait briefly before dragging
+                # the bottom Game Log bar so we don't spam premature drags mid-USSR-turn!
+                waits += 1
+                time.sleep(0.65)
+                continue
             else:
                 log_lines = _read_latest_ussr_gamelog(hud_url, perceptor, frame, cur_log_key[0], cur_log_key[1], retries=3 if is_us_ready else 1)
 
@@ -3169,13 +3315,43 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             ok = _sync_ussr_from_gamelog_lines(engine_url, log_lines, shadow)
             if ok:
                 last_read_log_key = cur_log_key
+                gamelog_fail_key = None
+                gamelog_fail_count = 0
                 waits = 0
                 time.sleep(0.35)
                 continue
             # If the Headline/AR tab had not populated USSR's card yet (e.g. ['Turn 1,Headline Phase', 'TS'] or
-            # an empty in-progress tab), do NOT lock last_read_log_key; wait briefly and retry!
+            # an empty in-progress tab), wait briefly and retry — EXCEPT if Steam is already on US's turn and the
+            # same non-empty Game Log entry failed twice (e.g. Bear Trap discard or unmapped card), recover cleanly
+            # via import_live_steam_state instead of looping forever!
             sh_after = _req(f"{engine_url}/summary")
             if sh_after.get("decision_type") == "SELECT_CARD" or len(log_lines) < 2:
+                if gamelog_fail_key == cur_log_key:
+                    gamelog_fail_count += 1
+                else:
+                    gamelog_fail_key = cur_log_key
+                    gamelog_fail_count = 1
+                is_trap_log = any(k in re.sub(r"[^a-z]", "", " ".join(log_lines).lower()) for k in ("traproll", "trapescaped", "beartrap"))
+                if is_us_ready and (is_trap_log or (len(log_lines) >= 2 and gamelog_fail_count >= 2)):
+                    print(
+                        f"[vs_ai] USSR Game Log T{cur_log_key[0]} AR{cur_log_key[1]} could not be replayed ({gamelog_fail_count}x, trap={is_trap_log}) while Steam is on US -> syncing live state via import_live_steam_state",
+                        flush=True,
+                    )
+                    try:
+                        import_live_steam_state(hud_url, engine_url)
+                        f_eff = _capture_raw(hud_url)
+                        if f_eff is not None:
+                            sh_imp = _req(f"{engine_url}/summary")
+                            last_effect_sigs = _sync_active_effect_icons(
+                                hud_url, engine_url, perceptor, f_eff, effect_icon_cache, last_effect_sigs, shadow=sh_imp
+                            )
+                        last_read_log_key = cur_log_key
+                        gamelog_fail_key = None
+                        gamelog_fail_count = 0
+                    except Exception as exc:
+                        print(f"[vs_ai] Live board re-import failed ({exc})", flush=True)
+                    waits = 0
+                    continue
                 waits += 1
                 time.sleep(0.9)
                 continue
@@ -3316,7 +3492,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     }
                     live_board = read_board_countries_from_frame(perceptor, f_sync, countries, existing_board=existing_board or None)
                     pop_cnt = sum(1 for u, r in live_board.values() if u or r)
-                    prev_pop = sum(1 for u, r in existing_board.values() if u or r)
+                    # Compare ONLY over countries actually scanned in `live_board` (centered single-frame scan omits
+                    # ~5 clipped Nordics/South America edge countries; comparing against all 84 falsely rejects valid
+                    # alignments whenever >=4 edge countries hold influence!).
+                    prev_pop = sum(1 for cid_c in live_board if any(existing_board.get(cid_c, (0, 0))))
                     changed_est = sum(
                         1
                         for cid_c, pair_c in live_board.items()
@@ -3553,8 +3732,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 continue
             burst = 0
             cam_dy = detect_camera_dy(frame)
-            if abs(cam_dy) >= 0.035:
-                # Re-center drifted Playdek auto-camera (e.g. shifted south hiding East Germany/Poland!) before clicking
+            if abs(cam_dy) >= 0.075:
+                # Re-center severely drifted Playdek auto-camera (e.g. shifted south hiding East Germany/Poland!) before clicking;
+                # moderate offsets (|dy| < 0.075) are already compensated cleanly by `ny_adj = ny + cam_dy` + `_pan_map_for_country`.
                 _restore_map_pan(hud_url, "down" if cam_dy > 0 else "up")
                 f_rec = _capture_raw(hud_url)
                 if f_rec is not None:

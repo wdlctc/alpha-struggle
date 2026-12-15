@@ -82,7 +82,11 @@ def make_handler(bridge: ShadowEngineBridge, lock: threading.Lock):
                         rec = bridge.commit_die_roll(int(data["roller_die"]), int(data.get("opp_die", 0)))
                         self._send_json({"record": rec})
                     elif parsed.path == "/ensure_card_in_hand":
-                        res = bridge.ensure_card_in_hand(str(data["side"]), int(data["card_id"]))
+                        res = bridge.ensure_card_in_hand(
+                            str(data["side"]),
+                            int(data["card_id"]),
+                            force_from_opp=bool(data.get("force_from_opp", False)),
+                        )
                         self._send_json(res)
                     elif parsed.path == "/legal_actions":
                         self._send_json({"actions": bridge.legal_actions()})
