@@ -2378,6 +2378,29 @@ def test_lone_gunman_post_event_defcon_sync_prevents_defcon1_suicide(monkeypatch
     assert sh_after["defcon"] == 2, f"Shadow kept stale DEFCON={sh_after['defcon']} instead of syncing 2!"
 
 
+def test_floating_and_modal_card_ocr_ignore_era_and_body_dilution(monkeypatch):
+    """Both `read_floating_event_card` and `_match_card_from_ocr_boxes` must match wrapped card titles
+    cleanly even when era banners ('MID WAR') and long event body text appear in the same OCR ROI."""
+    from alpha_struggle.steam_bridge import playdek_ui as pui
+    from scripts import play_vs_steam_ai as pvs
+
+    dummy = np.zeros((640, 1024, 3), dtype=np.uint8)
+    boxes = [
+        ("MID WAR", 0.99, [0.74, 0.70]),
+        ("2", 0.99, [0.71, 0.70]),
+        ("PUPPET", 0.97, [0.74, 0.74]),
+        ("GOVERNMENTS*", 0.97, [0.74, 0.76]),
+        ("US may add 1 influence in 3 countries that currently contain no influence from either superpower.", 0.90, [0.74, 0.79]),
+    ]
+    monkeypatch.setattr(pui, "ocr_roi", lambda _p, _f, _roi: boxes)
+    res_fl = pui.read_floating_event_card(object(), dummy)
+    assert res_fl is not None and res_fl[0] == 66
+
+    res_mod = pvs._match_card_from_ocr_boxes(boxes, min_score=0.68)
+    assert res_mod is not None and res_mod[0] == 66
+
+
+
 
 
 

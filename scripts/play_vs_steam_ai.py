@@ -208,6 +208,51 @@ def _safe_match_card(
     return m
 
 
+def _match_card_from_ocr_boxes(
+    ocr_items: list[tuple[str, float, list[float]]],
+    *,
+    min_score: float = 0.72,
+    excluded_ids: set[int] | None = None,
+) -> tuple[int, str, float] | None:
+    """Match a Playdek card title from OCR boxes using filtered 1/2/3-line windows before joined fallback."""
+    _skip = (
+        "earlywar",
+        "midwar",
+        "latewar",
+        "optionalcard",
+        "resultsummary",
+        "resultpreview",
+        "targetsummary",
+        "militarycoup",
+        "spacerace",
+        "realignment",
+        "coupdefense",
+    )
+    clean_lines: list[str] = []
+    for t, _sc, _cxy in ocr_items:
+        s = t.strip()
+        if not s or len(s) > 48:
+            continue
+        sf = re.sub(r"[^a-z]", "", s.lower())
+        if not sf or any(b in sf for b in _skip):
+            continue
+        clean_lines.append(s)
+    for ln in clean_lines:
+        m_ln = _safe_match_card(ln, min_score=max(min_score, 0.76), excluded_ids=excluded_ids)
+        if m_ln is not None:
+            return m_ln
+    for win in (2, 3):
+        for idx in range(max(0, len(clean_lines) - win + 1)):
+            jw = " ".join(clean_lines[idx : idx + win])
+            if len(jw) > 64:
+                continue
+            m_w = _safe_match_card(jw, min_score=min_score, excluded_ids=excluded_ids)
+            if m_w is not None:
+                return m_w
+    joined = " ".join(clean_lines or [t for t, _, _ in ocr_items])
+    return _safe_match_card(joined, min_score=min(min_score, 0.68), excluded_ids=excluded_ids)
+
+
 def _read_grain_sales_stolen_card(
     perceptor: ScreenPerceptor,
     frame: np.ndarray,
@@ -2944,12 +2989,17 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         center_items = ocr_roi(perceptor, frame, [0.12, 0.14, 0.90, 0.72])
                         m_kind = classify_playdek_modal([t for t, _, _ in center_items])
                 if m_kind == "view_hand":
-                    # Remember revealed opponent cards (e.g. CIA Created* / Lone Gunman / Aldrich Ames)!
-                    rev_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.08, 0.20, 0.92, 0.72])])
-                    rev_ids = [int(c["card_id"]) for c in rev_cards if int(c["card_id"]) != 6]
-                    if rev_ids:
-                        _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": rev_ids, "mark_known": True})
-                        print(f"[vs_ai] Remembered USSR revealed hand ({len(rev_ids)} cards, mark_known=True): {[c['name'] for c in rev_cards if c['card_id'] != 6]}", flush=True)
+                    # Remember revealed opponent cards (e.g. CIA Created* / Lone Gunman / Aldrich Ames),
+                    # NEVER mis-syncing a "US Hand / American Hand" modal back into USSR's hand!
+                    vh_flat = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in center_items))
+                    if not any(k in vh_flat for k in ("ushand", "americanhand")):
+                        us_own = {int(c["id"]) for c in (shadow.get("us_hand") or [])}
+                        rev_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.08, 0.20, 0.92, 0.72])])
+                        all_rev = [int(c["card_id"]) for c in rev_cards if int(c["card_id"]) != 6]
+                        rev_ids = [cid_r for cid_r in all_rev if cid_r not in us_own]
+                        if rev_ids and (not all_rev or len(rev_ids) * 2 >= len(all_rev)):
+                            _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": rev_ids, "mark_known": True})
+                            print(f"[vs_ai] Remembered USSR revealed hand ({len(rev_ids)} cards, mark_known=True): {[c['name'] for c in rev_cards if int(c['card_id']) in rev_ids]}", flush=True)
                 if m_kind in ("view_hand", "defcon_change", "turn_summary", "generic_summary", "scoring_result", "coup_result", "war_result", "realign_result", "space_result", "olympic_result", "summit_result", "trap_result"):
                     modal_dismiss_streak += 1
                     _need_uncover = (
@@ -3003,12 +3053,17 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
 
             if modal_kind in ("defcon_change", "view_hand", "turn_summary", "generic_summary"):
                 if modal_kind == "view_hand":
-                    # Remember revealed opponent cards when USSR triggers CIA Created* / Lone Gunman!
-                    rev_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.08, 0.20, 0.92, 0.72])])
-                    rev_ids = [int(c["card_id"]) for c in rev_cards if int(c["card_id"]) != 6]
-                    if rev_ids:
-                        _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": rev_ids, "mark_known": True})
-                        print(f"[vs_ai] Remembered USSR revealed hand from USSR-side modal ({len(rev_ids)} cards, mark_known=True): {[c['name'] for c in rev_cards if c['card_id'] != 6]}", flush=True)
+                    # Remember revealed opponent cards when USSR triggers CIA Created*,
+                    # NEVER mis-syncing a "US Hand / American Hand" modal (Lone Gunman / Aldrich Ames) into USSR's hand!
+                    vh_flat_u = re.sub(r"[^a-z]", "", modal_low)
+                    if not any(k in vh_flat_u for k in ("ushand", "americanhand")):
+                        us_own_u = {int(c["id"]) for c in (shadow.get("us_hand") or [])}
+                        rev_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.08, 0.20, 0.92, 0.72])])
+                        all_rev_u = [int(c["card_id"]) for c in rev_cards if int(c["card_id"]) != 6]
+                        rev_ids = [cid_r for cid_r in all_rev_u if cid_r not in us_own_u]
+                        if rev_ids and (not all_rev_u or len(rev_ids) * 2 >= len(all_rev_u)):
+                            _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": rev_ids, "mark_known": True})
+                            print(f"[vs_ai] Remembered USSR revealed hand from USSR-side modal ({len(rev_ids)} cards, mark_known=True): {[c['name'] for c in rev_cards if int(c['card_id']) in rev_ids]}", flush=True)
                 mx, my = find_modal_confirm_xy(frame)
                 print(f"[vs_ai] Dismissing USSR-side info modal '{modal_kind}' -> clicking ({mx:.3f}, {my:.3f})", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss {modal_kind}"})
@@ -3062,7 +3117,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     modal_mode = "event"
                 elif modal_kind == "space_result":
                     card_boxes = ocr_roi(perceptor, frame, [0.11, 0.31, 0.34, 0.50])
-                    cm = _safe_match_card(" ".join(t for t, _, _ in card_boxes), min_score=0.65)
+                    cm = _match_card_from_ocr_boxes(card_boxes, min_score=0.68)
                     if cm:
                         # A 1-Op card (e.g. Captured Nazi Scientist #18) is NEVER legal to Space Race unless
                         # Brezhnev Doctrine is active — reject Space-table OCR false matches!
@@ -3074,7 +3129,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     modal_die = count_playdek_die_pips(frame, roi=(0.838, 0.585, 0.892, 0.656))
                 else:
                     card_boxes = ocr_roi(perceptor, frame, [0.11, 0.25, 0.35, 0.56])
-                    cm = _safe_match_card(" ".join(t for t, _, _ in card_boxes), min_score=0.65)
+                    cm = _match_card_from_ocr_boxes(card_boxes, min_score=0.68)
                     if cm:
                         modal_card_id = cm[0]
                     if modal_kind == "coup_result":
@@ -3085,6 +3140,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         modal_die = count_playdek_die_pips(frame)
                     elif modal_kind == "realign_result":
                         modal_mode = "realign"
+                        m_re = re.search(r"realignment\s+in\s+([a-z\s\.\-/]+)", modal_low)
+                        if m_re:
+                            modal_country_id = match_country_name(m_re.group(1))
                         modal_die, modal_opp_die = count_two_playdek_dice(frame)
                     elif modal_kind in ("olympic_result", "summit_result"):
                         modal_mode = "event"

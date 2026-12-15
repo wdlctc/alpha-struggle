@@ -283,14 +283,33 @@ def find_floating_event_card_xy(frame: np.ndarray) -> tuple[float, float]:
 
 
 def read_floating_event_card(perceptor: ScreenPerceptor, frame: np.ndarray) -> tuple[int, str] | None:
-    """OCR the active floating event card in Playdek's lower-right dock [0.73..0.89, 0.68..0.81]."""
+    """OCR the active floating event card in Playdek's lower-right dock (auto-scaled for 16:10 & 4:3).
+
+    Filters era/ops boilerplate and tries 1/2/3-line title windows before falling back to joined text so
+    card titles below the artwork or adjacent numbers never dilute fuzzy matching.
+    """
     fx, _fy = find_floating_event_card_xy(frame)
-    x0 = max(0.70, fx - 0.065)
-    x1 = min(0.92, fx + 0.065)
+    x0 = max(0.66, fx - 0.068)
+    x1 = min(0.92, fx + 0.068)
     boxes = ocr_roi(perceptor, frame, [x0, 0.68, x1, 0.81])
     if not boxes:
         return None
-    joined = " ".join(t for t, _, _ in boxes)
+    clean_lines: list[str] = []
+    for t, _sc, _cxy in boxes:
+        s = t.strip()
+        sf = re.sub(r"[^a-z]", "", s.lower())
+        if not sf or sf in ("earlywar", "midwar", "latewar", "optional", "event"):
+            continue
+        clean_lines.append(s)
+    for win in (1, 2, 3):
+        for i in range(max(0, len(clean_lines) - win + 1)):
+            cand = " ".join(clean_lines[i : i + win])
+            if len(cand) > 64:
+                continue
+            m = match_card_title(cand, min_score=0.72 if win == 1 else 0.70)
+            if m is not None:
+                return int(m[0]), str(m[1])
+    joined = " ".join(clean_lines or [t for t, _, _ in boxes])
     m = match_card_title(joined, min_score=0.65)
     if m is not None:
         return int(m[0]), str(m[1])
@@ -851,7 +870,7 @@ def parse_effect_card_popup(ocr_lines: list[str]) -> int | None:
     """
     from alpha_struggle.steam_bridge.perception import match_card_title
 
-    header_lines = [ln.strip() for ln in ocr_lines[:6] if ln.strip()]
+    header_lines = [ln.strip() for ln in ocr_lines[:10] if ln.strip()]
     numeric_cid: int | None = None
     for ln in header_lines[:3]:
         m_num = re.fullmatch(r"\s*#?(\d{1,3})\s*", ln)
@@ -867,9 +886,13 @@ def parse_effect_card_popup(ocr_lines: list[str]) -> int | None:
         if not re.fullmatch(r"#?\d{1,3}", ln)
         and re.sub(r"[^a-z]", "", ln.lower()) not in ("earlywar", "midwar", "latewar", "optional", "event")
     ]
-    for cand_txt in ([" ".join(title_parts[:2]), " ".join(title_parts[:3])] + title_parts[:3]):
-        if not cand_txt.strip():
-            continue
+    cands: list[str] = []
+    for win in (2, 3, 1):
+        for idx in range(max(0, len(title_parts[:8]) - win + 1)):
+            c = " ".join(title_parts[idx : idx + win]).strip()
+            if c and len(c) <= 64:
+                cands.append(c)
+    for cand_txt in cands:
         m = match_card_title(cand_txt, min_score=0.72)
         if m is not None and int(m[0]) in _VALID_EFFECT_ICON_CARD_IDS:
             return int(m[0])
