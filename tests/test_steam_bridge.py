@@ -2465,3 +2465,109 @@ def test_count_two_playdek_dice_reads_blue_and_red_dice_ignoring_noise():
     parsed = parse_die_rolls_from_text(["Result Summary", "US: 6 (+2) = 8", "USSR: 2 (+0) = 2"], needs_two_dice=True)
     assert (parsed.roller_die, parsed.opp_die) == (6, 2)
 
+
+def test_import_board_state_preserves_space_attempts_across_turn_regression():
+    """If shadow jumped early T1->T2 (clearing turn-local flags) and then re-imports T1 AR6,
+    US's recorded Turn-1 Space Race attempt MUST be preserved so model never tries to Space #30 Decolonization twice."""
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.step_count = 10
+    bridge.synced_turns = {"US": 1, "USSR": 1}
+    bridge.history = []
+    bridge._space_attempts_by_turn = {(1, "US"): 1}
+    bridge._pre_select_card_snapshot = None
+    bridge._pre_select_card_id = None
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+
+    # Simulate shadow prematurely advancing to Turn 2 (clearing persistent turn-local flags)
+    bridge.state.turn = 2
+    bridge.state.set_space_turns_used(ts.Player.US, 0)
+
+    # Re-import T1 AR6 with US holding Defectors (#103) + Decolonization (#30)
+    bridge.import_board_state(
+        {
+            "turn": 1,
+            "ar": 6,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "us_space": 1,
+            "ussr_space": 0,
+            "defcon": 2,
+            "us_hand": [103, 30],
+        }
+    )
+    assert int(bridge.state.get_space_turns_used(ts.Player.US)) == 1
+    assert bridge.state.has_flag(ts.EffectBits.SPACE_US_ATTEMPT_1)
+
+    # Select Decolonization (#30): Resolution: SPACE must NOT be legal!
+    sel_30 = next(a for a in bridge.legal_actions() if a.get("target_card_id") == 30)
+    bridge.commit_action(sel_30["flat_action_id"])
+    modes = [a["action_name"] for a in bridge.legal_actions()]
+    assert not any("Resolution: SPACE" in m for m in modes), f"SPACE should be illegal on T1 AR6 after T1 AR2 space: {modes}"
+
+
+def test_cancel_unavailable_space_rolls_back_decolonization_and_blocks_space():
+    """If model selects #30 Decolonization intending to Space it, and Steam omits 'Space Race',
+    cancel_unavailable_space() must return #30 to US's hand and mark US Space exhausted so model re-picks."""
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.step_count = 0
+    bridge.synced_turns = {"US": 1, "USSR": 1}
+    bridge.history = []
+    bridge._space_attempts_by_turn = {}
+    bridge._pre_select_card_snapshot = None
+    bridge._pre_select_card_id = None
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+
+    bridge.import_board_state(
+        {
+            "turn": 1,
+            "ar": 6,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "us_space": 1,
+            "ussr_space": 0,
+            "defcon": 2,
+            "us_hand": [103, 30],
+        }
+    )
+    sel_30 = next(a for a in bridge.legal_actions() if a.get("target_card_id") == 30)
+    bridge.commit_action(sel_30["flat_action_id"])
+    assert any("Resolution: SPACE" in a["action_name"] for a in bridge.legal_actions())
+
+    res = bridge.cancel_unavailable_space()
+    assert res["ok"] is True
+    assert res["cancelled_card_id"] == 30
+    assert res["summary"]["decision_player"] == "US"
+    assert res["summary"]["decision_type"] == "SELECT_CARD"
+    assert set(bridge.get_hand_ids("US")) == {30, 103}
+    assert int(bridge.state.get_space_turns_used(ts.Player.US)) == 2
+
+    # If Decolonization (#30) is checked again, SPACE is now permanently blocked for this turn!
+    sel_30_again = next(a for a in bridge.legal_actions() if a.get("target_card_id") == 30)
+    bridge.commit_action(sel_30_again["flat_action_id"])
+    assert not any("Resolution: SPACE" in a["action_name"] for a in bridge.legal_actions())
+
+

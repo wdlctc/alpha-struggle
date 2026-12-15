@@ -4765,7 +4765,40 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if _handle_unexpected_choice_modal(hud_url, perceptor, frame, cur_vp=cur_vp, cur_defcon=cur_d):
                     waits = 0
                     continue
-                # If the card's right-side action menu IS ALREADY OPEN but shadow's chosen mode (e.g. Coup at DEFCON 2, or Space Race already used)
+                # If the card's right-side action menu IS ALREADY OPEN but shadow's chosen mode is 'play_mode_space'
+                # (e.g. model picked USSR event #30 Decolonization intending to Space it, but US already used Space Race
+                # this turn on Steam!), NEVER fall back to PlaceInfluence and trigger USSR's event! Cancel the uncommitted
+                # card popup on Steam, roll back SelectCard in shadow with US Space marked exhausted, and let model re-pick!
+                _menu_has_other_mode = any(
+                    _match_right_button(right_items, _m_sem) is not None
+                    for _m_sem in ("play_mode_ops_influence", "play_mode_event", "play_mode_ops_realign", "play_mode_ops_coup")
+                )
+                if sem == "play_mode_space" and _menu_has_other_mode:
+                    try:
+                        _cancel_res = _req(f"{engine_url}/cancel_unavailable_space", {})
+                    except Exception:
+                        _cancel_res = {"ok": False}
+                    if _cancel_res.get("ok"):
+                        _ccid = _cancel_res.get("cancelled_card_id")
+                        print(
+                            f"[vs_ai] Requested 'play_mode_space' unavailable on Steam menu -> cancelling uncommitted card #{_ccid} & marking US Space exhausted for T{_cancel_res.get('turn')} so model re-picks!",
+                            flush=True,
+                        )
+                        if has_center_card_preview(frame):
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Cancel Unavailable Space Card Preview"})
+                            time.sleep(0.45)
+                        f_cchk = _capture_raw(hud_url)
+                        if f_cchk is not None:
+                            _r_chk = ocr_roi(perceptor, f_cchk, [0.64, 0.22, 0.99, 0.68])
+                            if any(
+                                _match_right_button(_r_chk, _m_sem) is not None
+                                for _m_sem in ("play_mode_ops_influence", "play_mode_event", "play_mode_ops_realign", "play_mode_ops_coup")
+                            ):
+                                _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": "Close Card Action Menu"})
+                                time.sleep(0.40)
+                        waits = 0
+                        continue
+                # If the card's right-side action menu IS ALREADY OPEN but shadow's chosen mode (e.g. Coup at DEFCON 2)
                 # is illegal on Steam, fall back cleanly to a visible legal mode button (preferring Place Influence -> Space Race -> Play Event)!
                 fallback_order = (
                     ("play_mode_ops_influence", ("influence", "ops_influence")),

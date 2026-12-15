@@ -300,6 +300,9 @@ class ShadowEngineBridge:
         self.step_count = 0
         self.history: list[dict[str, Any]] = []
         self.synced_turns: dict[str, int] = {"US": 0, "USSR": 0}
+        self._space_attempts_by_turn: dict[tuple[int, str], int] = {}
+        self._pre_select_card_snapshot: dict[str, Any] | None = None
+        self._pre_select_card_id: int | None = None
         if self.autosave_path is not None and self.autosave_path.exists():
             try:
                 self.load_checkpoint(self.autosave_path)
@@ -325,6 +328,9 @@ class ShadowEngineBridge:
             "step_count": int(self.step_count),
             "synced_turns": dict(self.synced_turns),
             "history": self.history[-60:],
+            "space_attempts_by_turn": {
+                f"{t}:{s}": int(n) for (t, s), n in getattr(self, "_space_attempts_by_turn", {}).items()
+            },
         }
         tmp = out.with_suffix(out.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
@@ -340,6 +346,13 @@ class ShadowEngineBridge:
         self.step_count = int(payload.get("step_count", 0))
         self.synced_turns = dict(payload.get("synced_turns", {"US": 0, "USSR": 0}))
         self.history = list(payload.get("history", []))
+        self._space_attempts_by_turn = {}
+        for k_sp, v_sp in (payload.get("space_attempts_by_turn") or {}).items():
+            if ":" in str(k_sp):
+                t_s, side_s = str(k_sp).split(":", 1)
+                self._space_attempts_by_turn[(int(t_s), side_s.upper())] = int(v_sp)
+        self._pre_select_card_snapshot = None
+        self._pre_select_card_id = None
         return {"ok": True, "path": str(inp), "summary": self.summary()}
 
     def sync_board_countries(
@@ -483,6 +496,28 @@ class ShadowEngineBridge:
             if bit is not None:
                 st.set_flag(int(bit))
 
+        # Preserve per-turn Space Race attempt counts even across premature TURN_CLEANUP turn-regression
+        # imports (e.g. shadow briefly jumped T1->T2 clearing SPACE_US_ATTEMPT_1 before re-importing T1 AR6!).
+        sp_map = getattr(self, "_space_attempts_by_turn", {})
+        for side_s, pl_enum, data_key in (
+            ("US", ts.Player.US, "us_space_used"),
+            ("USSR", ts.Player.USSR, "ussr_space_used"),
+        ):
+            recorded = int(sp_map.get((turn, side_s), 0))
+            if data.get(data_key) is not None:
+                recorded = max(recorded, int(data[data_key]))
+            if recorded == 0:
+                hist_sp = sum(
+                    1
+                    for rec in getattr(self, "history", [])
+                    if int(rec.get("turn", 0)) == turn
+                    and rec.get("side") == side_s
+                    and "Resolution: SPACE" in str(rec.get("action_name", ""))
+                )
+                recorded = max(recorded, hist_sp)
+            if recorded > int(st.get_space_turns_used(pl_enum)):
+                st.set_space_turns_used(pl_enum, min(2, recorded))
+
         # Apply discard & removed piles (preserve prior discard/removed history on re-import so Star Wars / SALT / deck tracking stay accurate!)
         explicit_discard = data.get("discard_pile")
         explicit_removed = data.get("removed_pile")
@@ -519,6 +554,8 @@ class ShadowEngineBridge:
         self.step_count = int(data.get("step_count", 0))
         self.history = [{"step": 0, "turn": turn, "ar": ar, "side": "IMPORT", "action_name": f"Imported Steam T{turn} AR{ar}", "vp": int(st.victory_points), "defcon": int(st.defcon)}]
         self.synced_turns = {"US": 0, "USSR": 0}
+        self._pre_select_card_snapshot = None
+        self._pre_select_card_id = None
 
         if "us_hand" in data and data["us_hand"] is not None:
             us_hand_clean = [int(c) for c in data["us_hand"] if int(c) != 6]
@@ -594,6 +631,9 @@ class ShadowEngineBridge:
         self.step_count = 0
         self.history = []
         self.synced_turns = {"US": 0, "USSR": 0}
+        self._space_attempts_by_turn = {}
+        self._pre_select_card_snapshot = None
+        self._pre_select_card_id = None
         self._autosave()
 
     def advance_deterministic(self) -> None:
@@ -1079,9 +1119,34 @@ class ShadowEngineBridge:
         ActionEncoder = _get_action_encoder()
         ctx = self.state.ctx()
         side = "US" if ctx.decision_player == ts.Player.US else "USSR"
+        turn_before = int(self.state.turn)
         act_name = ActionEncoder.get_action_name(self.state, int(flat_action_id))
+        # Snapshot uncommitted US ACTION_ROUND SelectCard so we can cleanly roll back & mark Space exhausted
+        # if Steam's right-side action menu reveals Space Race is unavailable for the selected card!
+        if (
+            ctx.decision_player == ts.Player.US
+            and ctx.decision_type == ts.DecisionType.SELECT_CARD
+            and int(ctx.resolving_card) == 0
+            and self.state.current_phase == ts.Phase.ACTION_ROUND
+        ):
+            self._pre_select_card_snapshot = self.state.to_save_dict()
+            dec_pre = _decode_ui_intent(self.state, int(flat_action_id))
+            self._pre_select_card_id = dec_pre.get("target_card_id")
+        else:
+            self._pre_select_card_snapshot = None
+            self._pre_select_card_id = None
         ts.Engine.step_flat(self.state, int(flat_action_id), auto_advance=False, macro_influence=self.macro_influence)
         self.advance_deterministic()
+        sp_map = getattr(self, "_space_attempts_by_turn", None)
+        if sp_map is None:
+            sp_map = {}
+            self._space_attempts_by_turn = sp_map
+        if "Resolution: SPACE" in act_name:
+            sp_map[(turn_before, side)] = min(2, int(sp_map.get((turn_before, side), 0)) + 1)
+        for s_name, pl_e in (("US", ts.Player.US), ("USSR", ts.Player.USSR)):
+            cur_u = int(self.state.get_space_turns_used(pl_e))
+            if cur_u > 0 and int(self.state.turn) == turn_before:
+                sp_map[(turn_before, s_name)] = max(int(sp_map.get((turn_before, s_name), 0)), cur_u)
         self.step_count += 1
         rec = {
             "step": self.step_count,
@@ -1096,6 +1161,42 @@ class ShadowEngineBridge:
         self.history.append(rec)
         self._autosave()
         return rec
+
+    def cancel_unavailable_space(self) -> dict[str, Any]:
+        """Roll back an uncommitted US ACTION_ROUND SelectCard when Steam's menu lacks Space Race,
+        mark US Space Race attempts exhausted for this turn, and let the policy re-pick a legal card."""
+        ts = _get_ts()
+        snap = getattr(self, "_pre_select_card_snapshot", None)
+        ctx = self.state.ctx()
+        if (
+            snap is None
+            or ctx.decision_player != ts.Player.US
+            or ctx.decision_type != ts.DecisionType.SELECT_PLAY_MODE
+            or int(ctx.resolving_card) != 0
+            or self.state.current_phase != ts.Phase.ACTION_ROUND
+        ):
+            return {"ok": False, "error": "cannot_cancel_select_card"}
+        cancelled_cid = getattr(self, "_pre_select_card_id", None)
+        self.state = ts.state_from_save_dict(snap)
+        self.state.set_space_turns_used(ts.Player.US, 2)
+        sp_map = getattr(self, "_space_attempts_by_turn", None)
+        if sp_map is None:
+            sp_map = {}
+            self._space_attempts_by_turn = sp_map
+        sp_map[(int(self.state.turn), "US")] = 2
+        self._pre_select_card_snapshot = None
+        self._pre_select_card_id = None
+        if self.history and "SelectCard" in str(self.history[-1].get("action_name", "")):
+            self.history.pop()
+            self.step_count = max(0, self.step_count - 1)
+        self._autosave()
+        return {
+            "ok": True,
+            "cancelled_card_id": cancelled_cid,
+            "turn": int(self.state.turn),
+            "ar": int(self.state.action_round),
+            "summary": self.summary(),
+        }
 
     def commit_die_roll(self, roller_die: int, opp_die: int = 0) -> dict[str, Any]:
         """Inject an observed Steam die roll (1..6, plus optional opponent die 1..6) into the shadow engine."""
