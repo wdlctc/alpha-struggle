@@ -3370,6 +3370,25 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         flush=True,
                     )
 
+        # Phase-mismatch guard: if Steam is clearly on 'Select a Card to Headline' (HEADLINE phase)
+        # while shadow is still stuck in ACTION_ROUND (e.g. after an End-of-Turn phantom import),
+        # NEVER try to play The China Card (#6) or click AR PlayMode buttons during Headline — re-sync live Headline!
+        if shadow.get("phase") == "ACTION_ROUND" and (
+            "selectacardtoheadline" in top_flat
+            or (bool(hud.get("is_headline")) and "headline" in top_flat and "waiting" not in top_flat)
+        ):
+            print(
+                f"[vs_ai] Steam is on HEADLINE ('{top_txt}') while shadow is still in T{shadow['turn']} AR{shadow['ar']} ACTION_ROUND -> re-syncing live HEADLINE!",
+                flush=True,
+            )
+            try:
+                import_live_steam_state(hud_url, engine_url, override_phase="HEADLINE", override_player="US", override_ar=0)
+            except Exception as exc:
+                print(f"[vs_ai] Headline phase re-sync failed ({exc})", flush=True)
+            waits = 0
+            time.sleep(0.45)
+            continue
+
         # Query 1573 Elo proposal and act!
         prop = _req(f"{engine_url}/propose_action")["proposal"]
         if prop is None or prop["side"] != "US":

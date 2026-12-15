@@ -543,13 +543,23 @@ class ShadowEngineBridge:
                 want_n = max(1, min(9, int(raw_ucnt)))
             else:
                 want_n = max(1, min(9, inferred_n))
+            _scoring_ids = {1, 2, 3, 37, 38, 79, 81}
             cur_u = self.get_hand_ids("USSR")
+            # Evict scoring cards from USSR's synthesized hidden hand back to DRAW_DECK so end-of-turn
+            # cleanup NEVER triggers a bogus "held scoring card" phantom terminal on Turn 1/4/7!
+            for sc_id in list(cur_u):
+                if sc_id in _scoring_ids:
+                    st.set_card_location(sc_id, ts.CardLocation.DRAW_DECK)
+                    cur_u.remove(sc_id)
             while len(cur_u) > want_n:
                 st.set_card_location(cur_u.pop(), ts.CardLocation.DRAW_DECK)
             if len(cur_u) < want_n:
+                ordered_cids = [c for c in range(1, 111) if c != 6 and c not in _scoring_ids] + [
+                    c for c in (1, 2, 3, 37, 38, 79, 81)
+                ]
                 for src_loc in (ts.CardLocation.DRAW_DECK, ts.CardLocation.DISCARD_PILE):
-                    for c in range(1, 111):
-                        if c == 6 or c in obs_us_set:
+                    for c in ordered_cids:
+                        if c in obs_us_set:
                             continue
                         if st.get_card_location(c) == src_loc:
                             st.set_card_location(c, ts.CardLocation.HAND_USSR_UNKNOWN)

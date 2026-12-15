@@ -1863,6 +1863,46 @@ def test_restore_active_opponent_event_response_truman_doctrine():
     assert int(sh["resolving_card_id"]) == 19
 
 
+def test_import_board_state_does_not_fill_ussr_hidden_hand_with_scoring_cards():
+    from alpha_struggle.engine_loader import load_ts_engine
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+
+    ts = load_ts_engine()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.step_count = 0
+    bridge.synced_turns = {"US": 1, "USSR": 1}
+    bridge.history = []
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+
+    # Importing T1 AR6 without an explicit USSR hand must fill USSR's hidden hand from NON-scoring cards first,
+    # preventing phantom "held scoring card" end-of-turn game overs!
+    bridge.import_board_state(
+        {
+            "turn": 1,
+            "ar": 6,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": 5,
+            "defcon": 3,
+            "countries": {"7": [5, 0], "8": [4, 0], "14": [0, 5], "15": [0, 5]},
+            "us_hand": [24, 33],
+            "ussr_hand_count": 2,
+            "preserve_existing": False,
+        }
+    )
+    ussr_ids = set(bridge.get_hand_ids("USSR"))
+    assert ussr_ids.isdisjoint({1, 2, 3, 37, 38, 79, 81}), f"USSR hidden hand got scoring cards: {ussr_ids}"
+
+
+
 
 
 

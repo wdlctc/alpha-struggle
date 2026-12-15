@@ -761,19 +761,25 @@ def import_live_steam_state(
     except Exception:
         pass
     frame = _capture_raw(hud_url)
-    # Dismiss any Round/Turn Continue banner or open info/scoring modal covering the map before scanning!
-    for _dismiss_i in range(3):
+    # Dismiss any Round/Turn Continue banner, End-of-Turn curtain, or open info/scoring modal before scanning!
+    for _dismiss_i in range(6):
         cont_items = ocr_roi(perceptor, frame, [0.80, 0.67, 0.99, 0.78])
         cont_hit = next((cxy for t, _, cxy in cont_items if "continue" in t.lower()), None)
         if cont_hit is not None:
             _req(f"{hud_url}/api/click_norm", {"nx": cont_hit[0], "ny": cont_hit[1], "label": "Dismiss Banner Before Import"})
-            time.sleep(0.90)
+            time.sleep(0.95)
             frame = _capture_raw(hud_url)
             continue
         if has_modal_confirm_circle(frame):
             mx, my = find_modal_confirm_xy(frame)
             _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Modal Before Import"})
-            time.sleep(0.80)
+            time.sleep(0.85)
+            frame = _capture_raw(hud_url)
+            continue
+        # If Playdek is mid-transition on End of Turn (before next Turn's Headline deal finishes), wait briefly!
+        top_probe = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.22, 0.04, 0.78, 0.13])))
+        if "endofturn" in top_probe or "dofturn" in top_probe:
+            time.sleep(0.90)
             frame = _capture_raw(hud_url)
             continue
         break
