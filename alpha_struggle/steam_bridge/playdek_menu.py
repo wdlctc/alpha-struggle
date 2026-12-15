@@ -92,7 +92,14 @@ def classify_playdek_screen(lines: list[str]) -> str:
         return "paused"
     if "startgame" in flat and ("standardgame" in flat or "influencehandicap" in flat or "offlinecreate" in flat):
         return "create_game"
-    if "creategame" in flat and ("gamelist" in flat or "offlinegamelist" in flat or "tutorial" in flat):
+    if (
+        "onlinecreate" in flat
+        or "invitefriend" in flat
+        or "onlinegamelist" in flat
+        or ("online" in flat and "creategame" in flat and "offline" not in flat)
+    ):
+        return "online_menu"
+    if "creategame" in flat and ("offlinegamelist" in flat or ("gamelist" in flat and "online" not in flat) or "tutorial" in flat):
         return "offline_game_list"
     if "playoffline" in flat and ("playonline" in flat or "options" in flat or "credits" in flat):
         return "main_menu"
@@ -276,6 +283,12 @@ def create_new_offline_game(
         if screen == "main_menu":
             xy = _find_text_xy(items, ("play offline",)) or (0.180, 0.620)
             _click(hud_url, xy[0], xy[1], "Main Menu -> PLAY OFFLINE")
+            time.sleep(1.0)
+            continue
+
+        if screen == "online_menu":
+            xy = _find_text_xy(items, ("back",)) or (0.179, 0.932)
+            _click(hud_url, xy[0], xy[1], "Online Menu -> BACK")
             time.sleep(1.0)
             continue
 
