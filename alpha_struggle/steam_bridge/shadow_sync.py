@@ -883,6 +883,64 @@ class ShadowEngineBridge:
             "swapped_from_ussr": swapped_from_ussr,
         }
 
+    def sync_grain_sales_card(self, card_id: int) -> dict[str, Any]:
+        """Replace shadow's randomly drawn Grain Sales to Soviets (#67) stolen card (`ctx.pending_op_card`)
+        with the exact real USSR hand card revealed on Steam, so AlphaStruggle evaluates the REAL stolen
+        card and decides itself whether to play it (Event / Ops / Space) or Return It (`CONFIRM_DONE`)!
+        """
+        ts = _get_ts()
+        self.advance_deterministic()
+        ctx = self.state.ctx()
+        if (
+            ctx.decision_player != ts.Player.US
+            or int(ctx.resolving_card) != 67
+            or ctx.decision_type != ts.DecisionType.SELECT_PLAY_MODE
+        ):
+            return {
+                "ok": False,
+                "error": "not_in_grain_sales_decision",
+                "resolving_card_id": int(ctx.resolving_card),
+                "decision_type": str(ctx.decision_type).split(".")[-1],
+            }
+        cid = int(card_id)
+        if cid in (6, 67) or cid not in CARDS_BY_ID:
+            return {"ok": False, "error": "invalid_card_id", "card_id": cid}
+        old_pcid = int(ctx.pending_op_card)
+        us_other_hand = {c for c in self.get_hand_ids("US") if c != old_pcid}
+        if cid in us_other_hand:
+            return {"ok": False, "error": "card_in_us_hand", "card_id": cid}
+        if cid == old_pcid:
+            self.state.set_card_location(cid, ts.CardLocation.HAND_US_KNOWN)
+            return {
+                "ok": True,
+                "already_synced": True,
+                "card_id": cid,
+                "card_name": CARDS_BY_ID[cid]["name"],
+            }
+
+        prev_loc = self.state.get_card_location(cid)
+        ussr_hand_locs = (ts.CardLocation.HAND_USSR_UNKNOWN, ts.CardLocation.HAND_USSR_KNOWN)
+        if old_pcid > 0 and old_pcid in CARDS_BY_ID:
+            if prev_loc in ussr_hand_locs:
+                # Exact 1-for-1 swap inside USSR's hand: put simulated draw back into USSR's hand
+                self.state.set_card_location(old_pcid, prev_loc)
+            elif prev_loc in (ts.CardLocation.DRAW_DECK, ts.CardLocation.DISCARD_PILE, ts.CardLocation.REMOVED_FROM_GAME):
+                # Real stolen card wasn't in shadow's guessed USSR hand -> return simulated draw to prev_loc
+                # so USSR's hand size stays completely invariant!
+                self.state.set_card_location(old_pcid, prev_loc)
+            else:
+                self.state.set_card_location(old_pcid, ts.CardLocation.DRAW_DECK)
+
+        self.state.set_card_location(cid, ts.CardLocation.HAND_US_KNOWN)
+        ctx.pending_op_card = cid
+        self._autosave()
+        return {
+            "ok": True,
+            "previous_card_id": old_pcid,
+            "card_id": cid,
+            "card_name": CARDS_BY_ID[cid]["name"],
+        }
+
     def legal_actions(self) -> list[dict[str, Any]]:
         """Return all currently legal flat actions with decoded UI intent and human-readable names."""
         ts = _get_ts()

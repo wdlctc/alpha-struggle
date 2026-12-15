@@ -208,6 +208,48 @@ def _safe_match_card(
     return m
 
 
+def _read_grain_sales_stolen_card(
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+    us_hand_ids: set[int] | None = None,
+    pending_op_card_id: int = 0,
+    top_txt: str = "",
+) -> int | None:
+    """Identify the real USSR card drawn by Playdek for Grain Sales to Soviets (#67).
+
+    Checks (1) zoomed center card preview header, (2) lower-right floating card dock, and (3) top bar
+    prompt text, excluding #6 (China Card), #67 (Grain Sales itself), and cards already held by US.
+    """
+    excluded = (set(us_hand_ids or set()) - {int(pending_op_card_id or 0)}) | {6, 67}
+    # 1. Zoomed center card preview (Playdek displays the stolen card prominently in the center)
+    if has_center_card_preview(frame):
+        c_gs = ocr_roi(perceptor, frame, [0.30, 0.14, 0.70, 0.56])
+        # Try individual top title lines first, then joined top title lines (handles 2-line titles & Scoring cards)
+        top_lines = [t for t, _, cxy in c_gs if float(cxy[1]) <= 0.34] or [t for t, _, _ in c_gs[:4]]
+        for ln in top_lines[:3]:
+            m_ln = _safe_match_card(ln, min_score=0.74, excluded_ids=excluded)
+            if m_ln is not None:
+                return int(m_ln[0])
+        if len(top_lines) >= 2:
+            for k in (2, 3):
+                m_j = _safe_match_card(" ".join(top_lines[:k]), min_score=0.72, excluded_ids=excluded)
+                if m_j is not None:
+                    return int(m_j[0])
+        m_all = _safe_match_card(" ".join(t for t, _, _ in c_gs[:6]), min_score=0.70, excluded_ids=excluded)
+        if m_all is not None:
+            return int(m_all[0])
+    # 2. Lower-right floating event card dock
+    gs_fl = read_floating_event_card(perceptor, frame)
+    if gs_fl is not None and int(gs_fl[0]) not in excluded:
+        return int(gs_fl[0])
+    # 3. Top bar prompt text (e.g. "Play Europe Scoring?" or "Play <Card>?")
+    if top_txt:
+        m_top = _safe_match_card(top_txt, min_score=0.78, excluded_ids=excluded)
+        if m_top is not None:
+            return int(m_top[0])
+    return None
+
+
 _PENDING_DEFCON_JUMP: int | None = None
 _PENDING_VP_JUMP: int | None = None
 _PENDING_VP_JUMP_COUNT: int = 0
@@ -2337,6 +2379,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
     last_read_log_key: tuple[int, int] | None = None
     last_board_sync_key: tuple[int, int] | None = None
     last_tehran_sync_key: tuple[int, int] | None = None
+    last_grain_sales_sync_key: tuple[int, int] | None = None
     effect_icon_cache: dict[str, int] = {}
     last_effect_sigs: list[str] = []
     last_ussr_floating_cid: tuple[int, int, int] | None = None  # (turn, ar, card_id)
@@ -2526,7 +2569,33 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 # before the banner clears gets swallowed!
                 time.sleep(0.75)
                 continue
-            # Also handle Grain Sales ("Return It") and optional right-edge blue banners ("Done / Decline / Skip / Pass / End Turn")
+            # Grain Sales to Soviets (#67) "Return It" banner: NEVER blindly click Return It before AlphaStruggle
+            # evaluates the REAL stolen USSR card! If shadow is still awaiting USSR Headline/substeps, hand off
+            # shadow into US SELECT_PLAY_MODE (rcid=67) first so the model makes the Play vs Return It decision!
+            return_hit = next(
+                (
+                    (t, cxy)
+                    for t, _, cxy in cont_items
+                    if float(cxy[0]) >= 0.87
+                    and any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("returnit", "returncard"))
+                ),
+                None,
+            )
+            if return_hit is not None:
+                if shadow["decision_player"] == "USSR":
+                    if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
+                        waits = 0
+                        continue
+                if shadow["decision_player"] == "US" and int(shadow.get("resolving_card_id", 0)) == 67:
+                    # Fall through to Section 5 where the real stolen card is synced into shadow & AlphaStruggle decides!
+                    pass
+                elif waits >= 4:
+                    print(f"[vs_ai] Unaligned 'Return It' fallback after {waits} waits -> clicking {return_hit[1]}", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": return_hit[1][0], "ny": return_hit[1][1], "label": f"Banner {return_hit[0]}"})
+                    waits = 0
+                    time.sleep(0.45)
+                    continue
+            # Also handle optional right-edge blue banners ("Done / Decline / Skip / Pass / End Turn")
             # Restrict x >= 0.87 so we never accidentally click Game Log tooltip text on the left side of this ROI!
             opt_hit = next(
                 (
@@ -2535,7 +2604,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     if float(cxy[0]) >= 0.87
                     and any(
                         k in re.sub(r"[^a-z]", "", t.lower())
-                        for k in ("returnit", "returncard", "endturn", "decline", "nothanks")
+                        for k in ("endturn", "decline", "nothanks")
                     )
                 ),
                 None,
@@ -2702,6 +2771,31 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             # (alongside the zoomed card preview)! Never use `_has_right_action_menu(frame)` here:
             # China's red map flag inside [0.72..0.98, 0.26..0.58] triggers its saturation check
             # even on a bare map, which would skip clicking the floating event/ops card!
+            # If Grain Sales (#67) is active and a zoomed card preview is currently showing the stolen USSR card,
+            # read & sync the REAL stolen card into shadow BEFORE closing the preview or querying `/propose_action`!
+            if (
+                int(shadow.get("resolving_card_id", 0)) == 67
+                and shadow.get("decision_type") == "SELECT_PLAY_MODE"
+                and last_grain_sales_sync_key != (int(shadow["turn"]), int(shadow["ar"]))
+            ):
+                us_hand_set_su = {int(c["id"]) for c in (shadow.get("us_hand") or [])}
+                cur_pcid_su = int(shadow.get("pending_op_card_id") or 0)
+                su_stolen = _read_grain_sales_stolen_card(
+                    perceptor,
+                    frame,
+                    us_hand_ids=us_hand_set_su,
+                    pending_op_card_id=cur_pcid_su,
+                    top_txt=top_txt,
+                )
+                if su_stolen is not None:
+                    gs_res_su = _req(f"{engine_url}/sync_grain_sales_card", {"card_id": su_stolen})
+                    if gs_res_su.get("ok"):
+                        last_grain_sales_sync_key = (int(shadow["turn"]), int(shadow["ar"]))
+                        shadow = _req(f"{engine_url}/summary")
+                        print(
+                            f"[vs_ai] Synced Grain Sales (#67) real stolen USSR card -> #{su_stolen} ({gs_res_su.get('card_name', '')}) for AlphaStruggle decision!",
+                            flush=True,
+                        )
             cur_right_items = ocr_roi(perceptor, frame, [0.65, 0.22, 0.99, 0.72])
             _right_menu_ready = _right_menu_ocr_ready(cur_right_items)
             if not _right_menu_ready and has_center_card_preview(frame):
@@ -2734,10 +2828,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 and shadow["decision_type"] in ("SELECT_PLAY_MODE", "SELECT_OP_MODE", "CHOOSE_TIMING_BRANCH")
                 and shadow.get("allow_early_stop")
             ):
-                # e.g. Junta with zero USSR influence in CA/SA: shadow is SELECT_OP_MODE with allow_early_stop=True,
-                # and model chooses CONFIRM_DONE (Pass) -> do NOT click the floating card (which just opens a zoomed preview)!
+                # e.g. Junta with zero USSR influence in CA/SA, OR Grain Sales (#67) where AlphaStruggle
+                # explicitly decides to Return It (CONFIRM_DONE) after seeing the real stolen USSR card!
                 try:
-                    _p_check = _req(f"{engine_url}/propose")
+                    _p_check = (_req(f"{engine_url}/propose_action") or {}).get("proposal") or {}
                     if _p_check.get("ui_intent") == "confirm_done":
                         _skip_floating_for_done = True
                 except Exception:
@@ -3162,6 +3256,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     None,
                 )
                 if q_btn is not None:
+                    if "returnit" in re.sub(r"[^a-z]", "", q_btn[0].lower()):
+                        if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
+                            waits = 0
+                            continue
                     print(f"[vs_ai] Question prompt '{top_txt}' -> clicking '{q_btn[0]}' at {q_btn[1]}", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": q_btn[1][0], "ny": q_btn[1][1], "label": f"Question {q_btn[0]}"})
                     waits = 0
@@ -3530,6 +3628,41 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         frame = f_sync
             except Exception as exc:
                 print(f"[vs_ai] Pre-AR board alignment skipped ({exc})", flush=True)
+
+        # Grain Sales to Soviets (#67): sync Steam's REAL randomly drawn USSR hand card into shadow's
+        # `pending_op_card` BEFORE querying AlphaStruggle so the model evaluates the REAL stolen card and
+        # decides itself whether to play it (Event / Ops / Space) or Return It (`CONFIRM_DONE`)!
+        if (
+            int(shadow.get("resolving_card_id", 0)) == 67
+            and shadow.get("decision_type") == "SELECT_PLAY_MODE"
+            and last_grain_sales_sync_key != ar_board_key
+        ):
+            us_hand_set_gs = {int(c["id"]) for c in (shadow.get("us_hand") or [])}
+            cur_pcid_gs = int(shadow.get("pending_op_card_id") or 0)
+            steam_stolen_cid = _read_grain_sales_stolen_card(
+                perceptor,
+                frame,
+                us_hand_ids=us_hand_set_gs,
+                pending_op_card_id=cur_pcid_gs,
+                top_txt=top_txt,
+            )
+            if steam_stolen_cid is not None:
+                gs_res = _req(f"{engine_url}/sync_grain_sales_card", {"card_id": steam_stolen_cid})
+                if gs_res.get("ok"):
+                    last_grain_sales_sync_key = ar_board_key
+                    shadow = _req(f"{engine_url}/summary")
+                    print(
+                        f"[vs_ai] Synced Grain Sales (#67) real stolen USSR card -> #{steam_stolen_cid} ({gs_res.get('card_name', '')}) for AlphaStruggle decision!",
+                        flush=True,
+                    )
+            elif waits < 3:
+                if waits == 2 and not has_center_card_preview(frame):
+                    fx_gs, fy_gs = find_floating_event_card_xy(frame)
+                    print(f"[vs_ai] Grain Sales (#67) stolen card not readable yet -> clicking floating card ({fx_gs:.3f},{fy_gs:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": fx_gs, "ny": fy_gs, "label": "Reveal Grain Sales Stolen Card"})
+                waits += 1
+                time.sleep(0.45)
+                continue
 
         # Our Man in Tehran (#108): sync Steam's real revealed top-5 Draw Deck row ([0.29, 0.54, 0.71, 0.69])
         # into shadow PEEKED_TEMP BEFORE querying AlphaStruggle so the model evaluates the REAL 5 cards!
@@ -4219,52 +4352,63 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             continue
 
         if intent in ("play_mode", "op_mode"):
-            # Grain Sales to Soviets (#67): Steam draws a real random card from opponent's hidden hand while
-            # shadow drew a different simulated USSR card (`pending_op_card_id`). Remember the real revealed USSR
-            # card (`mark_known=True`) and, if it does NOT match shadow's drawn card (or is Scoring/unreadable),
-            # click "Return It" + commit CONFIRM_DONE so both sides stay 100% aligned and US plays Grain Sales' 2 Ops!
-            if rcid == 67 and shadow.get("decision_type") == "SELECT_PLAY_MODE":
-                gs_stolen = read_floating_event_card(perceptor, frame)
-                steam_stolen_cid = int(gs_stolen[0]) if gs_stolen is not None else None
-                if steam_stolen_cid is None and has_center_card_preview(frame):
-                    c_gs = ocr_roi(perceptor, frame, [0.30, 0.14, 0.70, 0.56])
-                    m_gs = _safe_match_card(" ".join(t for t, _, _ in c_gs[:6]), min_score=0.68)
-                    if m_gs is not None and int(m_gs[0]) != 67:
-                        steam_stolen_cid = int(m_gs[0])
-                if steam_stolen_cid is not None and steam_stolen_cid not in (6, 67):
-                    try:
-                        _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": [steam_stolen_cid], "mark_known": True})
-                    except Exception:
-                        pass
-                shadow_stolen_cid = int(shadow.get("pending_op_card_id") or 0)
-                if steam_stolen_cid is None or steam_stolen_cid != shadow_stolen_cid or steam_stolen_cid in SCORING_CARD_IDS:
-                    if has_center_card_preview(frame):
-                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Grain Sales Preview"})
-                        time.sleep(0.45)
-                        f_gs = _capture_raw(hud_url)
-                        if f_gs is not None:
-                            frame = f_gs
-                    gs_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
-                    ret_hit = next(
-                        (cxy for t, _, cxy in gs_items if any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("returnit", "returncard", "return"))),
-                        None,
-                    )
-                    if ret_hit is not None:
-                        ret_act = _pick_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done")
-                        if ret_act is not None:
-                            print(
-                                f"[vs_ai] Grain Sales (#67) stolen card mismatch (steam=#{steam_stolen_cid} vs shadow=#{shadow_stolen_cid}) "
-                                f"-> clicking 'Return It' {ret_hit} & taking 2 Ops cleanly!",
-                                flush=True,
-                            )
-                            _req(f"{hud_url}/api/click_norm", {"nx": ret_hit[0], "ny": ret_hit[1], "label": "Grain Sales Return It"})
-                            _req(f"{engine_url}/commit_action", {"flat_action_id": ret_act["flat_action_id"]})
-                            steps += 1
-                            waits = 0
-                            time.sleep(0.75)
-                            continue
+            # Grain Sales to Soviets (#67): the real stolen USSR card was ALREADY synced into shadow before
+            # `/propose_action`, so AlphaStruggle's own decision governs (Play Event/Ops/Space vs Return It)!
+            # Only fall back to "Return It" if OCR completely failed to identify the stolen card after retries.
+            if rcid == 67 and shadow.get("decision_type") == "SELECT_PLAY_MODE" and last_grain_sales_sync_key != ar_board_key:
+                gs_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
+                ret_hit = next(
+                    (cxy for t, _, cxy in gs_items if any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("returnit", "returncard", "return"))),
+                    None,
+                )
+                if ret_hit is not None:
+                    ret_act = _pick_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done")
+                    if ret_act is not None:
+                        print(
+                            f"[vs_ai] Grain Sales (#67) stolen card unreadable after retries -> fallback 'Return It' {ret_hit} & take 2 Ops",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": ret_hit[0], "ny": ret_hit[1], "label": "Grain Sales Return It Fallback"})
+                        _req(f"{engine_url}/commit_action", {"flat_action_id": ret_act["flat_action_id"]})
+                        steps += 1
+                        waits = 0
+                        time.sleep(0.75)
+                        continue
             sem = prop.get("semantic_button", "")
+            # For Grain Sales (#67) playing a stolen USSR event for Ops, Playdek sometimes shows a 2-step
+            # "Conduct Operations First" menu before revealing "Place Influence / Coup Attempt / Realignment Rolls".
+            if rcid == 67 and sem in ("play_mode_ops_influence", "play_mode_ops_coup", "play_mode_ops_realign"):
+                ops_first_btn = _match_right_button(right_items, "play_mode_ops_first")
+                exact_op_btn = _match_right_button(right_items, sem.replace("play_mode_ops_", "op_mode_"))
+                if (
+                    ops_first_btn is not None
+                    and exact_op_btn is None
+                    and "conductoperations" in re.sub(r"[^a-z]", "", ops_first_btn[0].lower())
+                ):
+                    print(
+                        f"[vs_ai] Grain Sales (#67) opening stolen USSR card Ops submenu -> '{ops_first_btn[0]}' {ops_first_btn[1]}",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": ops_first_btn[1][0], "ny": ops_first_btn[1][1], "label": ops_first_btn[0]})
+                    waits = 0
+                    time.sleep(0.55)
+                    continue
             btn = _match_right_button(right_items, sem)
+            if (
+                btn is None
+                and rcid == 67
+                and sem == "play_mode_event"
+                and int(shadow.get("pending_op_card_id") or 0) in SCORING_CARD_IDS
+            ):
+                # Stolen Scoring card played as EVENT via Grain Sales -> match "Score <Region>" / "Play <Region> Scoring"
+                btn = next(
+                    (
+                        (t, cxy)
+                        for t, _, cxy in right_items
+                        if float(cxy[0]) >= 0.76 and any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("scoring", "score", "play"))
+                    ),
+                    None,
+                )
             if btn is None:
                 # If a blocking wide or narrow result modal (e.g. Coup / Olympic Games / Summit / Scoring) is open, dismiss it first!
                 if _has_glowing_right_circle(frame) or has_modal_confirm_circle(frame):
@@ -4414,17 +4558,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             continue
 
         if intent == "confirm_done":
-            if has_center_card_preview(frame) and rcid != 108:
-                print("[vs_ai] Closing zoomed card preview before Confirm Done -> (0.500, 0.450)", flush=True)
-                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Confirm Done"})
-                time.sleep(0.50)
-                f_new = _capture_raw(hud_url)
-                if f_new is not None:
-                    frame = f_new
-            done_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
             done_kws = ("donotdiscard", "donot", "return", "done", "decline", "skip", "pass", "cancel", "continue", "finish")
             if rcid == 108:
                 done_kws = ("donotdiscard", "discard", "donot", "return", "done", "confirm", "continue", "finish")
+            elif rcid == 67:
+                done_kws = ("returnit", "returncard", "return", "done", "decline", "skip", "pass")
+            done_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
             done_hit = next(
                 (
                     cxy
@@ -4434,13 +4573,30 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 ),
                 None,
             )
+            if done_hit is None and has_center_card_preview(frame) and rcid != 108:
+                print("[vs_ai] Closing zoomed card preview before Confirm Done -> (0.500, 0.450)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Confirm Done"})
+                time.sleep(0.50)
+                f_new = _capture_raw(hud_url)
+                if f_new is not None:
+                    frame = f_new
+                    done_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
+                    done_hit = next(
+                        (
+                            cxy
+                            for t, _, cxy in done_items
+                            if float(cxy[0]) >= 0.84
+                            and any(k in re.sub(r"[^a-z]", "", t.lower()) for k in done_kws)
+                        ),
+                        None,
+                    )
             tx, ty = done_hit if done_hit is not None else (0.960, 0.420)
-            print(f"[vs_ai] [US T{turn} AR{prop['ar']}] Confirm Done -> ({tx:.3f},{ty:.3f})", flush=True)
+            print(f"[vs_ai] [US T{turn} AR{prop['ar']}] Confirm Done -> ({tx:.3f},{ty:.3f}) | US win {float(prop.get('us_win_prob', 0.5))*100:.1f}%", flush=True)
             _req(f"{hud_url}/api/click_norm", {"nx": tx, "ny": ty, "label": "Confirm Done"})
             _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
             steps += 1
             waits = 0
-            time.sleep(0.35)
+            time.sleep(0.55 if rcid == 67 else 0.35)
             continue
 
         print(f"[vs_ai] Unhandled US intent '{intent}' ({prop['action_name']}). Pausing.", flush=True)

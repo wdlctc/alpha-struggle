@@ -110,6 +110,9 @@ def make_handler(bridge: ShadowEngineBridge, lock: threading.Lock):
                     elif parsed.path == "/sync_peeked_cards":
                         res = bridge.sync_peeked_cards(list(data.get("card_ids") or []))
                         self._send_json(res)
+                    elif parsed.path == "/sync_grain_sales_card":
+                        res = bridge.sync_grain_sales_card(int(data["card_id"]))
+                        self._send_json(res)
                     elif parsed.path == "/sync_active_effects":
                         res = bridge.sync_active_effects(
                             active_card_ids=list(data.get("active_card_ids") or []),

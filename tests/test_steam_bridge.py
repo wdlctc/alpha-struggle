@@ -2219,6 +2219,87 @@ def test_puppet_governments_map_prompt_filters_empty_and_clicks_post_waiting_com
     assert any("Commit Puppet Governments" in lbl for lbl in labels), f"Missed post-waiting Commit: {labels}"
 
 
+def test_sync_grain_sales_card_updates_pending_op_and_preserves_hand_counts():
+    """Grain Sales (#67) must sync the real Steam stolen USSR card into `pending_op_card` so AlphaStruggle
+    decides itself whether to play it (Event / Ops / Space) or Return It (`CONFIRM_DONE`), preserving hand counts!"""
+    from alpha_struggle.engine_loader import load_ts_engine
+
+    ts = load_ts_engine()
+    # 1. Play real stolen 4-Op card (#31 Red Scare/Purge) for 4 Ops Influence!
+    b1 = _make_test_bridge()
+    b1.import_board_state(
+        {
+            "turn": 6,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": 10,
+            "defcon": 3,
+            "us_hand": [67, 21, 72, 54, 53],
+            "ussr_hand_count": 5,
+            "preserve_existing": False,
+        }
+    )
+    b1.commit_action(next(a for a in b1.legal_actions() if a.get("target_card_id") == 67)["flat_action_id"])
+    b1.commit_action(next(a for a in b1.legal_actions() if a.get("semantic_button") == "play_mode_event")["flat_action_id"])
+    ussr_cnt_before = len(b1.get_hand_ids("USSR"))
+    res = b1.sync_grain_sales_card(31)
+    assert res["ok"] is True and res["card_id"] == 31
+    assert b1.summary()["pending_op_card_id"] == 31
+    assert len(b1.get_hand_ids("USSR")) == ussr_cnt_before
+    # Model chooses OPS_INFLUENCE on #31 -> receives 4 full Ops!
+    b1.commit_action(next(a for a in b1.legal_actions() if a.get("semantic_button") == "play_mode_ops_influence")["flat_action_id"])
+    assert b1.summary()["decision_type"] == "POINT_NODE"
+    assert b1.summary()["remaining_steps"] == 4
+
+    # 2. Sync real stolen Scoring card (#1 Asia Scoring) -> legal actions are [EVENT, Return It],
+    #    and when model chooses Return It (CONFIRM_DONE), #1 returns to HAND_USSR_KNOWN and US gets Grain Sales' 2 Ops!
+    b2 = _make_test_bridge()
+    b2.import_board_state(
+        {
+            "turn": 6,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": 10,
+            "defcon": 3,
+            "us_hand": [67, 21, 72, 54, 53],
+            "ussr_hand_count": 5,
+            "preserve_existing": False,
+        }
+    )
+    b2.commit_action(next(a for a in b2.legal_actions() if a.get("target_card_id") == 67)["flat_action_id"])
+    b2.commit_action(next(a for a in b2.legal_actions() if a.get("semantic_button") == "play_mode_event")["flat_action_id"])
+    res2 = b2.sync_grain_sales_card(1)
+    assert res2["ok"] is True and res2["card_id"] == 1
+    sems = {a.get("semantic_button") for a in b2.legal_actions()}
+    assert sems == {"play_mode_event", "confirm_done"}
+    b2.commit_action(next(a for a in b2.legal_actions() if a.get("ui_intent") == "confirm_done")["flat_action_id"])
+    assert b2.state.get_card_location(1) == ts.CardLocation.HAND_USSR_KNOWN
+    assert b2.summary()["decision_type"] == "SELECT_OP_MODE"
+    assert b2.summary()["pending_op_card_id"] == 67
+
+
+def test_read_grain_sales_stolen_card_ignores_self_and_us_hand(monkeypatch):
+    """`_read_grain_sales_stolen_card` reads the real stolen card from zoomed center preview or floating dock,
+    never returning #67 (Grain Sales itself), #6 (China Card), or a card already in US's own hand."""
+    from scripts import play_vs_steam_ai as pvs
+
+    dummy = np.zeros((640, 1024, 3), dtype=np.uint8)
+
+    # Case 1: Zoomed center preview shows #31 (Red Scare/Purge)
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: True)
+    monkeypatch.setattr(pvs, "ocr_roi", lambda _p, _f, _roi: [("RED SCARE / PURGE", 0.98, [0.50, 0.22]), ("All Operations cards...", 0.95, [0.50, 0.45])])
+    monkeypatch.setattr(pvs, "read_floating_event_card", lambda _p, _f: (67, "Grain Sales to Soviets"))
+    assert pvs._read_grain_sales_stolen_card(object(), dummy, us_hand_ids={21, 72}, pending_op_card_id=12) == 31
+
+    # Case 2: No center preview; floating dock shows #67 (self) -> must NOT return 67; falls back to top_txt
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: False)
+    assert pvs._read_grain_sales_stolen_card(object(), dummy, us_hand_ids={21, 72}, top_txt="Play Asia Scoring?") == 1
+    assert pvs._read_grain_sales_stolen_card(object(), dummy, us_hand_ids={21, 72}, top_txt="Select Use For Event Card") is None
+
+
+
 
 
 
