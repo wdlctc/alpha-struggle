@@ -2295,8 +2295,88 @@ def test_read_grain_sales_stolen_card_ignores_self_and_us_hand(monkeypatch):
 
     # Case 2: No center preview; floating dock shows #67 (self) -> must NOT return 67; falls back to top_txt
     monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: False)
+    monkeypatch.setattr(pvs, "ocr_roi", lambda _p, _f, _roi: [("MID WAR", 0.99, [0.40, 0.16])])
     assert pvs._read_grain_sales_stolen_card(object(), dummy, us_hand_ids={21, 72}, top_txt="Play Asia Scoring?") == 1
     assert pvs._read_grain_sales_stolen_card(object(), dummy, us_hand_ids={21, 72}, top_txt="Select Use For Event Card") is None
+
+    # Case 3: Wrapped 2-line title sitting below artwork (y=0.38..0.44) surrounded by era boilerplate + long event body
+    monkeypatch.setattr(
+        pvs,
+        "ocr_roi",
+        lambda _p, _f, _roi: [
+            ("MID WAR", 0.99, [0.42, 0.16]),
+            ("3", 0.99, [0.34, 0.16]),
+            ("CUBAN MISSILE", 0.98, [0.45, 0.39]),
+            ("CRISIS*", 0.98, [0.45, 0.43]),
+            ("Set the DEFCON level to 2. Any Coup Attempt by your opponent results in Global Thermonuclear War.", 0.95, [0.45, 0.54]),
+        ],
+    )
+    assert pvs._read_grain_sales_stolen_card(object(), dummy, us_hand_ids={21, 72}) == 40
+
+
+def test_lone_gunman_post_event_defcon_sync_prevents_defcon1_suicide(monkeypatch):
+    """Exact T5 AR1 regression: US plays Lone Gunman (#62) ResolveEventFirst at DEFCON=3; USSR's free 1-Op
+    coup drops live Steam top-bar DEFCON to 2. `_align_shadow_to_us_event` MUST sync DEFCON=2 from top bar
+    before returning control to US SELECT_OP_MODE so AlphaStruggle never coups a battleground at DEFCON 2!"""
+    from scripts import play_vs_steam_ai as pvs
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 5,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": -4,
+            "defcon": 3,
+            "us_hand": [62, 33, 41, 45, 64],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"57": [0, 1], "15": [0, 3], "7": [4, 0], "14": [0, 4]})
+    # US plays #62 Lone Gunman -> ResolveEventFirst -> USSR now has 1-Op SELECT_OP_MODE
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_card_id") == 62)["flat_action_id"])
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("semantic_button") in ("play_mode_event", "play_mode_event_first"))["flat_action_id"])
+    assert bridge.summary()["decision_player"] == "USSR"
+    assert bridge.summary()["decision_type"] == "SELECT_OP_MODE"
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/propose_action"):
+            acts = bridge.legal_actions()
+            return {"proposal": {**acts[0], "side": bridge.summary()["decision_player"]}}
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        if url.endswith("/sync_scalars"):
+            return bridge.sync_scalars(defcon=payload.get("defcon"))
+        if url.endswith("/sync_board_countries"):
+            return {"changed_countries": 0}
+        raise AssertionError(f"Unexpected call: {url} {payload}")
+
+    dummy = np.zeros((640, 1024, 3), dtype=np.uint8)
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: True)
+    # Steam live top-bar DEFCON already dropped to 2 from USSR's Lone Gunman coup!
+    monkeypatch.setattr(pvs, "detect_defcon_from_top_bar", lambda _f: 2)
+
+    ok = pvs._align_shadow_to_us_event(
+        "http://hud",
+        "http://mock",
+        object(),
+        dummy,
+        {"57": [0.504, 0.586]},
+        {"defcon": 2, "ar": 1, "active_side": "US"},
+        bridge.summary(),
+    )
+    assert ok is True
+    sh_after = bridge.summary()
+    assert sh_after["decision_player"] == "US"
+    assert sh_after["decision_type"] == "SELECT_OP_MODE"
+    assert sh_after["defcon"] == 2, f"Shadow kept stale DEFCON={sh_after['defcon']} instead of syncing 2!"
+
 
 
 

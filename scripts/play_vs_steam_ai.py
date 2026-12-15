@@ -217,27 +217,61 @@ def _read_grain_sales_stolen_card(
 ) -> int | None:
     """Identify the real USSR card drawn by Playdek for Grain Sales to Soviets (#67).
 
-    Checks (1) zoomed center card preview header, (2) lower-right floating card dock, and (3) top bar
-    prompt text, excluding #6 (China Card), #67 (Grain Sales itself), and cards already held by US.
+    Scans the full card-display region [0.16..0.82, 0.12..0.62] (covers centered previews, left-shifted
+    cards beside the right action menu, and dialog previews) using 1/2/3-line sliding windows so card
+    titles below the artwork (y~0.34..0.46) are matched cleanly without body-text dilution, then falls
+    back to the lower-right floating card dock and top-bar prompt text.
     """
     excluded = (set(us_hand_ids or set()) - {int(pending_op_card_id or 0)}) | {6, 67}
-    # 1. Zoomed center card preview (Playdek displays the stolen card prominently in the center)
-    if has_center_card_preview(frame):
-        c_gs = ocr_roi(perceptor, frame, [0.30, 0.14, 0.70, 0.56])
-        # Try individual top title lines first, then joined top title lines (handles 2-line titles & Scoring cards)
-        top_lines = [t for t, _, cxy in c_gs if float(cxy[1]) <= 0.34] or [t for t, _, _ in c_gs[:4]]
-        for ln in top_lines[:3]:
-            m_ln = _safe_match_card(ln, min_score=0.74, excluded_ids=excluded)
+    _boilerplate = (
+        "earlywar",
+        "midwar",
+        "latewar",
+        "optionalcard",
+        "playevent",
+        "placeinfluence",
+        "coupattempt",
+        "realignment",
+        "spacerace",
+        "returnit",
+        "conductoperations",
+        "resolveevent",
+        "selectuse",
+        "commityourdecision",
+    )
+
+    def _match_lines_window(ocr_items: list[tuple[str, float, list[float]]]) -> int | None:
+        clean_lines: list[str] = []
+        for t, _sc, _cxy in ocr_items:
+            s = t.strip()
+            if not s or len(s) > 48:
+                continue
+            sf = re.sub(r"[^a-z]", "", s.lower())
+            if not sf or any(b in sf for b in _boilerplate):
+                continue
+            clean_lines.append(s)
+        # Try exact/single-line title match first, then 2-line and 3-line adjacent windows (handles wrapped titles!)
+        for ln in clean_lines:
+            m_ln = _safe_match_card(ln, min_score=0.78, excluded_ids=excluded)
             if m_ln is not None:
                 return int(m_ln[0])
-        if len(top_lines) >= 2:
-            for k in (2, 3):
-                m_j = _safe_match_card(" ".join(top_lines[:k]), min_score=0.72, excluded_ids=excluded)
-                if m_j is not None:
-                    return int(m_j[0])
-        m_all = _safe_match_card(" ".join(t for t, _, _ in c_gs[:6]), min_score=0.70, excluded_ids=excluded)
-        if m_all is not None:
-            return int(m_all[0])
+        for win in (2, 3):
+            for idx in range(max(0, len(clean_lines) - win + 1)):
+                joined_w = " ".join(clean_lines[idx : idx + win])
+                if len(joined_w) > 64:
+                    continue
+                m_w = _safe_match_card(joined_w, min_score=0.76, excluded_ids=excluded)
+                if m_w is not None:
+                    return int(m_w[0])
+        return None
+
+    # 1. Card preview / left-shifted menu card / center dialog [0.16..0.82, 0.12..0.62]
+    #    (always scan when center preview is visible, OR check narrow center-left card region [0.22..0.72, 0.12..0.60])
+    roi_gs = [0.16, 0.12, 0.82, 0.62] if has_center_card_preview(frame) else [0.22, 0.12, 0.72, 0.60]
+    c_gs = ocr_roi(perceptor, frame, roi_gs)
+    hit_c = _match_lines_window(c_gs)
+    if hit_c is not None:
+        return hit_c
     # 2. Lower-right floating event card dock
     gs_fl = read_floating_event_card(perceptor, frame)
     if gs_fl is not None and int(gs_fl[0]) not in excluded:
@@ -1655,13 +1689,28 @@ def _align_shadow_to_us_event(
             return True
         return False
 
-    # 3. ACTION_ROUND: first check if USSR is merely finishing the event half of a US Resolve-Event-First card (e.g. Che / De-Stalinization / Warsaw Pact)!
+    # 3. ACTION_ROUND: first check if USSR is merely finishing the event half of a US Resolve-Event-First card (e.g. Che / Lone Gunman / De-Stalinization / Warsaw Pact)!
     if phase == "ACTION_ROUND" and shadow.get("decision_player") == "USSR" and shadow.get("decision_type") != "SELECT_CARD":
         _finish_current_ussr_card_substeps(engine_url)
         sh_now = _req(f"{engine_url}/summary")
         if sh_now.get("decision_player") == "US":
+            # Immediately sync live top-bar DEFCON (e.g. USSR just couped a battleground during Lone Gunman #62 / Che #107
+            # dropping DEFCON 3->2!) BEFORE AlphaStruggle chooses US's post-event Ops — prevents DEFCON-1 suicide!
+            d_live_post = detect_defcon_from_top_bar(frame)
+            if d_live_post is None and hud.get("defcon") is not None:
+                d_live_post = int(hud["defcon"])
+            if d_live_post is not None and 2 <= int(d_live_post) <= 5 and int(d_live_post) != int(sh_now.get("defcon", 5)):
+                try:
+                    _req(f"{engine_url}/sync_scalars", {"defcon": int(d_live_post)})
+                    print(
+                        f"[vs_ai] Post-event DEFCON sync -> {sh_now.get('defcon')}->{d_live_post} before US {sh_now['decision_type']}",
+                        flush=True,
+                    )
+                    sh_now = _req(f"{engine_url}/summary")
+                except Exception:
+                    pass
             print(
-                f"[vs_ai] Model-driven post-event US Ops handoff ready -> US {sh_now['decision_type']} (pcid={sh_now.get('pending_op_card_id')}, rcid={sh_now.get('resolving_card_id')})",
+                f"[vs_ai] Model-driven post-event US Ops handoff ready -> US {sh_now['decision_type']} (pcid={sh_now.get('pending_op_card_id')}, rcid={sh_now.get('resolving_card_id')}, DEFCON={sh_now.get('defcon')})",
                 flush=True,
             )
             return True
@@ -2470,6 +2519,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         hud = last_hud
         if not has_center_card_preview(frame):
             _sync_live_hud_scalars(engine_url, hud, shadow)
+        elif hud.get("defcon") is not None:
+            # Top-bar DEFCON strip (y=0.00..0.06) is NEVER occluded by a center card preview (y=0.14..0.72);
+            # always sync DEFCON even when a card preview is open (prevents stale DEFCON=3 coups after Lone Gunman)!
+            _sync_live_hud_scalars(engine_url, {"defcon": hud["defcon"]}, shadow)
 
         # 0b. Ensure PLAYER HAND tab is selected — EXCEPT when Star Wars* (#85) or SALT Negotiations* (#43)
         # intentionally opened the DISCARD tab to select a card from the Discard Pile!
@@ -3048,7 +3101,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                                 modal_country_id = mc
                                 break
 
-                # Never misattribute US's own just-played card modal (e.g. Captured Nazi Scientist Space Race, Korean War, etc.) to USSR!
+                # Never misattribute US's own just-played card modal (e.g. Captured Nazi Scientist Space Race, Korean War, etc.) to USSR
+                # when shadow is already on USSR's NEXT Action Round (`SELECT_CARD`).
+                # CRITICAL EXCEPTION: when `shadow["decision_type"] != "SELECT_CARD"` (e.g. US played Lone Gunman #62 or
+                # Che #107 with ResolveEventFirst and shadow is actively waiting for USSR's event Coup/Ops!), this modal
+                # IS USSR's event action (and may drop DEFCON 3->2!) — NEVER dismiss it without syncing into shadow!
                 last_sel_side: str | None = None
                 last_sel_cid: int | None = None
                 for rec in reversed(shadow.get("history", [])[-5:]):
@@ -3057,9 +3114,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         last_sel_side = str(rec.get("side", ""))
                         last_sel_cid = int(m_sel.group(1))
                         break
-                if shadow.get("waiting_for_die") is None and last_sel_side == "US" and (
-                    (modal_card_id is not None and modal_card_id == last_sel_cid)
-                    or (modal_kind == "space_result" and hud.get("active_side") == "US")
+                if (
+                    shadow.get("waiting_for_die") is None
+                    and shadow.get("decision_type") == "SELECT_CARD"
+                    and last_sel_side == "US"
+                    and (
+                        (modal_card_id is not None and modal_card_id == last_sel_cid)
+                        or (modal_kind == "space_result" and hud.get("active_side") == "US")
+                    )
                 ):
                     print(
                         f"[vs_ai] Modal '{modal_kind}' card #{modal_card_id} belongs to US's just-played card (#{last_sel_cid}) -> dismissing only",
@@ -3839,6 +3901,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
 
         # Execute US action by intent
         if intent == "country" and prop.get("target_country_id") is not None:
+            # HARD DEFCON-1 SUICIDE GUARD: if Steam is on 'Select Coup Country' and live top-bar DEFCON is already 2
+            # while shadow still thinks DEFCON >= 3, NEVER click a battleground country! Sync DEFCON=2 and re-query!
+            if "selectcoup" in top_flat and COUNTRIES_BY_ID.get(int(prop["target_country_id"]), {}).get("battleground"):
+                live_d_bg = detect_defcon_from_top_bar(frame)
+                if live_d_bg is not None and int(live_d_bg) <= 2 and int(shadow.get("defcon", 5)) > 2:
+                    print(
+                        f"[vs_ai] Pre-Coup-Target DEFCON-1 guard blocked battleground #{prop['target_country_id']} "
+                        f"(shadow DEFCON={shadow.get('defcon')} vs Steam={live_d_bg}) -> syncing DEFCON & re-querying!",
+                        flush=True,
+                    )
+                    _req(f"{engine_url}/sync_scalars", {"defcon": int(live_d_bg)})
+                    waits = 0
+                    continue
             # If Steam ALREADY moved past Headline (AR >= 1) while shadow is catching up on a pre-resolved Headline event
             # (e.g. Marshall Plan* resolved via _resolve_unexpected_map_prompt), commit in shadow only without clicking Steam!
             if prop.get("phase") == "HEADLINE" and ((hud.get("ar") or 0) >= 1 or "playyouraction" in top_flat):
@@ -4375,6 +4450,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         time.sleep(0.75)
                         continue
             sem = prop.get("semantic_button", "")
+            # HARD DEFCON-1 SUICIDE GUARD: before clicking CoupAttempt, always cross-check live top-bar DEFCON!
+            # If Steam's real DEFCON already dropped to 2 (e.g. from USSR's Lone Gunman / Che coup) while shadow
+            # still thinks DEFCON >= 3, sync DEFCON=2 immediately and re-query AlphaStruggle before couping!
+            if sem in ("play_mode_ops_coup", "op_mode_coup"):
+                live_d_guard = detect_defcon_from_top_bar(frame)
+                if live_d_guard is not None and 2 <= int(live_d_guard) <= 5 and int(live_d_guard) != int(shadow.get("defcon", 5)):
+                    print(
+                        f"[vs_ai] Pre-Coup DEFCON guard caught drift (shadow={shadow.get('defcon')} vs Steam={live_d_guard}) -> syncing DEFCON & re-querying model!",
+                        flush=True,
+                    )
+                    _req(f"{engine_url}/sync_scalars", {"defcon": int(live_d_guard)})
+                    waits = 0
+                    continue
             # For Grain Sales (#67) playing a stolen USSR event for Ops, Playdek sometimes shows a 2-step
             # "Conduct Operations First" menu before revealing "Place Influence / Coup Attempt / Realignment Rolls".
             if rcid == 67 and sem in ("play_mode_ops_influence", "play_mode_ops_coup", "play_mode_ops_realign"):
