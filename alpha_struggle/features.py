@@ -75,6 +75,7 @@ MAX_ATTENDED_CARDS = 32
 CARD_DEFCON_STATIC_DIM = 2
 CARD_DEFCON_DYN_DIM = 2
 CARD_DEFCON_FEAT_DIM = CARD_DEFCON_STATIC_DIM + CARD_DEFCON_DYN_DIM  # 4
+CARD_EVENT_STATUS_DIM = 4
 
 
 def split_raw_obs(obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -393,6 +394,152 @@ def compute_card_defcon_features(
 
     dyn = torch.stack([lethal_to_me, trap_for_opp], dim=-1)  # (B, 110, 2)
     return torch.cat([static_b, dyn], dim=-1)  # (B, 110, 4)
+
+
+def compute_card_event_status(
+    board: torch.Tensor,
+    cards: torch.Tensor,
+    glob: torch.Tensor,
+    card_side: torch.Tensor,
+    card_is_scoring: torch.Tensor,
+) -> torch.Tensor:
+    """Compute exact 4-dim per-card event cancellation & prerequisite status `(B, 110, 4)` from public state.
+
+    Matches C++ `CardHandlers::can_trigger_event` & `event_has_effect` (`card_dispatcher.cpp:129-300`):
+      0: event_canceled         (permanently/currently prevented: Socialist Govts, Arab-Israeli War,
+                                 Willy Brandt, Muslim Rev, Flower Power, OPEC, Cambridge Five in Late War, China Card)
+      1: precond_blocked        (prerequisite unmet right now: NATO, Solidarity, Star Wars, UN Intervention,
+                                 Defectors on US AR, Our Man in Tehran, Kitchen Debates, One Small Step,
+                                 Wargames, Special Relationship)
+      2: opp_event_safe_for_ops (opponent-associated card whose event is canceled or blocked -> safe free Ops!)
+      3: precond_or_bonus_met   (precondition satisfied OR conditional bonus/upgrade active: above gated cards +
+                                 Glasnost/Reformer, KAL-007/SK, Terrorism/IHC, Reformer/VP, NORAD/Canada,
+                                 Ussuri/China, Arms Race/MilOps, Special Relationship+NATO)
+    """
+    B = glob.shape[0]
+    device = glob.device
+    dtype = glob.dtype
+
+    canceled = torch.zeros(B, NUM_CARDS, device=device, dtype=dtype)
+    blocked = torch.zeros(B, NUM_CARDS, device=device, dtype=dtype)
+    met = torch.zeros(B, NUM_CARDS, device=device, dtype=dtype)
+
+    # Public global state (verified against observation.cpp & constants.hpp)
+    i_am_us = glob[:, 61] > 0.5                          # (B,)
+    us_vp = torch.where(i_am_us, glob[:, 0], -glob[:, 0])
+    defcon_is_2 = (glob[:, 1] > 0.35) & (glob[:, 1] < 0.45)
+    my_mil = glob[:, 2]
+    opp_mil = glob[:, 3]
+    my_space = glob[:, 4]
+    opp_space = glob[:, 5]
+    us_space = torch.where(i_am_us, my_space, opp_space)
+    ussr_space = torch.where(i_am_us, opp_space, my_space)
+    turn_ge_8 = glob[:, 6] >= 0.75                       # Late War (turn 8..10)
+    phasing_is_me = glob[:, 8] > 0.0
+    is_action_round = torch.round(glob[:, 9] * 6.0) == 2.0
+    us_holds_china = torch.where(i_am_us, glob[:, 10] > 0.0, glob[:, 10] < 0.0)
+
+    # Persistent effect flags: globals[12 + bit]
+    def eff(bit: int) -> torch.Tensor:
+        return glob[:, 12 + bit] > 0.5
+
+    nato_active = eff(0)
+    marshall_played = eff(3)
+    warsaw_played = eff(4)
+    quagmire_active = eff(14)
+    camp_david_played = eff(24)
+    iron_lady_played = eff(25)
+    north_sea_oil_played = eff(26)
+    reformer_played = eff(28)
+    evil_empire_played = eff(30)
+    jp2_played = eff(32)
+    awacs_played = eff(35)
+    ihc_played = eff(36)
+    tear_down_played = eff(38)
+
+    # Board control queries (my_ctrl = board[..., 5], opp_ctrl = board[..., 6], is_bg = board[..., 4])
+    my_ctrl = board[..., 5] > 0.5    # (B, 84)
+    opp_ctrl = board[..., 6] > 0.5   # (B, 84)
+    us_ctrl = torch.where(i_am_us.unsqueeze(-1), my_ctrl, opp_ctrl)
+    ussr_ctrl = torch.where(i_am_us.unsqueeze(-1), opp_ctrl, my_ctrl)
+    is_bg = board[..., 4] > 0.5
+
+    us_ctrl_canada = us_ctrl[:, 0]
+    us_ctrl_uk = us_ctrl[:, 1]
+    us_ctrl_me = us_ctrl[:, 21:31].any(dim=-1)
+    us_ctrl_sk = us_ctrl[:, 44]
+    us_bgs = (us_ctrl & is_bg).sum(dim=-1)
+    ussr_bgs = (ussr_ctrl & is_bg).sum(dim=-1)
+    us_leads_bgs = us_bgs > ussr_bgs
+
+    # Relative card side (+1 my event, -1 opp event, 0 neutral)
+    my_sign = torch.where(i_am_us, 1.0, -1.0).to(dtype).unsqueeze(-1)  # (B, 1)
+    rel_side = card_side.to(dtype).unsqueeze(0) * my_sign              # (B, 110)
+    is_opp_card = rel_side < -0.5
+
+    # UN Intervention check: does MY_HAND contain any opponent-side non-scoring card?
+    my_hand = cards[..., SLOT_MY_HAND] > 0.5
+    non_scoring = card_is_scoring.to(dtype).unsqueeze(0) < 0.5
+    has_opp_card_for_un = (my_hand & is_opp_card & non_scoring).any(dim=-1)
+
+    # --- Dim 0: Permanently / currently canceled events (0-indexed = card_id - 1) ---
+    canceled[:, 6 - 1] = 1.0                                      # #6 The China Card (no event)
+    canceled[:, 7 - 1] = iron_lady_played.to(dtype)               # #7 Socialist Governments
+    canceled[:, 13 - 1] = camp_david_played.to(dtype)             # #13 Arab-Israeli War
+    canceled[:, 55 - 1] = tear_down_played.to(dtype)              # #55 Willy Brandt
+    canceled[:, 56 - 1] = awacs_played.to(dtype)                  # #56 Muslim Revolution
+    canceled[:, 59 - 1] = evil_empire_played.to(dtype)            # #59 Flower Power
+    canceled[:, 61 - 1] = north_sea_oil_played.to(dtype)          # #61 OPEC
+    canceled[:, 104 - 1] = turn_ge_8.to(dtype)                    # #104 Cambridge Five (not in Late War)
+
+    # --- Dim 1: Precondition unmet right now & Dim 3: Precondition / conditional bonus satisfied ---
+    nato_ok = marshall_played | warsaw_played
+    solidarity_ok = jp2_played
+    star_wars_ok = us_space > (ussr_space + 1e-4)
+    un_ok = has_opp_card_for_un
+    defectors_blocked = i_am_us & is_action_round & phasing_is_me
+    tehran_ok = us_ctrl_me
+    kitchen_ok = us_leads_bgs
+    one_small_step_ok = (my_space + 1e-4) < opp_space
+    wargames_ok = defcon_is_2
+    spec_rel_ok = us_ctrl_uk
+
+    blocked[:, 21 - 1] = (~nato_ok).to(dtype)                     # #21 NATO
+    blocked[:, 32 - 1] = (~un_ok).to(dtype)                       # #32 UN Intervention
+    blocked[:, 48 - 1] = (~kitchen_ok).to(dtype)                  # #48 Kitchen Debates
+    blocked[:, 80 - 1] = (~one_small_step_ok).to(dtype)           # #80 One Small Step
+    blocked[:, 85 - 1] = (~star_wars_ok).to(dtype)                # #85 Star Wars
+    blocked[:, 100 - 1] = (~wargames_ok).to(dtype)                # #100 Wargames
+    blocked[:, 101 - 1] = (~solidarity_ok).to(dtype)              # #101 Solidarity
+    blocked[:, 103 - 1] = defectors_blocked.to(dtype)             # #103 Defectors
+    blocked[:, 105 - 1] = (~spec_rel_ok).to(dtype)                # #105 Special Relationship
+    blocked[:, 108 - 1] = (~tehran_ok).to(dtype)                  # #108 Our Man in Tehran
+
+    # Precondition-gated cards when ACTIVE & SATISFIED
+    met[:, 21 - 1] = nato_ok.to(dtype)
+    met[:, 32 - 1] = un_ok.to(dtype)
+    met[:, 48 - 1] = kitchen_ok.to(dtype)
+    met[:, 80 - 1] = one_small_step_ok.to(dtype)
+    met[:, 85 - 1] = star_wars_ok.to(dtype)
+    met[:, 100 - 1] = wargames_ok.to(dtype)
+    met[:, 101 - 1] = solidarity_ok.to(dtype)
+    met[:, 103 - 1] = (~defectors_blocked).to(dtype)
+    met[:, 105 - 1] = (us_ctrl_uk & nato_active).to(dtype)        # #105 full NATO +2 inf +2 VP upgrade
+    met[:, 108 - 1] = tehran_ok.to(dtype)
+
+    # Conditional amplifier / upgrade cards when bonus condition is LIVE
+    met[:, 39 - 1] = (my_mil > (opp_mil + 1e-4)).to(dtype)        # #39 Arms Race (leading Mil Ops)
+    met[:, 76 - 1] = us_holds_china.to(dtype)                     # #76 Ussuri River (US has China -> 4 Asia inf)
+    met[:, 87 - 1] = (us_vp < -1e-4).to(dtype)                    # #87 The Reformer (USSR leads VP -> 6 Europe inf)
+    met[:, 89 - 1] = us_ctrl_sk.to(dtype)                         # #89 KAL-007 (SK US-ctrl -> free Ops/Realign)
+    met[:, 90 - 1] = reformer_played.to(dtype)                    # #90 Glasnost (Reformer played -> free Ops/Realign)
+    met[:, 92 - 1] = ihc_played.to(dtype)                         # #92 Terrorism (IHC played -> US discards 2)
+    met[:, 106 - 1] = (us_ctrl_canada & (~quagmire_active)).to(dtype)  # #106 NORAD (Canada US-ctrl & no Quagmire)
+
+    # --- Dim 2: Opponent card safe to play for free Operations (canceled OR precondition blocked!) ---
+    opp_safe = (is_opp_card & ((canceled > 0.5) | (blocked > 0.5))).to(dtype)
+
+    return torch.stack([canceled, blocked, opp_safe, met], dim=-1)  # (B, 110, 4)
 
 
 def default_region_scoring_tensor(device: torch.device) -> torch.Tensor:

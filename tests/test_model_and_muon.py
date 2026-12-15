@@ -294,3 +294,100 @@ def test_v4_defcon_warm_start_zero_leakage_and_grads():
         assert mod.card_defcon_proj.weight.grad.abs().sum().item() > 0.0
         assert mod.priv_defcon_proj.weight.grad is not None
     opt.step()
+
+
+def test_card_event_status_cancellations_preconditions_and_v5_model():
+    """Verify exact C++ engine cancellation, prerequisite, safe-for-Ops, and bonus rules + v5 model."""
+    from alpha_struggle.content_table import build_static_content_tables
+    from alpha_struggle.features import CARD_EVENT_STATUS_DIM, SLOT_MY_HAND, compute_card_event_status
+
+    tables = build_static_content_tables()
+    card_side = torch.from_numpy(tables.card_side)
+    card_is_scoring = torch.from_numpy(tables.card_is_scoring)
+
+    # Row 0: US @ Early War Turn 3 AR, nothing canceled/played, tied space, DEFCON=3, no ME/UK/BG lead
+    # Row 1: US @ Late War Turn 9 AR, Camp David + Iron Lady + AWACS + North Sea Oil + Tear Down + Evil Empire +
+    #        Marshall + JP2 + Reformer + NATO + IHC played, US leads Space/BGs, controls UK+SK+Iran+Canada, DEFCON=2,
+    #        holds a USSR non-scoring card (#7) -> UN Intervention unlocked!
+    board = torch.zeros(2, 84, 26, dtype=torch.float32)
+    cards = torch.zeros(2, 110, 14, dtype=torch.float32)
+    glob = torch.zeros(2, 100, dtype=torch.float32)
+
+    # Row 0
+    glob[0, 1] = 3.0 / 5.0
+    glob[0, 6] = 3.0 / 10.0
+    glob[0, 8] = 1.0          # phasing = US
+    glob[0, 9] = 2.0 / 6.0    # ACTION_ROUND
+    glob[0, 61] = 1.0         # I_AM_US
+
+    # Row 1
+    glob[1, 1] = 2.0 / 5.0    # DEFCON = 2
+    glob[1, 4] = 3.0 / 8.0    # US space = 3
+    glob[1, 5] = 1.0 / 8.0    # USSR space = 1 -> US leads space (Star Wars OK, One Small Step blocked)
+    glob[1, 6] = 9.0 / 10.0   # Turn 9 -> Late War (Cambridge Five canceled)
+    glob[1, 8] = -1.0         # phasing = USSR (Defectors not blocked)
+    glob[1, 9] = 2.0 / 6.0    # ACTION_ROUND
+    glob[1, 61] = 1.0         # I_AM_US
+    for bit in (0, 3, 24, 25, 26, 28, 30, 32, 35, 36, 38):
+        glob[1, 12 + bit] = 1.0
+    board[1, [0, 1, 25, 44], 5] = 1.0   # US controls Canada, UK, Iran (ME BG), South Korea
+    board[1, 25, 4] = 1.0               # Iran is BG -> US leads BGs (1 > 0)
+    cards[1, 7 - 1, SLOT_MY_HAND] = 1.0 # US holds #7 (USSR non-scoring) -> UN Intervention OK
+
+    st = compute_card_event_status(board, cards, glob, card_side, card_is_scoring)
+    assert st.shape == (2, 110, CARD_EVENT_STATUS_DIM)
+
+    # Row 0 checks: preconditions blocked & nothing canceled except China Card (#6)
+    assert st[0, 6 - 1, 0] == 1.0
+    for cid in (7, 13, 55, 56, 59, 61, 104):
+        assert st[0, cid - 1, 0] == 0.0 and st[0, cid - 1, 2] == 0.0
+    for cid in (21, 32, 48, 80, 85, 100, 101, 103, 105, 108):
+        assert st[0, cid - 1, 1] == 1.0  # blocked
+
+    # Row 1 checks: all 7 USSR/LateWar events canceled -> opp_event_safe_for_ops=1 for all USSR canceled cards!
+    for cid in (7, 13, 55, 56, 59, 61, 104):
+        assert st[1, cid - 1, 0] == 1.0
+        assert st[1, cid - 1, 2] == 1.0  # all 7 are USSR-associated -> safe free Ops for US!
+    # Preconditions now SATISFIED on Row 1 (except One Small Step #80 since US leads space)
+    for cid in (21, 32, 48, 85, 100, 101, 103, 105, 108):
+        assert st[1, cid - 1, 1] == 0.0 and st[1, cid - 1, 3] == 1.0
+    assert st[1, 80 - 1, 1] == 1.0 and st[1, 80 - 1, 3] == 0.0
+    # Conditional bonuses live on Row 1
+    for cid in (89, 90, 92, 105, 106):
+        assert st[1, cid - 1, 3] == 1.0
+
+    # End-to-end v5 model check (both DEFCON + event_status enabled, side_split=True, zero leakage, full grads)
+    torch.manual_seed(17)
+    v5_cfg = ModelConfig(
+        d_model=64, n_layers=2, n_heads=4, ff_mult=2, max_attended_cards=16,
+        hl_bins=32, priv_dropout=0.0, side_split=True,
+        use_card_defcon_features=True, use_card_event_status=True,
+    )
+    v5 = AlphaStruggleNet(v5_cfg)
+    with torch.no_grad():
+        for mod in (v5, v5.ussr_net):
+            mod.card_event_status_proj.weight.normal_(0.0, 0.1)
+            mod.priv_event_status_proj.weight.normal_(0.0, 0.1)
+
+    obs, masks, opp_h = _sample_real_batch(4)
+    obs[0, 3724 + 61] = 1.0
+    obs[1, 3724 + 61] = 0.0
+    obs[2, 3724 + 61] = 1.0
+    obs[3, 3724 + 61] = 0.0
+    v5.eval()
+    with torch.no_grad():
+        oa = v5(obs, action_mask=masks, opp_true_hand=opp_h)
+        ob = v5(obs, action_mask=masks, opp_true_hand=torch.ones_like(opp_h) - opp_h)
+    assert torch.equal(oa["logits"], ob["logits"])
+
+    v5.train()
+    opt = HybridMuonAdam(v5, adam_lr=1e-3, muon_lr=1e-3, use_muon=True)
+    assert opt.muon_param_count + opt.adam_param_count == sum(p.numel() for p in v5.parameters())
+    opt.zero_grad()
+    out = v5(obs, action_mask=masks, opp_true_hand=opp_h)
+    (out["logits"].masked_fill(masks == 0, 0.0).mean() + out["value"].pow(2).mean()).backward()
+    for mod in (v5, v5.ussr_net):
+        assert mod.card_event_status_proj.weight.grad is not None
+        assert mod.card_event_status_proj.weight.grad.abs().sum().item() > 0.0
+        assert mod.priv_event_status_proj.weight.grad is not None
+    opt.step()

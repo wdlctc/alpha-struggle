@@ -48,6 +48,7 @@ from .features import (
     BASE_ACTION_SIZE,
     BOARD_FEAT_DIM,
     CARD_DEFCON_FEAT_DIM,
+    CARD_EVENT_STATUS_DIM,
     CARD_FEAT_DIM,
     COUNTRY_CONSEQ_DIM,
     GLOBAL_FEAT_DIM,
@@ -58,6 +59,7 @@ from .features import (
     REGION_FEAT_DIM,
     SLOT_ACTIVE_CARD,
     compute_card_defcon_features,
+    compute_card_event_status,
     compute_country_consequences,
     compute_decision_is_macro,
     compute_privileged_scalars,
@@ -140,8 +142,10 @@ class ModelConfig:
     recycle: bool = False
     # Dedicated US vs USSR parameter towers (E9-style side split: 2x specialized capacity, 1x FLOPs/decision)
     side_split: bool = False
-    # Structured 8-dim DEFCON-degrading / suicide-trap / DEFCON=2 dynamic hazard card features (v4)
+    # Structured 4-dim DEFCON-suicide card features (v4)
     use_card_defcon_features: bool = False
+    # Exact 4-dim card event prerequisite / cancellation / safe-for-Ops status features (v5)
+    use_card_event_status: bool = False
 
 
 class _CandidateScorer(nn.Module):
@@ -266,6 +270,9 @@ class AlphaStruggleNet(nn.Module):
             # Zero-initialized so warm-starting from v3 checkpoints is bit-exact function-preserving at step 0
             self.card_defcon_proj = nn.Linear(CARD_DEFCON_FEAT_DIM, d, bias=False)
             nn.init.zeros_(self.card_defcon_proj.weight)
+        if self.cfg.use_card_event_status:
+            self.card_event_status_proj = nn.Linear(CARD_EVENT_STATUS_DIM, d, bias=False)
+            nn.init.zeros_(self.card_event_status_proj.weight)
 
         # AlphaDefect-style identity-binding MLP before card-zone pooling (residual, zero-init out)
         self.bind_pool_in = nn.Linear(d, 2 * d)
@@ -317,6 +324,9 @@ class AlphaStruggleNet(nn.Module):
             if self.cfg.use_card_defcon_features:
                 self.priv_defcon_proj = nn.Linear(CARD_DEFCON_FEAT_DIM, d, bias=False)
                 nn.init.zeros_(self.priv_defcon_proj.weight)
+            if self.cfg.use_card_event_status:
+                self.priv_event_status_proj = nn.Linear(CARD_EVENT_STATUS_DIM, d, bias=False)
+                nn.init.zeros_(self.priv_event_status_proj.weight)
             self.priv_scalar_proj = nn.Linear(14, d)
             self.priv_fuse = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, d))
             nn.init.zeros_(self.priv_fuse[2].weight)
@@ -357,9 +367,13 @@ class AlphaStruggleNet(nn.Module):
             self.ussr_net = None
 
     def _is_optional_warm_start_key(self, key: str) -> bool:
-        if not self.cfg.use_card_defcon_features:
+        suffixes: list[str] = []
+        if self.cfg.use_card_defcon_features:
+            suffixes.extend(("card_defcon_proj.weight", "priv_defcon_proj.weight"))
+        if self.cfg.use_card_event_status:
+            suffixes.extend(("card_event_status_proj.weight", "priv_event_status_proj.weight"))
+        if not suffixes:
             return False
-        suffixes = ("card_defcon_proj.weight", "priv_defcon_proj.weight")
         return any(key == s or key.endswith("." + s) for s in suffixes)
 
     def load_weights_from_shared(self, state_dict: dict[str, torch.Tensor]) -> bool:
@@ -438,6 +452,12 @@ class AlphaStruggleNet(nn.Module):
                 glob, self.card_defcon_static.to(dtype), self.card_ops.to(dtype), self.card_side
             )
             card_e = card_e + self.card_defcon_proj(card_defcon)
+        card_event_status: torch.Tensor | None = None
+        if self.cfg.use_card_event_status:
+            card_event_status = compute_card_event_status(
+                board, cards, glob, self.card_side, self.card_is_scoring
+            )
+            card_e = card_e + self.card_event_status_proj(card_event_status)
 
         # 4. Five pooled card-zone slots with AlphaDefect identity-binding residual MLP
         card_bound = card_e + self.bind_pool_out(F.gelu(self.bind_pool_in(card_e)))  # (B, 110, d)
@@ -511,6 +531,7 @@ class AlphaStruggleNet(nn.Module):
             "is_macro": is_macro,
             "raw_glob": glob,
             "card_defcon": card_defcon,
+            "card_event_status": card_event_status,
         }
 
     def _score_candidates(self, enc: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -547,6 +568,7 @@ class AlphaStruggleNet(nn.Module):
         device: torch.device,
         dtype: torch.dtype,
         card_defcon: torch.Tensor | None = None,
+        card_event_status: torch.Tensor | None = None,
     ) -> torch.Tensor:
         d = self.cfg.d_model
         if not self.cfg.use_privileged_critic or opp_true_hand is None:
@@ -555,9 +577,16 @@ class AlphaStruggleNet(nn.Module):
         h = opp_true_hand.to(device=device, dtype=dtype)  # (B, 110)
         card_vecs = self.priv_card_emb.weight + self.priv_content_proj(self.card_content.to(dtype))  # (110, d)
         cnt = h.sum(dim=-1, keepdim=True).clamp(min=1.0)
-        if self.cfg.use_card_defcon_features and card_defcon is not None:
-            dyn_vecs = card_vecs.unsqueeze(0) + self.priv_defcon_proj(card_defcon)  # (B, 110, d)
-            hand_pool = torch.bmm(h.unsqueeze(1), dyn_vecs).squeeze(1) / cnt       # (B, d)
+        use_dyn = (self.cfg.use_card_defcon_features and card_defcon is not None) or (
+            self.cfg.use_card_event_status and card_event_status is not None
+        )
+        if use_dyn:
+            dyn_vecs = card_vecs.unsqueeze(0).expand(batch_size, -1, -1)  # (B, 110, d)
+            if self.cfg.use_card_defcon_features and card_defcon is not None:
+                dyn_vecs = dyn_vecs + self.priv_defcon_proj(card_defcon)
+            if self.cfg.use_card_event_status and card_event_status is not None:
+                dyn_vecs = dyn_vecs + self.priv_event_status_proj(card_event_status)
+            hand_pool = torch.bmm(h.unsqueeze(1), dyn_vecs).squeeze(1) / cnt  # (B, d)
         else:
             hand_pool = torch.matmul(h, card_vecs) / cnt  # (B, d)
 
@@ -619,7 +648,13 @@ class AlphaStruggleNet(nn.Module):
         g = enc["glob"]
         if self.cfg.use_privileged_critic:
             priv = self._encode_privileged(
-                opp_true_hand, enc["raw_glob"], g.shape[0], g.device, g.dtype, card_defcon=enc["card_defcon"]
+                opp_true_hand,
+                enc["raw_glob"],
+                g.shape[0],
+                g.device,
+                g.dtype,
+                card_defcon=enc["card_defcon"],
+                card_event_status=enc["card_event_status"],
             )
             val_in = torch.cat([g, priv], dim=-1)
         else:
