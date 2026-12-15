@@ -439,11 +439,50 @@ def find_glowing_countries(
     return [cid for _, cid in scored]
 
 
+def _count_pips_in_die_mask(die_mask: np.ndarray, scale: float) -> int | None:
+    """Find the largest die-shaped square-ish contour in a binary HSV die mask and count its 1..6 pip holes."""
+    cnts, _ = cv2.findContours(die_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return None
+    min_die_area = max(120.0, 220.0 * scale)
+    valid: list[tuple[float, np.ndarray]] = []
+    for c in cnts:
+        area = float(cv2.contourArea(c))
+        if area < min_die_area:
+            continue
+        _x, _y, cw, ch = cv2.boundingRect(c)
+        if ch <= 0 or cw <= 0:
+            continue
+        aspect = float(cw) / float(ch)
+        if 0.62 <= aspect <= 1.60:
+            valid.append((area, c))
+    if not valid:
+        # Backward-compatible fallback for small synthetic test crops (<220px die)
+        largest = max(cnts, key=cv2.contourArea)
+        if float(cv2.contourArea(largest)) < 50.0:
+            return None
+        chosen = largest
+    else:
+        valid.sort(key=lambda item: item[0], reverse=True)
+        chosen = valid[0][1]
+
+    filled = np.zeros_like(die_mask)
+    cv2.drawContours(filled, [chosen], -1, 255, thickness=cv2.FILLED)
+    holes = cv2.bitwise_and(filled, cv2.bitwise_not(die_mask))
+    min_a = max(6.0, 14.0 * scale)
+    max_a = 450.0 * scale
+    n_labels, _, stats, _ = cv2.connectedComponentsWithStats(holes)
+    pips = [int(stats[i, cv2.CC_STAT_AREA]) for i in range(1, n_labels) if min_a <= stats[i, cv2.CC_STAT_AREA] <= max_a]
+    if 1 <= len(pips) <= 6:
+        return len(pips)
+    return None
+
+
 def count_playdek_die_pips(
     frame: np.ndarray,
     roi: tuple[float, float, float, float] = (0.730, 0.428, 0.810, 0.530),
 ) -> int | None:
-    """Count dark pips (1..6) inside Playdek's red/blue die face using HSV external-contour hole extraction."""
+    """Count dark pips (1..6) inside Playdek's red/blue die face using die-shaped HSV contour hole extraction."""
     h, w = frame.shape[:2]
     rx0 = _scale_center_x(roi[0], w, h)
     rx1 = _scale_center_x(roi[2], w, h)
@@ -452,20 +491,8 @@ def count_playdek_die_pips(
         return None
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     die_face = ((hsv[:, :, 1] > 90) & (hsv[:, :, 2] > 70)).astype(np.uint8) * 255
-    cnts, _ = cv2.findContours(die_face, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not cnts:
-        return None
-    filled = die_face.copy()
-    cv2.drawContours(filled, cnts, -1, 255, thickness=cv2.FILLED)
-    holes = cv2.bitwise_and(filled, cv2.bitwise_not(die_face))
     scale = (w * h) / (1024.0 * 768.0)
-    min_a = max(6.0, 14.0 * scale)
-    max_a = 450.0 * scale
-    n_labels, _, stats, _ = cv2.connectedComponentsWithStats(holes)
-    pips = [int(stats[i, cv2.CC_STAT_AREA]) for i in range(1, n_labels) if min_a <= stats[i, cv2.CC_STAT_AREA] <= max_a]
-    if 1 <= len(pips) <= 6:
-        return len(pips)
-    return None
+    return _count_pips_in_die_mask(die_face, scale)
 
 
 def find_modal_confirm_xy(frame: np.ndarray) -> tuple[float, float]:
@@ -588,15 +615,64 @@ def _detect_modal_confirm_circle(frame: np.ndarray) -> tuple[tuple[float, float]
     return best_xy, best_score
 
 
-def count_two_playdek_dice(frame: np.ndarray) -> tuple[int | None, int | None]:
-    """Detect two side-by-side Playdek dice (e.g. Realignment, Olympic Games, Summit) in the result panel.
+def count_two_playdek_dice(frame: np.ndarray, roller_side: str = "US") -> tuple[int | None, int | None]:
+    """Detect the blue (US) and red (USSR) Playdek dice on Realignment / Olympic Games / Summit result panels.
 
-    Returns (left_die, right_die) or (None, None) if not cleanly found.
+    First locates the blue US die and red USSR die anywhere inside the modal panel [0.34..0.90, 0.26..0.64]
+    by color + square die-face shape (aspect-ratio independent and immune to nearby UI badge noise!), then
+    falls back to legacy side-by-side ROI pairs. Returns `(roller_die, opp_die)` ordered for `roller_side`.
     """
-    # Try common Playdek 2-die horizontal layouts inside wide & narrow result modals (4:3 x, auto-scaled)
+    h, w = frame.shape[:2]
+    if h >= 100 and w >= 200:
+        scale = (w * h) / (1024.0 * 768.0)
+        x0 = max(0, int(_scale_center_x(0.34, w, h) * w))
+        x1 = min(w, int(_scale_center_x(0.90, w, h) * w))
+        y0 = int(0.26 * h)
+        y1 = int(0.64 * h)
+        panel = frame[y0:y1, x0:x1]
+        if panel.size > 0:
+            hsv = cv2.cvtColor(panel, cv2.COLOR_BGR2HSV)
+            H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+            # Blue US die face & Red USSR die face — strictly require square-ish die contour >= 220*scale
+            blue_mask = ((H >= 95) & (H <= 130) & (S > 90) & (V > 75)).astype(np.uint8) * 255
+            red_mask = (((H <= 12) | (H >= 165)) & (S > 90) & (V > 75)).astype(np.uint8) * 255
+            min_die_area = max(140.0, 220.0 * scale)
+
+            def _strict_die_pips(mask: np.ndarray) -> int | None:
+                cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                cands: list[tuple[float, np.ndarray]] = []
+                for c in cnts:
+                    area = float(cv2.contourArea(c))
+                    if area < min_die_area or area > 4500.0 * scale:
+                        continue
+                    _bx, _by, cw, ch = cv2.boundingRect(c)
+                    if ch <= 0 or cw <= 0:
+                        continue
+                    asp = float(cw) / float(ch)
+                    if 0.68 <= asp <= 1.45:
+                        cands.append((area, c))
+                if not cands:
+                    return None
+                cands.sort(key=lambda it: it[0], reverse=True)
+                chosen = cands[0][1]
+                filled = np.zeros_like(mask)
+                cv2.drawContours(filled, [chosen], -1, 255, thickness=cv2.FILLED)
+                holes = cv2.bitwise_and(filled, cv2.bitwise_not(mask))
+                min_a = max(6.0, 14.0 * scale)
+                max_a = 450.0 * scale
+                n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(holes)
+                pips = [int(stats[i, cv2.CC_STAT_AREA]) for i in range(1, n_lbl) if min_a <= stats[i, cv2.CC_STAT_AREA] <= max_a]
+                return len(pips) if 1 <= len(pips) <= 6 else None
+
+            us_die = _strict_die_pips(blue_mask)
+            ussr_die = _strict_die_pips(red_mask)
+            if us_die is not None and ussr_die is not None:
+                return (ussr_die, us_die) if roller_side.upper() == "USSR" else (us_die, ussr_die)
+
+    # Fallback: legacy side-by-side ROI pairs (now protected by die-shaped contour filtering)
     candidate_pairs = [
-        ((0.540, 0.310, 0.640, 0.440), (0.660, 0.310, 0.760, 0.440)),
         ((0.640, 0.410, 0.745, 0.545), (0.750, 0.410, 0.860, 0.545)),
+        ((0.540, 0.310, 0.640, 0.440), (0.660, 0.310, 0.760, 0.440)),
         ((0.360, 0.400, 0.485, 0.560), (0.515, 0.400, 0.640, 0.560)),
         ((0.680, 0.360, 0.800, 0.475), (0.680, 0.480, 0.800, 0.595)),
     ]
@@ -723,7 +799,7 @@ def match_event_choice_button(
         "region_africa": ("africa",),
         "region_central_america": ("central america",),
         "region_south_america": ("south america",),
-        "event_confirm_card": ("discard", "select", "return", "reveal", "play event", "play", "confirm"),
+        "event_confirm_card": ("take", "retrieve", "add to hand", "draw", "discard", "select", "return", "reveal", "play event", "play", "confirm"),
     }
 
     if semantic_key.startswith("defcon_"):

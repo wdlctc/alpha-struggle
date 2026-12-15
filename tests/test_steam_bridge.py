@@ -2400,42 +2400,68 @@ def test_floating_and_modal_card_ocr_ignore_era_and_body_dilution(monkeypatch):
     assert res_mod is not None and res_mod[0] == 66
 
 
+def test_cia_created_gamelog_parses_wrapped_ussr_reveals_all_7_cards():
+    """Exact T1 Headline CIA Created* regression: wrapped 'USSRrevealsSocialist' + 'Governments' must parse
+    as Socialist Governments (#7) — NEVER Puppet Governments (#66) — and recover all 7 revealed USSR cards!"""
+    from scripts import play_vs_steam_ai as pvs
+
+    lines = [
+        "USSRHeadlinesNasser*",
+        "USHeadlinesCIACreated*",
+        "Event:ClACreated*",
+        "USSRrevealsSocialist",
+        "Governments",
+        "USSRrevealsUN Intervention",
+        "USSRrevealsEastEuropean",
+        "Unrest",
+        "USSRrevealsCapturedNazi",
+        "Scientist*",
+        "USSRrevealsFidel*",
+        "USSRrevealsNATO*",
+        "USSRrevealsRomanian",
+    ]
+    cids = pvs._extract_revealed_ussr_cards_from_gamelog(lines, us_hand_ids={103, 23, 17, 30, 1, 14, 20})
+    assert 66 not in cids, f"Hallucinated Puppet Governments (#66): {cids}"
+    assert set(cids) == {7, 32, 29, 18, 8, 21, 12}, f"Expected all 7 exact USSR cards, got {cids}"
 
 
+def test_salt_take_button_matched_by_event_confirm_card():
+    """SALT Negotiations (#43) right-side confirm button 'Take <Card>' must match `event_confirm_card`."""
+    from alpha_struggle.steam_bridge.playdek_ui import match_event_choice_button
+
+    btn = match_event_choice_button(
+        [("Take The Voice of America", 0.98, [0.865, 0.420]), ("Pass", 0.97, [0.935, 0.726])],
+        "event_confirm_card",
+    )
+    assert btn is not None and "Take" in btn[0]
 
 
+def test_count_two_playdek_dice_reads_blue_and_red_dice_ignoring_noise():
+    """Color-separated square-contour two-dice detector must accurately read US blue die=5 & USSR red die=2
+    while ignoring thin colored UI noise bars (preventing 1/1 and 4/3 Realignment misreads)."""
+    from alpha_struggle.steam_bridge.playdek_ui import count_two_playdek_dice
+    from alpha_struggle.steam_bridge.perception import parse_die_rolls_from_text
 
+    frame = np.full((640, 1024, 3), (45, 45, 45), dtype=np.uint8)
+    # Thin colored noise bar with 1 hole in the upper-left modal header (must be ignored by square-aspect filter!)
+    frame[180:194, 560:660] = (20, 40, 220)
+    frame[185:189, 600:605] = (240, 240, 240)
 
+    # Blue US die (44x44 square) with 5 crisp white pips (BGR blue = 220, 90, 20)
+    bx, by = 680, 270
+    frame[by : by + 44, bx : bx + 44] = (220, 90, 20)
+    for dx, dy in ((10, 10), (34, 10), (22, 22), (10, 34), (34, 34)):
+        cv2.circle(frame, (bx + dx, by + dy), 3, (245, 245, 245), -1)
 
+    # Red USSR die (44x44 square) with 2 crisp white pips (BGR red = 25, 35, 220)
+    rx, ry = 760, 270
+    frame[ry : ry + 44, rx : rx + 44] = (25, 35, 220)
+    for dx, dy in ((12, 12), (32, 32)):
+        cv2.circle(frame, (rx + dx, ry + dy), 3, (245, 245, 245), -1)
 
+    assert count_two_playdek_dice(frame, roller_side="US") == (5, 2)
+    assert count_two_playdek_dice(frame, roller_side="USSR") == (2, 5)
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    parsed = parse_die_rolls_from_text(["Result Summary", "US: 6 (+2) = 8", "USSR: 2 (+0) = 2"], needs_two_dice=True)
+    assert (parsed.roller_die, parsed.opp_die) == (6, 2)
 

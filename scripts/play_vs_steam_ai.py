@@ -418,32 +418,65 @@ def _extract_revealed_ussr_cards_from_gamelog(
         return []
     excluded = set(us_hand_ids or set()) | {6, 26, 62}
 
-    # Collect lines after the reveal/hand header until a subsequent Ops/Turn section starts
+    # Collect lines after the reveal/hand header until a subsequent Ops/Turn section starts.
+    # Playdek prints CIA Created* / Lone Gunman / Aldrich Ames in repeating lines like:
+    #   'USSRrevealsSocialist', 'Governments', 'USSRrevealsUN Intervention', 'USSRrevealsEastEuropean', 'Unrest', ...
+    # Strip the 'USSR reveals' prefix per entry and append wrapped continuation lines onto the active entry!
     collecting = False
+    reveal_entries: list[str] = []
     cand_chunks: list[str] = []
     for ln in lines:
-        low = ln.strip().lower()
+        raw_s = ln.strip()
+        low = raw_s.lower()
         flat = re.sub(r"[^a-z0-9]", "", low)
         if not flat:
+            continue
+        m_rev = re.search(r"(?:ussr|us|opponent)\s*reveals?\s*[:\-]?\s*(.+)", raw_s, re.IGNORECASE)
+        if m_rev:
+            collecting = True
+            after_rev = m_rev.group(1).strip()
+            after_flat = re.sub(r"[^a-z]", "", after_rev.lower())
+            if after_rev and after_flat not in (
+                "hand",
+                "cards",
+                "theirhand",
+                "hishand",
+                "opponenthand",
+                "ussrhand",
+                "soviethand",
+                "ushand",
+            ):
+                reveal_entries.append(after_rev)
             continue
         if not collecting:
             if any(k in flat for k in ("reveals", "revealed", "ussrhand", "opponenthand")):
                 collecting = True
-                # Keep any inline card list after ':' on the same line
-                if ":" in ln:
-                    after = ln.split(":", 1)[1].strip()
+                if ":" in raw_s:
+                    after = raw_s.split(":", 1)[1].strip()
                     if after:
                         cand_chunks.append(after)
             continue
-        if any(k in flat for k in ("placeinfluence", "coup(", "realignment", "spacerace", "us+", "ussr+", "us-", "ussr-", "turn")):
+        if any(k in flat for k in ("placeinfluence", "coup(", "realignment", "spacerace", "us+", "ussr+", "us-", "ussr-", "turn", "event:")):
             break
-        cand_chunks.append(ln.strip())
-
-    if not cand_chunks:
-        return []
+        if reveal_entries:
+            # Wrapped continuation of the current 'USSR reveals <Part1>' line (e.g. 'Governments', 'Unrest', 'Scientist*')
+            reveal_entries[-1] = f"{reveal_entries[-1]} {raw_s}".strip()
+        else:
+            cand_chunks.append(raw_s)
 
     found: list[int] = []
     seen: set[int] = set()
+    if reveal_entries:
+        for entry in reveal_entries:
+            m_e = _safe_match_card(entry, min_score=0.72, excluded_ids=excluded)
+            if m_e is not None and int(m_e[0]) not in seen:
+                seen.add(int(m_e[0]))
+                found.append(int(m_e[0]))
+        if found:
+            return found
+
+    if not cand_chunks:
+        return []
     # First split comma/semicolon-separated items, plus also check 2-line wrapped titles across adjacent chunks
     tokens: list[str] = []
     for ch in cand_chunks:
@@ -2575,16 +2608,24 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         top_probe_txt = " ".join(t.lower() for t, _, _ in top_probe_items)
         top_probe_flat = re.sub(r"[^a-z]", "", top_probe_txt)
         fl_ev = read_floating_event_card(perceptor, frame) if (not is_player_hand_tab_active(frame) or has_center_card_preview(frame)) else None
+        is_shadow_discard_pick = (
+            shadow.get("decision_player") == "US"
+            and int(shadow.get("resolving_card_id") or 0) in (43, 85)
+            and shadow.get("decision_type") == "SELECT_CARD"
+        )
+        # Note: during US SALT (#43) / Star Wars (#85), Playdek displays a bright blue "Pass" button at
+        # [0.86..0.98, 0.705..0.740] (`_has_colored_continue_btn == True`!). Only suppress discard-pile pick
+        # when an actual "Continue" banner is blocking the screen, NEVER because of the SALT "Pass" button!
+        has_continue_banner = False
+        if _has_colored_continue_btn(frame):
+            _cb_probe = ocr_roi(perceptor, frame, [0.80, 0.67, 0.99, 0.78])
+            has_continue_banner = any("continue" in t.lower() for t, _, _ in _cb_probe)
         is_discard_pile_pick = (
             (not is_map_influence_prompt(top_probe_txt))
-            and (not _has_colored_continue_btn(frame))
+            and (not has_continue_banner)
             and (
-                any(k in top_probe_flat for k in ("discardpile", "fromthediscard", "eventcardfrom", "selectaneventcard"))
-                or (
-                    shadow.get("decision_player") == "US"
-                    and int(shadow.get("resolving_card_id") or 0) in (43, 85)
-                    and shadow.get("decision_type") == "SELECT_CARD"
-                )
+                is_shadow_discard_pick
+                or any(k in top_probe_flat for k in ("discardpile", "fromthediscard", "eventcardfrom", "selectaneventcard"))
                 or (
                     shadow.get("decision_player") == "US"
                     and fl_ev is not None
@@ -2608,37 +2649,108 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 f_d = _capture_raw(hud_url)
                 if f_d is not None:
                     frame = f_d
-            raw_disc = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.04, 0.81, 0.96, 0.95])]
+
+            # Ask AlphaStruggle what card it wants to retrieve from the Discard Pile (or Pass)!
+            disc_prop = _req(f"{engine_url}/propose_action").get("proposal") if is_shadow_discard_pick else None
+            if disc_prop is not None and disc_prop.get("ui_intent") == "confirm_done":
+                pass_items_d = ocr_roi(perceptor, frame, [0.78, 0.66, 0.99, 0.79])
+                p_hit_d = next((cxy for t, _, cxy in pass_items_d if any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("pass", "decline", "done", "skip"))), None)
+                if p_hit_d is not None:
+                    print(f"[vs_ai] Discard-pile event -> model chose Pass/Done -> clicking {p_hit_d}", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": p_hit_d[0], "ny": p_hit_d[1], "label": "DiscardPick Pass"})
+                    _req(f"{engine_url}/commit_action", {"flat_action_id": disc_prop["flat_action_id"]})
+                    steps += 1
+                    waits = 0
+                    time.sleep(0.8)
+                    continue
+
+            wanted_disc_cid = int(disc_prop["target_card_id"]) if (disc_prop and disc_prop.get("target_card_id") is not None) else None
+            disc_legal = _req(f"{engine_url}/legal_actions").get("actions", []) if is_shadow_discard_pick else []
+            legal_by_cid = {int(a["target_card_id"]): int(a["flat_action_id"]) for a in disc_legal if a.get("target_card_id") is not None}
+
             cur_d_sw = int(hud["defcon"]) if hud.get("defcon") is not None else int(shadow.get("defcon", 3))
             unsafe_defcon_cids = {4, 40, 50, 100} if cur_d_sw <= 2 else set()
-            disc_cands = [
-                c
-                for c in _dedup_cards(raw_disc)
-                if int(c["card_id"]) not in SCORING_CARD_IDS and int(c["card_id"]) != 6 and int(c["card_id"]) not in unsafe_defcon_cids
-            ]
-            if disc_cands:
-                def _disc_rank(c: dict[str, Any]) -> tuple[int, int]:
-                    meta = CARDS_BY_ID.get(int(c["card_id"]), {})
+
+            def _scan_disc_cards(f_scan: np.ndarray) -> list[dict[str, Any]]:
+                raw_d = [c.to_dict() for c in perceptor.detect_hand_cards(f_scan, [0.04, 0.81, 0.96, 0.95])]
+                return [
+                    c
+                    for c in _dedup_cards(raw_d)
+                    if int(c["card_id"]) not in SCORING_CARD_IDS
+                    and int(c["card_id"]) != 6
+                    and int(c["card_id"]) not in unsafe_defcon_cids
+                ]
+
+            disc_cands = _scan_disc_cards(frame)
+            pick: dict[str, Any] | None = (
+                next((c for c in disc_cands if int(c["card_id"]) == wanted_disc_cid), None)
+                if wanted_disc_cid is not None
+                else None
+            )
+            # Scroll the DISCARD tray horizontally (right then left) to locate the model's exact target card!
+            if wanted_disc_cid is not None and pick is None:
+                for swipe_dir, sx0, sx1 in (("right", 0.80, 0.22), ("left", 0.22, 0.80)):
+                    prev_sig: tuple[int, ...] = tuple(sorted(int(c["card_id"]) for c in disc_cands))
+                    for _sw_i in range(4):
+                        _drag_norm(hud_url, sx0, 0.888, sx1, 0.888, label=f"Scroll Discard {swipe_dir}", duration=0.35)
+                        time.sleep(0.40)
+                        f_sw = _capture_raw(hud_url)
+                        if f_sw is None:
+                            break
+                        frame = f_sw
+                        disc_cands = _scan_disc_cards(frame)
+                        pick = next((c for c in disc_cands if int(c["card_id"]) == wanted_disc_cid), None)
+                        if pick is not None:
+                            break
+                        cur_sig = tuple(sorted(int(c["card_id"]) for c in disc_cands))
+                        if cur_sig == prev_sig:
+                            break
+                        prev_sig = cur_sig
+                    if pick is not None:
+                        break
+
+            if pick is None and disc_cands:
+                def _disc_rank(c: dict[str, Any]) -> tuple[int, int, int]:
+                    cid_r = int(c["card_id"])
+                    in_shadow_legal = 1 if cid_r in legal_by_cid else 0
+                    meta = CARDS_BY_ID.get(cid_r, {})
                     side_s = str(meta.get("side", "NEUTRAL")).upper()
                     is_us = 2 if side_s == "US" else (1 if side_s == "NEUTRAL" else 0)
-                    return (is_us, int(meta.get("ops", 1)))
+                    return (in_shadow_legal, is_us, int(meta.get("ops", 1)))
                 pick = max(disc_cands, key=_disc_rank)
+
+            if pick is not None:
+                pick_cid = int(pick["card_id"])
                 dx, dy = float(pick["click_norm"][0]), min(float(pick["click_norm"][1]), 0.888)
-                print(f"[vs_ai] Discard-pile event -> selecting #{pick['card_id']} ({pick['name']}) at ({dx:.3f},{dy:.3f})", flush=True)
+                print(
+                    f"[vs_ai] Discard-pile event (wanted=#{wanted_disc_cid}) -> selecting #{pick_cid} ({pick['name']}) at ({dx:.3f},{dy:.3f})",
+                    flush=True,
+                )
                 _req(f"{hud_url}/api/click_norm", {"nx": dx, "ny": dy, "label": f"DiscardPick {pick['name']}"})
                 time.sleep(0.65)
                 f_after = _capture_raw(hud_url)
+                confirmed = False
                 if f_after is not None:
                     r_items = ocr_roi(perceptor, f_after, [0.65, 0.22, 0.99, 0.75])
                     btn = match_event_choice_button(r_items, "event_confirm_card")
                     if btn is not None:
                         print(f"[vs_ai] Confirming discard-pile pick -> '{btn[0]}' at {btn[1]}", flush=True)
                         _req(f"{hud_url}/api/click_norm", {"nx": btn[1][0], "ny": btn[1][1], "label": f"ConfirmDiscardPick {btn[0]}"})
+                        confirmed = True
                         time.sleep(0.9)
                     elif _has_glowing_right_circle(f_after) or has_modal_confirm_circle(f_after):
                         mx, my = find_modal_confirm_xy(f_after)
+                        print(f"[vs_ai] Confirming discard-pile pick via circle ({mx:.3f},{my:.3f})", flush=True)
                         _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "ConfirmDiscardPick Circle"})
+                        confirmed = True
                         time.sleep(0.9)
+                if confirmed and is_shadow_discard_pick:
+                    commit_aid = legal_by_cid.get(pick_cid)
+                    if commit_aid is None and disc_prop is not None:
+                        commit_aid = int(disc_prop["flat_action_id"])
+                    if commit_aid is not None:
+                        _req(f"{engine_url}/commit_action", {"flat_action_id": commit_aid})
+                        steps += 1
                 waits = 0
                 continue
         elif not is_player_hand_tab_active(frame):
@@ -2656,6 +2768,24 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             cont_items = ocr_roi(perceptor, frame, [0.80, 0.67, 0.99, 0.78])
             cont_hit = next((cxy for t, _, cxy in cont_items if "continue" in t.lower()), None)
             if cont_hit is not None:
+                # If US is waiting on a Quagmire/Bear Trap escape die roll (`TRAP_ESCAPE`) and Playdek shows
+                # the result banner with a blue Continue button, read the die / escape outcome BEFORE dismissing!
+                w_cont = shadow.get("waiting_for_die")
+                if w_cont and w_cont.get("roll_type") == "TRAP_ESCAPE" and w_cont.get("actor") == "US":
+                    trap_pip = count_playdek_die_pips(frame)
+                    if trap_pip is None:
+                        trap_lines = [t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.16, 0.24, 0.84, 0.72])]
+                        trap_flat = re.sub(r"[^a-z]", "", " ".join(trap_lines))
+                        parsed_tr = parse_die_rolls_from_text(trap_lines, needs_two_dice=False)
+                        if parsed_tr.roller_die is not None:
+                            trap_pip = int(parsed_tr.roller_die)
+                        elif any(k in trap_flat for k in ("remain", "stilltrapped", "failed", "failure", "unsuccessful")):
+                            trap_pip = 5
+                        elif any(k in trap_flat for k in ("escape", "cancel", "broken", "success", "ended")):
+                            trap_pip = 2
+                    if trap_pip is not None:
+                        rec_tr = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(trap_pip), "opp_die": 0})["record"]
+                        print(f"[vs_ai] US Trap Escape Banner die={trap_pip} -> {rec_tr['action_name']} (VP={rec_tr['vp']}, DEFCON={rec_tr['defcon']})", flush=True)
                 if has_center_card_preview(frame):
                     print("[vs_ai] Closing zoomed card preview before Banner Continue -> (0.500, 0.450)", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Banner Continue"})
@@ -2719,7 +2849,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 )
             if opt_hit is not None and not (
                 shadow["decision_player"] == "US"
-                and shadow["decision_type"] in ("SELECT_PLAY_MODE", "SELECT_OP_MODE", "CHOOSE_TIMING_BRANCH", "CONFIRM_DONE")
+                and (
+                    shadow["decision_type"] in ("SELECT_PLAY_MODE", "SELECT_OP_MODE", "CHOOSE_TIMING_BRANCH", "CONFIRM_DONE")
+                    or (shadow["decision_type"] == "SELECT_CARD" and int(shadow.get("resolving_card_id") or 0) != 0)
+                )
             ):
                 if has_center_card_preview(frame):
                     print(f"[vs_ai] Closing zoomed card preview before banner '{opt_hit[0]}' -> (0.500, 0.450)", flush=True)
@@ -3125,13 +3258,26 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         c_ops = int(CARDS_BY_ID.get(int(cm[0]), {}).get("ops", 0))
                         if c_ops >= 2 or any("BREZHNEV" in e for e in eff_s):
                             modal_card_id = cm[0]
-                    modal_mode = "space"
                     modal_die = count_playdek_die_pips(frame, roi=(0.838, 0.585, 0.892, 0.656))
+                    # Captured Nazi Scientist (#18) and "One Small Step..." (#80) advance the Space Race track as
+                    # EVENTS with NO die roll — classify them as 'event' rather than 'space' so shadow never
+                    # rejects them as a duplicate Space Race attempt!
+                    modal_mode = "event" if (modal_card_id in (18, 80) and modal_die is None) else "space"
                 else:
-                    card_boxes = ocr_roi(perceptor, frame, [0.11, 0.25, 0.35, 0.56])
-                    cm = _match_card_from_ocr_boxes(card_boxes, min_score=0.68)
-                    if cm:
-                        modal_card_id = cm[0]
+                    # On multi-Realignment cards (e.g. Pershing II #99 2nd/3rd realign), shadow already knows the
+                    # active USSR card — keep it instead of mis-OCR'ing a map country label as '#53 South African Unrest'!
+                    if (
+                        modal_kind == "realign_result"
+                        and shadow.get("decision_player") == "USSR"
+                        and shadow.get("decision_type") != "SELECT_CARD"
+                        and int(shadow.get("pending_op_card_id") or 0) > 0
+                    ):
+                        modal_card_id = int(shadow["pending_op_card_id"])
+                    else:
+                        card_boxes = ocr_roi(perceptor, frame, [0.11, 0.25, 0.35, 0.56])
+                        cm = _match_card_from_ocr_boxes(card_boxes, min_score=0.68)
+                        if cm:
+                            modal_card_id = cm[0]
                     if modal_kind == "coup_result":
                         modal_mode = "coup"
                         m_ctry = re.search(r"coup\s+in\s+([a-z\s\.\-/]+)", modal_low)
@@ -3140,19 +3286,33 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         modal_die = count_playdek_die_pips(frame)
                     elif modal_kind == "realign_result":
                         modal_mode = "realign"
-                        m_re = re.search(r"realignment\s+in\s+([a-z\s\.\-/]+)", modal_low)
+                        m_re = re.search(r"realignment\s*(?:in\s*)?([a-z\s\.\-/]+)", modal_low)
                         if m_re:
                             modal_country_id = match_country_name(m_re.group(1))
-                        modal_die, modal_opp_die = count_two_playdek_dice(frame)
+                        if modal_country_id is None:
+                            for ml in modal_lines:
+                                ml_c = re.sub(r"(?i)realignment|result|summary|success|failed|failure|no\s*change|target", "", ml).strip(" :-")
+                                if 3 <= len(ml_c) <= 28:
+                                    mc_re = match_country_name(ml_c)
+                                    if mc_re is not None:
+                                        modal_country_id = mc_re
+                                        break
+                        try:
+                            modal_die, modal_opp_die = count_two_playdek_dice(frame, roller_side="USSR")
+                        except TypeError:
+                            modal_die, modal_opp_die = count_two_playdek_dice(frame)
                     elif modal_kind in ("olympic_result", "summit_result"):
                         modal_mode = "event"
-                        modal_die, modal_opp_die = count_two_playdek_dice(frame)
+                        try:
+                            modal_die, modal_opp_die = count_two_playdek_dice(frame, roller_side="USSR")
+                        except TypeError:
+                            modal_die, modal_opp_die = count_two_playdek_dice(frame)
                     else:
                         modal_mode = "event"
                         modal_die = count_playdek_die_pips(frame)
 
                     if modal_country_id is None:
-                        mid_boxes = ocr_roi(perceptor, frame, [0.42, 0.25, 0.60, 0.36])
+                        mid_boxes = ocr_roi(perceptor, frame, [0.35, 0.20, 0.72, 0.42])
                         for t, _, _ in mid_boxes:
                             mc = match_country_name(t)
                             if mc is not None:
@@ -3223,8 +3383,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     and shadow.get("decision_type") in ("SELECT_OP_MODE", "SELECT_PLAY_MODE")
                     and int(shadow.get("pending_op_card_id") or 0) == int(modal_card_id)
                 )
+                is_multi_realign_step = (
+                    modal_kind == "realign_result"
+                    and shadow.get("decision_player") == "USSR"
+                    and shadow.get("decision_type") == "POINT_NODE"
+                )
                 is_dup_modal_card = (
                     not is_pending_event_first_ops
+                    and not is_multi_realign_step
                     and modal_card_id is not None
                     and any(
                         rec.get("side") == "USSR" and f"SelectCard #{modal_card_id}" in str(rec.get("action_name", ""))
@@ -3411,7 +3577,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             else:
                 live_ar = int(shadow["ar"])
             is_us_ready = any(k in top_flat for k in ("playyouraction", "selectacard", "chooseaheadline", "selectaheadline")) or (
-                hud.get("active_side") == "US" and live_ar == int(shadow.get("ar", 0)) and live_turn == int(shadow.get("turn", 0))
+                shadow.get("decision_type") == "SELECT_CARD"
+                and "commit" not in top_flat
+                and "waiting" not in top_flat
+                and hud.get("active_side") == "US"
+                and live_ar == int(shadow.get("ar", 0))
+                and live_turn == int(shadow.get("turn", 0))
             )
 
             # If shadow is already in ACTION_ROUND (ar >= 1) while Steam's top HUD is still in Headline (e.g. Scoring modal
@@ -3437,7 +3608,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             # First: if shadow is stuck on residual non-SELECT_CARD substeps of an ALREADY-KNOWN card (e.g. USSR resolving
             # US-triggered Warsaw Pact Formed from the prior AR) while Steam is already on US, finish ONLY those substeps
             # (hard-stops at SELECT_CARD — never invents a fake USSR card!).
-            if is_us_ready and shadow.get("decision_player") == "USSR" and shadow.get("decision_type") != "SELECT_CARD":
+            # Exception: during HEADLINE (e.g. USSR's Reformer #87 resolving 4 Europe placements after US KAL-007),
+            # read the real Headline Game Log FIRST if we haven't read it yet so exact placements are replayed!
+            if (
+                is_us_ready
+                and shadow.get("decision_player") == "USSR"
+                and shadow.get("decision_type") != "SELECT_CARD"
+                and not (shadow.get("phase") == "HEADLINE" and last_read_log_key != (live_turn, 0))
+            ):
                 if _finish_current_ussr_card_substeps(engine_url) > 0:
                     waits = 0
                     continue
@@ -3476,12 +3654,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 log_lines = None
             elif (
                 not is_us_ready
-                and shadow.get("phase") == "ACTION_ROUND"
-                and hud.get("active_side") == "USSR"
-                and waits < 2
+                and (
+                    "waiting" in top_flat
+                    or "opponenttodecide" in top_flat
+                    or (shadow.get("phase") == "ACTION_ROUND" and hud.get("active_side") == "USSR" and waits < 2)
+                )
             ):
-                # Steam HUD explicitly shows USSR is still taking its Action Round -> wait briefly before dragging
-                # the bottom Game Log bar so we don't spam premature drags mid-USSR-turn!
+                # Steam HUD explicitly shows USSR is still deciding (including Headline 'Waiting for opponent to decide...')
+                # -> wait cleanly instead of dragging the bottom Game Log bar for an unfinished tab!
                 waits += 1
                 time.sleep(0.65)
                 continue
@@ -3643,7 +3823,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 d1: int | None = None
                 d2: int | None = None
                 if needs_two:
-                    d1, d2 = count_two_playdek_dice(frame)
+                    try:
+                        d1, d2 = count_two_playdek_dice(frame, roller_side="US")
+                    except TypeError:
+                        d1, d2 = count_two_playdek_dice(frame)
                     if d1 is None or d2 is None:
                         parsed = parse_die_rolls_from_text(die_texts, needs_two_dice=True)
                         d1 = d1 or parsed.roller_die
@@ -4243,7 +4426,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             break
                 except Exception:
                     pass
-                min_resync_cards = 6 if prop.get("phase") == "HEADLINE" else max(1, (live_us_cnt if live_us_cnt is not None else cur_shadow_hand_len - 1))
+                min_resync_cards = (
+                    max(6, live_us_cnt or cur_shadow_hand_len)
+                    if prop.get("phase") == "HEADLINE"
+                    else max(1, live_us_cnt if live_us_cnt is not None else cur_shadow_hand_len)
+                )
                 # If Steam has ALREADY advanced to a newer Turn or HEADLINE (e.g. after empty-hand Pass on AR6!)
                 # while shadow is still stuck on the old turn's ACTION_ROUND, import live Steam state cleanly!
                 live_turn_miss = int(hud.get("turn") or 0)

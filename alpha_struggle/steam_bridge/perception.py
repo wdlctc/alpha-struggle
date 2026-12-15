@@ -160,13 +160,23 @@ def parse_die_rolls_from_text(lines: list[str], needs_two_dice: bool = False) ->
     low = joined.lower()
 
     if needs_two_dice:
-        # Look for patterns like "US rolls 5 ... USSR rolls 3" or "5 vs 3" or two explicit roll lines
-        rolls = [int(m) for m in re.findall(r"(?:roll(?:s|ed)?\s*(?:a\s*)?|die\s*[:=]?\s*)([1-6])\b", low)]
+        # Look for patterns like "US rolls 5 ... USSR rolls 3" or "US: 5 ... USSR: 2" or "5 vs 3"
+        rolls = [int(m) for m in re.findall(r"(?:roll(?:s|ed)?\s*[:=]?\s*(?:a\s*)?|die\s*[:=]?\s*)([1-6])\b", low)]
         if len(rolls) >= 2:
             return DieRollReading(
                 roller_die=rolls[-2],
                 opp_die=rolls[-1],
                 confidence=0.90,
+                raw_text=joined,
+                needs_human_assist=False,
+            )
+        m_us = re.search(r"\b(?:us|usa)\s*(?:roll)?\s*[:=]\s*([1-6])\b", low)
+        m_su = re.search(r"\b(?:ussr|soviet)\s*(?:roll)?\s*[:=]\s*([1-6])\b", low)
+        if m_us and m_su:
+            return DieRollReading(
+                roller_die=int(m_us.group(1)),
+                opp_die=int(m_su.group(1)),
+                confidence=0.88,
                 raw_text=joined,
                 needs_human_assist=False,
             )
