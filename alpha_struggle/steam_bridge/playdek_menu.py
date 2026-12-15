@@ -96,10 +96,11 @@ def classify_playdek_screen(lines: list[str]) -> str:
         "onlinecreate" in flat
         or "invitefriend" in flat
         or "onlinegamelist" in flat
+        or ("rating" in flat and "creategame" in flat and "offline" not in flat)
         or ("online" in flat and "creategame" in flat and "offline" not in flat)
     ):
         return "online_menu"
-    if "creategame" in flat and ("offlinegamelist" in flat or ("gamelist" in flat and "online" not in flat) or "tutorial" in flat):
+    if "creategame" in flat and "rating" not in flat and ("offlinegamelist" in flat or ("gamelist" in flat and "online" not in flat) or "tutorial" in flat):
         return "offline_game_list"
     if "playoffline" in flat and ("playonline" in flat or "options" in flat or "credits" in flat):
         return "main_menu"
