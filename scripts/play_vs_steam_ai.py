@@ -91,8 +91,10 @@ def _req(url: str, body: dict[str, Any] | None = None, method: str = "POST") -> 
             r = urllib.request.Request(url, data=data, headers=headers, method=method)
             with urllib.request.urlopen(r, timeout=30) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
-                if url.endswith("/api/click_norm"):
-                    aborted = (res.get("event") or {}).get("aborted") if isinstance(res, dict) else None
+                if url.endswith(("/api/click_norm", "/api/drag_norm")) and isinstance(res, dict):
+                    if res.get("error") == "pyautogui_failsafe":
+                        raise _WindowUnfocusedError("PyAutoGUI fail-safe triggered (mouse moved to screen corner)")
+                    aborted = (res.get("event") or {}).get("aborted")
                     if aborted == "target_window_not_focused":
                         _FOCUS_ABORT_STREAK += 1
                         if _FOCUS_ABORT_STREAK >= 3:
@@ -3301,12 +3303,22 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             modal_die, modal_opp_die = count_two_playdek_dice(frame, roller_side="USSR")
                         except TypeError:
                             modal_die, modal_opp_die = count_two_playdek_dice(frame)
+                        try:
+                            (ROOT / "cache").mkdir(parents=True, exist_ok=True)
+                            cv2.imwrite(str(ROOT / "cache" / "last_realign_modal.png"), frame)
+                        except Exception:
+                            pass
                     elif modal_kind in ("olympic_result", "summit_result"):
                         modal_mode = "event"
                         try:
                             modal_die, modal_opp_die = count_two_playdek_dice(frame, roller_side="USSR")
                         except TypeError:
                             modal_die, modal_opp_die = count_two_playdek_dice(frame)
+                        try:
+                            (ROOT / "cache").mkdir(parents=True, exist_ok=True)
+                            cv2.imwrite(str(ROOT / "cache" / "last_realign_modal.png"), frame)
+                        except Exception:
+                            pass
                     else:
                         modal_mode = "event"
                         modal_die = count_playdek_die_pips(frame)
@@ -3823,6 +3835,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 d1: int | None = None
                 d2: int | None = None
                 if needs_two:
+                    try:
+                        (ROOT / "cache").mkdir(parents=True, exist_ok=True)
+                        cv2.imwrite(str(ROOT / "cache" / "last_us_realign_modal.png"), frame)
+                    except Exception:
+                        pass
                     try:
                         d1, d2 = count_two_playdek_dice(frame, roller_side="US")
                     except TypeError:

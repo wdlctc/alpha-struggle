@@ -1025,7 +1025,13 @@ def make_handler(ctrl: PassPlayController):
                         ctrl._log(msg)
                         self._send_json({"ok": False, "error": msg})
                         return
-                    ev = ctrl.actuator.click_norm(ctrl.window_rect, nx, ny, label=label, clicks=clicks)
+                    try:
+                        ev = ctrl.actuator.click_norm(ctrl.window_rect, nx, ny, label=label, clicks=clicks)
+                    except Exception as exc:
+                        err_code = "pyautogui_failsafe" if type(exc).__name__ == "FailSafeException" else str(exc)
+                        ctrl._log(f"API click aborted ({err_code})")
+                        self._send_json({"ok": False, "error": err_code})
+                        return
                     ctrl._log(f"API click {label}: ({nx:.3f}, {ny:.3f}) dry_run={ctrl.actuator.dry_run}")
                 self._send_json({"ok": True, "event": ev})
             elif parsed.path == "/api/drag_norm":
@@ -1050,15 +1056,21 @@ def make_handler(ctrl: PassPlayController):
                         ctrl._log(msg)
                         self._send_json({"ok": False, "error": msg})
                         return
-                    ev = ctrl.actuator.drag_norm(
-                        ctrl.window_rect,
-                        src_nx,
-                        src_ny,
-                        dst_nx,
-                        dst_ny,
-                        label=label,
-                        duration=duration,
-                    )
+                    try:
+                        ev = ctrl.actuator.drag_norm(
+                            ctrl.window_rect,
+                            src_nx,
+                            src_ny,
+                            dst_nx,
+                            dst_ny,
+                            label=label,
+                            duration=duration,
+                        )
+                    except Exception as exc:
+                        err_code = "pyautogui_failsafe" if type(exc).__name__ == "FailSafeException" else str(exc)
+                        ctrl._log(f"API drag aborted ({err_code})")
+                        self._send_json({"ok": False, "error": err_code})
+                        return
                     ctrl._log(f"API drag {label}: ({src_nx:.3f},{src_ny:.3f})->({dst_nx:.3f},{dst_ny:.3f}) dry_run={ctrl.actuator.dry_run}")
                 self._send_json({"ok": True, "event": ev})
             elif parsed.path == "/api/update_profile":
