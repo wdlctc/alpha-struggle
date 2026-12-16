@@ -4192,8 +4192,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             last_pan_dir: str | None = None
             last_clicked_cid: str | None = None
             prev_rem = int(shadow.get("remaining_steps", 0))
-            m_setup_rem = re.search(r"place\s*(\d+)", top_txt.lower()) if prop.get("phase") == "SETUP" else None
-            setup_rem_before = int(m_setup_rem.group(1)) if m_setup_rem else None
+            m_place_rem = re.search(r"place\s*(\d+)", top_txt.lower()) if (prop.get("phase") == "SETUP" or rcid == 0) else None
+            place_rem_before = int(m_place_rem.group(1)) if m_place_rem else None
             while (
                 prop is not None
                 and prop["side"] == "US"
@@ -4219,25 +4219,31 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     _req(f"{hud_url}/api/click_norm", {"nx": nx, "ny": ny_adj, "label": prop["target_country_name"]})
                     if n_clicks > 1:
                         time.sleep(0.22)
-                # During SETUP, verify Playdek actually accepted the click (e.g. 'Place 7 Influence' -> 'Place 6 More')
-                # before committing in shadow! Prevents start/card-deal animations from swallowing all 9 Setup clicks!
-                if prop.get("phase") == "SETUP" and burst == 0 and setup_rem_before is not None:
-                    time.sleep(0.28)
+                # Verify Playdek actually accepted click #1 of a Place-Influence burst (e.g. 'Place 7/3 Influence' ->
+                # decremented) before committing in shadow! Prevents card-menu closing or deal animations from swallowing clicks.
+                if (
+                    burst == 0
+                    and place_rem_before is not None
+                    and (prop.get("phase") == "SETUP" or (place_rem_before >= 2 and waits < 3))
+                ):
+                    time.sleep(0.26)
                     f_s_chk = _capture_raw(hud_url)
                     if f_s_chk is not None:
                         top_s_chk = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_s_chk, [0.22, 0.06, 0.78, 0.14]))
                         m_after = re.search(r"place\s*(\d+)", top_s_chk)
-                        if m_after is not None and int(m_after.group(1)) == setup_rem_before:
+                        if m_after is not None and int(m_after.group(1)) == place_rem_before:
                             waits += 1
                             print(
-                                f"[vs_ai] Setup click on {prop['target_country_name']} not yet registered by Playdek (still rem={setup_rem_before}, try={waits}) -> waiting & retrying without committing",
+                                f"[vs_ai] {prop.get('phase')} click on {prop['target_country_name']} not yet registered by Playdek (still rem={place_rem_before}, try={waits}) -> waiting & retrying without committing",
                                 flush=True,
                             )
-                            if waits >= 8:
+                            if has_center_card_preview(f_s_chk):
+                                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Preview Blocking Influence Click"})
+                            if prop.get("phase") == "SETUP" and waits >= 8:
                                 raise _WindowUnfocusedError(
                                     f"Setup click on {prop['target_country_name']} not accepted after {waits} tries (system dialog or unfocused window?)"
                                 )
-                            time.sleep(0.40)
+                            time.sleep(0.35)
                             break
                 last_clicked_cid = cid
                 _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
