@@ -618,52 +618,60 @@ def _detect_modal_confirm_circle(frame: np.ndarray) -> tuple[tuple[float, float]
 def count_two_playdek_dice(frame: np.ndarray, roller_side: str = "US") -> tuple[int | None, int | None]:
     """Detect the blue (US) and red (USSR) Playdek dice on Realignment / Olympic Games / Summit result panels.
 
-    First locates the blue US die and red USSR die anywhere inside the modal panel [0.34..0.90, 0.26..0.64]
-    by color + square die-face shape (aspect-ratio independent and immune to nearby UI badge noise!), then
-    falls back to legacy side-by-side ROI pairs. Returns `(roller_die, opp_die)` ordered for `roller_side`.
+    First scans the exact Playdek Result Summary dice strip [0.51..0.84, 0.42..0.60] (calibrated against live
+    Steam Realignment screenshots where 64x65 blue/red dice sit cleanly below the country tile and to the right
+    of Target Summary / Roll Modifiers), then widens to [0.34..0.90, 0.26..0.64] for narrower Olympic/Summit
+    modals, and finally falls back to legacy ROI pairs. Returns `(roller_die, opp_die)` ordered for `roller_side`.
     """
     h, w = frame.shape[:2]
     if h >= 100 and w >= 200:
         scale = (w * h) / (1024.0 * 768.0)
-        x0 = max(0, int(_scale_center_x(0.34, w, h) * w))
-        x1 = min(w, int(_scale_center_x(0.90, w, h) * w))
-        y0 = int(0.26 * h)
-        y1 = int(0.64 * h)
-        panel = frame[y0:y1, x0:x1]
-        if panel.size > 0:
+        min_die_area = max(140.0, 220.0 * scale)
+        max_die_area = 12000.0 * scale
+
+        def _strict_die_pips(mask: np.ndarray) -> int | None:
+            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cands: list[tuple[float, np.ndarray]] = []
+            for c in cnts:
+                area = float(cv2.contourArea(c))
+                if area < min_die_area or area > max_die_area:
+                    continue
+                _bx, _by, cw, ch = cv2.boundingRect(c)
+                if ch <= 0 or cw <= 0:
+                    continue
+                asp = float(cw) / float(ch)
+                if 0.68 <= asp <= 1.45:
+                    cands.append((area, c))
+            if not cands:
+                return None
+            cands.sort(key=lambda it: it[0], reverse=True)
+            chosen = cands[0][1]
+            filled = np.zeros_like(mask)
+            cv2.drawContours(filled, [chosen], -1, 255, thickness=cv2.FILLED)
+            holes = cv2.bitwise_and(filled, cv2.bitwise_not(mask))
+            min_a = max(6.0, 14.0 * scale)
+            max_a = 450.0 * scale
+            n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(holes)
+            pips = [int(stats[i, cv2.CC_STAT_AREA]) for i in range(1, n_lbl) if min_a <= stats[i, cv2.CC_STAT_AREA] <= max_a]
+            return len(pips) if 1 <= len(pips) <= 6 else None
+
+        # Pass 1: exact Result Summary dice strip (zero overlap with Target Summary [3] tiles or +1/+2 modifiers!)
+        # Pass 2: wider modal scan for Olympic Games / Summit center modals
+        for rx0_n, ry0_n, rx1_n, ry1_n in (
+            (0.51, 0.42, 0.84, 0.60),
+            (0.34, 0.26, 0.90, 0.64),
+        ):
+            x0 = max(0, int(_scale_center_x(rx0_n, w, h) * w))
+            x1 = min(w, int(_scale_center_x(rx1_n, w, h) * w))
+            y0 = int(ry0_n * h)
+            y1 = int(ry1_n * h)
+            panel = frame[y0:y1, x0:x1]
+            if panel.size == 0:
+                continue
             hsv = cv2.cvtColor(panel, cv2.COLOR_BGR2HSV)
             H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-            # Blue US die face & Red USSR die face — strictly require square-ish die contour >= 220*scale
             blue_mask = ((H >= 95) & (H <= 130) & (S > 90) & (V > 75)).astype(np.uint8) * 255
             red_mask = (((H <= 12) | (H >= 165)) & (S > 90) & (V > 75)).astype(np.uint8) * 255
-            min_die_area = max(140.0, 220.0 * scale)
-
-            def _strict_die_pips(mask: np.ndarray) -> int | None:
-                cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                cands: list[tuple[float, np.ndarray]] = []
-                for c in cnts:
-                    area = float(cv2.contourArea(c))
-                    if area < min_die_area or area > 4500.0 * scale:
-                        continue
-                    _bx, _by, cw, ch = cv2.boundingRect(c)
-                    if ch <= 0 or cw <= 0:
-                        continue
-                    asp = float(cw) / float(ch)
-                    if 0.68 <= asp <= 1.45:
-                        cands.append((area, c))
-                if not cands:
-                    return None
-                cands.sort(key=lambda it: it[0], reverse=True)
-                chosen = cands[0][1]
-                filled = np.zeros_like(mask)
-                cv2.drawContours(filled, [chosen], -1, 255, thickness=cv2.FILLED)
-                holes = cv2.bitwise_and(filled, cv2.bitwise_not(mask))
-                min_a = max(6.0, 14.0 * scale)
-                max_a = 450.0 * scale
-                n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(holes)
-                pips = [int(stats[i, cv2.CC_STAT_AREA]) for i in range(1, n_lbl) if min_a <= stats[i, cv2.CC_STAT_AREA] <= max_a]
-                return len(pips) if 1 <= len(pips) <= 6 else None
-
             us_die = _strict_die_pips(blue_mask)
             ussr_die = _strict_die_pips(red_mask)
             if us_die is not None and ussr_die is not None:

@@ -2447,20 +2447,24 @@ def test_count_two_playdek_dice_reads_blue_and_red_dice_ignoring_noise():
     frame[180:194, 560:660] = (20, 40, 220)
     frame[185:189, 600:605] = (240, 240, 240)
 
-    # Blue US die (44x44 square) with 5 crisp white pips (BGR blue = 220, 90, 20)
-    bx, by = 680, 270
-    frame[by : by + 44, bx : bx + 44] = (220, 90, 20)
-    for dx, dy in ((10, 10), (34, 10), (22, 22), (10, 34), (34, 34)):
-        cv2.circle(frame, (bx + dx, by + dy), 3, (245, 245, 245), -1)
+    # Blue US die (65x65 square, ~4000px matching real Playdek 1024x640 Realignment dice) with 6 black pips
+    # PLUS a left-panel Target Summary red [3] square distractor at x=0.35, y=0.38 (must be ignored!)
+    frame[240:284, 355:399] = (25, 35, 220)
+    cv2.circle(frame, (377, 262), 6, (245, 245, 245), -1)
 
-    # Red USSR die (44x44 square) with 2 crisp white pips (BGR red = 25, 35, 220)
-    rx, ry = 760, 270
-    frame[ry : ry + 44, rx : rx + 44] = (25, 35, 220)
-    for dx, dy in ((12, 12), (32, 32)):
-        cv2.circle(frame, (rx + dx, ry + dy), 3, (245, 245, 245), -1)
+    bx, by = 590, 293
+    frame[by : by + 65, bx : bx + 65] = (220, 90, 20)
+    for dx, dy in ((16, 15), (49, 15), (16, 32), (49, 32), (16, 50), (49, 50)):
+        cv2.circle(frame, (bx + dx, by + dy), 5, (15, 15, 15), -1)
 
-    assert count_two_playdek_dice(frame, roller_side="US") == (5, 2)
-    assert count_two_playdek_dice(frame, roller_side="USSR") == (2, 5)
+    # Red USSR die (65x65 square) with 2 crisp black pips
+    rx, ry = 707, 293
+    frame[ry : ry + 65, rx : rx + 65] = (25, 35, 220)
+    for dx, dy in ((16, 16), (49, 49)):
+        cv2.circle(frame, (rx + dx, ry + dy), 5, (15, 15, 15), -1)
+
+    assert count_two_playdek_dice(frame, roller_side="US") == (6, 2)
+    assert count_two_playdek_dice(frame, roller_side="USSR") == (2, 6)
 
     parsed = parse_die_rolls_from_text(["Result Summary", "US: 6 (+2) = 8", "USSR: 2 (+0) = 2"], needs_two_dice=True)
     assert (parsed.roller_die, parsed.opp_die) == (6, 2)

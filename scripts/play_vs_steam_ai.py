@@ -2423,15 +2423,31 @@ def _resolve_unexpected_coup_or_realign(
                 cands.append(cid)
         max_tries = 14
     else:
-        # Fallback battleground/common USSR targets if glow detection finds nothing
-        fallback = [24, 25, 22, 29, 30, 36, 37, 71, 70, 10, 8, 7, 32, 33, 47, 55, 59, 75, 77]
+        # Respect DEFCON regional restrictions (DEFCON 4: no Europe; DEFCON 3: no Europe/Asia; DEFCON 2: only Africa/CA/SA!)
+        forbidden_regions: set[str] = set()
+        if int(cur_defcon) <= 4:
+            forbidden_regions.add("Europe")
+        if int(cur_defcon) <= 3:
+            forbidden_regions.add("Asia")
+        if int(cur_defcon) <= 2:
+            forbidden_regions.add("Middle East")
+        # Include Central/South America & Africa countries prominently so DEFCON-2 / Junta realignments find legal targets!
+        fallback = [
+            71, 69, 64, 70, 77, 79, 75, 82, 74, 72,
+            59, 55, 47, 53, 56, 61, 62,
+            24, 25, 22, 29, 30, 36, 37, 32, 33, 10, 8, 7,
+        ]
         seen_c: set[int] = set()
         cands = []
-        for cid in glow + fallback:
+        # Always trust Playdek's live glowing highlights first (prioritizing DEFCON-legal regions),
+        # then try DEFCON-legal fallback targets (Africa/CA/SA at DEFCON 2) so we never spam Europe/Asia/ME!
+        for cid in [c for c in glow if str(COUNTRIES_BY_ID.get(c, {}).get("region", "")) not in forbidden_regions] + list(
+            glow
+        ) + [c for c in fallback if str(COUNTRIES_BY_ID.get(c, {}).get("region", "")) not in forbidden_regions]:
             if cid not in seen_c:
                 seen_c.add(cid)
                 cands.append(cid)
-        max_tries = 12
+        max_tries = 14
     for cid in cands[:max_tries]:
         xy = countries.get(str(cid))
         if not xy:
