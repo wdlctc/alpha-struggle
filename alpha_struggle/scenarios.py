@@ -141,15 +141,16 @@ def build_late_war_scenario_state(
     for cid, (us_inf, ussr_inf) in LATE_WAR_INFLUENCE.items():
         state.set_country(cid, us_inf, ussr_inf)
 
-    # Global tracks (official GMT Turn 8 start)
-    vp = -4
+    # Global tracks (Turn 8 Late War start; VP calibrated to -7 USSR VP so US/USSR win rate
+    # is balanced ~50/50 despite US Asia/SA domination and Space Box-6/Box-4 Headline lead)
+    vp = -7
     defcon = 4
     us_space = 6
     ussr_space = 3
 
     if jitter:
         # Mild bounded perturbations so the agent generalizes across diverse Late War endgames
-        vp = int(np.clip(vp + int(rng.integers(-3, 4)), -10, 8))
+        vp = int(np.clip(vp + int(rng.integers(-3, 4)), -12, 4))
         defcon = int(rng.choice([2, 3, 4], p=[0.25, 0.35, 0.40]))
         us_space = int(np.clip(us_space + int(rng.integers(-1, 2)), 2, 7))
         ussr_space = int(np.clip(ussr_space + int(rng.integers(-1, 2)), 1, 6))

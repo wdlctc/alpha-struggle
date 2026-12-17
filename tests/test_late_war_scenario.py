@@ -25,7 +25,7 @@ def test_late_war_scenario_official_setup_and_100_full_games() -> None:
     st = build_late_war_scenario_state(ts, rng, jitter=False)
     assert int(st.turn) == 8
     assert int(st.defcon) == 4
-    assert int(st.victory_points) == -4
+    assert int(st.victory_points) == -7
     assert int(st.us_space_track) == 6
     assert int(st.ussr_space_track) == 3
     assert st.china_card_holder == ts.Player.USSR
