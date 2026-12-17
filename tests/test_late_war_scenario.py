@@ -101,7 +101,7 @@ def test_collector_late_war_scenario_integration_and_obs_features() -> None:
         hl_bins=32, side_split=True, use_card_defcon_features=True, use_card_event_status=True,
     )
     net = AlphaStruggleNet(cfg)
-    batch = collector.collect(net, target_decisions=600)
-    assert batch.obs.shape[0] >= 600
+    batch = collector.collect(net, target_decisions=1800)
+    assert batch.obs.shape[0] >= 1800
     assert batch.stats["games_finished"] > 0
     assert batch.stats["late_war_scenario_resets"] > 0
