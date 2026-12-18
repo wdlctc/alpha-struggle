@@ -124,6 +124,25 @@ class SavedStatePracticePool:
         """Optionally snapshot `state` if it is a critical Mid/Late-War or DEFCON-2 macro position."""
         if not is_macro or self.rng.random() > capture_prob:
             return None
+        return self._capture_checked(state, value_est)
+
+    def maybe_capture_lazy(
+        self,
+        state_fn: Any,
+        value_est: float,
+        is_macro: bool,
+        turn: int,
+        vp: int,
+        capture_prob: float = 0.15,
+    ) -> str | None:
+        """Zero-copy fast path: checks probability, turn, and VP BEFORE invoking C++ `get_state()`."""
+        if not is_macro or self.rng.random() > capture_prob:
+            return None
+        if abs(vp) >= 16 or turn < 2:
+            return None
+        return self._capture_checked(state_fn(), value_est)
+
+    def _capture_checked(self, state: Any, value_est: float) -> str | None:
         turn = int(state.turn)
         defcon = int(state.defcon)
         vp = int(state.victory_points)

@@ -123,7 +123,7 @@ class Muon:
                 if self.weight_decay > 0.0:
                     p.mul_(1.0 - self.lr * self.weight_decay)
                 update = orth[off : off + k].reshape(p.shape).to(p.dtype)
-                p.add_(update * step_scale)
+                p.add_(update, alpha=step_scale)
                 off += k
 
     def zero_grad(self, set_to_none: bool = True) -> None:
@@ -170,11 +170,13 @@ class HybridMuonAdam:
         adam_params = [p for p in net.parameters() if p.requires_grad and id(p) not in muon_ids]
 
         self.muon = Muon(muon_items, lr=muon_lr, momentum=muon_momentum) if muon_items else None
+        use_fused = bool(adam_params) and all(p.is_cuda for p in adam_params)
         self.adam = torch.optim.AdamW(
             adam_params,
             lr=adam_lr,
             eps=adam_eps,
             weight_decay=weight_decay,
+            fused=use_fused,
         )
         self.muon_param_count = sum(p.numel() for _, p, _ in muon_items)
         self.adam_param_count = sum(p.numel() for p in adam_params)

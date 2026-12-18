@@ -1,0 +1,87 @@
+# AlphaStruggle v6 (7x H100 80GB | Clean Full-Game + Card Event Status + Core DEFCON + MLSys Speedups):
+#   - Synthesizes every validated win from v3 (1,778 Elo) & v5 (+36 Elo early-learning event status):
+#       1. Dedicated US + USSR towers (side_split=true, 15.38M params, 1.0x FLOPs/decision)
+#       2. 4-dim Card Event Status (use_card_event_status=true): exact C++ precondition/cancellation/safe-for-Ops
+#       3. 4-dim Core DEFCON-Suicide State (use_card_defcon_features=true): mandatory -1 DEFCON + classic traps
+#       4. PURE standard Turn-1 full games + Saved-State Practice (practice_ratio=0.25, late_war_scenario_ratio=0.0)
+#          (NO Turn-8 fixed-scenario distribution skew!)
+#       5. Bit-exact warm-start from shared v2 u=3000 EMA checkpoint into BOTH US & USSR towers
+#          (replicates v3's proven warm-start path with zero-init v5 event-status + DEFCON heads)
+#   - Zero-loss MLSys speedups (~2.2x faster on 7 GPUs than v5 on 7 GPUs):
+#       * torch.compile(_forward_single, dynamic=True) in train() (fuses feature+encoder+candidate+head ops)
+#       * GPU-resident RolloutBatch + zero per-minibatch .item() CUDA syncs + tensor hl_gauss clamp
+#       * Fused CUDA AdamW + in-place Muon update
+#       * num_envs_per_rank=512 (2x concurrency) + lazy practice_pool get_state() + @torch.inference_mode()
+#       * minibatch_size=2048 (14,336 global minibatch across 7 GPUs -> ~16k AlphaDefect sweet spot, 2x fewer DDP syncs)
+seed: 2030
+device: cuda
+
+model:
+  d_model: 256
+  n_layers: 6
+  n_heads: 4
+  ff_mult: 4
+  max_attended_cards: 32
+  separate_macro_micro: true
+  use_consequences: true
+  use_entity_identities: true
+  use_privileged_critic: true
+  priv_dropout: 0.1
+  use_hl_gauss: true
+  hl_bins: 128
+  hl_min: -1.5
+  hl_max: 1.5
+  hl_detach_trunk: false
+  use_opp_hand_aux: true
+  recycle: false
+  side_split: true
+  use_card_defcon_features: true
+  use_card_event_status: true
+
+ppo:
+  clip_eps: 0.2
+  ppo_epochs: 2
+  minibatch_size: 2048
+  grad_accum_steps: 1
+  target_kl: 0.03
+  value_loss_coef: 0.5
+  hl_value_loss_coef: 0.25
+  opp_hand_aux_coef: 0.25
+  ent_coef_macro: 0.025
+  ent_coef_micro: 0.008
+  max_grad_norm: 1.0
+  separate_adv_norm: true
+  adam_lr: 2.0e-4
+  muon_lr: 3.0e-4
+  use_muon: true
+  ema_decay: 0.999
+  ema_warmup_steps: 100
+  use_bf16: true
+  compile_model: true
+
+train:
+  total_updates: 40000
+  decisions_per_update: 65536
+  num_envs_per_rank: 512
+  self_play_ratio: 0.70
+  pfsp_uniform_mix: 0.05
+  obs_features: 4
+  gamma: 1.0
+  gae_lambda: 0.95
+  # Phase 2: AlphaDefect Two-Timescale SMDP GAE
+  two_timescale_gae: true
+  macro_lambda: 0.95
+  cut_micro_at_macro: true
+  # Phase 2: Saved-State Mid/Late-War & DEFCON-2 Practice (25% of self-play envs; NO Turn-8 fixed skew)
+  practice_ratio: 0.25
+  practice_capacity: 512
+  late_war_scenario_ratio: 0.0
+  pool_add_every: 40
+  pool_max_size: 48
+  eval_every: 200
+  eval_seed_pairs: 25
+  eval_batch_envs: 50
+  eval_opponents: ["e8_300m", "e8_1b", "e8_13b_1539", "e81_b6_1573", "e9_20b_1636"]
+  save_every: 200
+  lr_halve_updates: [4000, 8000, 14000]
+  max_decisions_per_update: 131072

@@ -84,21 +84,22 @@ class AsymmetricPPOLearner:
         self.device = torch.device(device)
         self.ddp = bool(ddp)
         self.raw_model = model.to(self.device)
-        # Keep rollout inference eager (variable batch sizes 0..num_envs avoid Dynamo recompiles)
+        # Keep rollout inference eager (variable batch sizes 0..num_envs avoid Dynamo recompiles).
+        # Compile inner single-tower forward path(s) in-place (preserves state_dict keys & avoids
+        # side_split torch.nonzero graph breaks while fusing all feature/encoder/head ops in train()).
         self.infer_model: nn.Module = self.raw_model
-        train_module: nn.Module = self.raw_model
         if self.cfg.compile_model and self.device.type == "cuda":
-            train_module = torch.compile(self.raw_model, dynamic=True)
+            self.raw_model.enable_compile()
 
         if self.ddp:
             device_ids = [local_rank] if self.device.type == "cuda" else None
             self.model: nn.Module = nn.parallel.DistributedDataParallel(
-                train_module,
+                self.raw_model,
                 device_ids=device_ids,
                 find_unused_parameters=False,
             )
         else:
-            self.model = train_module
+            self.model = self.raw_model
 
         self.optimizer = HybridMuonAdam(
             self.raw_model,
@@ -154,20 +155,32 @@ class AsymmetricPPOLearner:
         mb_size = min(self.cfg.minibatch_size, N_sync)
         accum = max(1, int(self.cfg.grad_accum_steps))
 
-        tot_pg = 0.0
-        tot_vf = 0.0
-        tot_hl = 0.0
-        tot_aux = 0.0
-        tot_ent = 0.0
-        tot_kl = 0.0
-        tot_clip = 0.0
+        # Pre-stage entire rank rollout batch to device ONCE (~300 MiB for 19k steps) so
+        # multi-epoch minibatch indexing runs at HBM bandwidth instead of repeated pageable H2D copies.
+        b_obs = batch.obs.to(self.device, non_blocking=True)
+        b_masks = batch.masks.to(self.device, non_blocking=True)
+        b_opp_hands = batch.opp_hands.to(self.device, non_blocking=True)
+        b_actions = batch.actions.to(self.device, non_blocking=True)
+        b_old_logps = batch.old_logps.to(self.device, non_blocking=True)
+        b_adv = adv_norm.to(self.device, non_blocking=True)
+        b_rets = batch.returns.to(self.device, non_blocking=True)
+        b_is_macro = batch.is_macro.to(self.device, non_blocking=True)
+
+        # Accumulate scalar metrics on device to eliminate per-minibatch .item() CUDA sync stalls
+        tot_pg = torch.zeros((), device=self.device, dtype=torch.float32)
+        tot_vf = torch.zeros((), device=self.device, dtype=torch.float32)
+        tot_hl = torch.zeros((), device=self.device, dtype=torch.float32)
+        tot_aux = torch.zeros((), device=self.device, dtype=torch.float32)
+        tot_ent = torch.zeros((), device=self.device, dtype=torch.float32)
+        tot_kl = torch.zeros((), device=self.device, dtype=torch.float32)
+        tot_clip = torch.zeros((), device=self.device, dtype=torch.float32)
         n_mbs = 0
         early_stopped = False
 
         for _epoch in range(self.cfg.ppo_epochs):
-            perm = torch.randperm(N)[:N_sync]
+            perm = torch.randperm(N, device=self.device)[:N_sync]
             self.optimizer.zero_grad(set_to_none=True)
-            epoch_kl_sum = 0.0
+            epoch_kl_sum = torch.zeros((), device=self.device, dtype=torch.float32)
             epoch_mbs = 0
 
             n_chunks = (N_sync + mb_size - 1) // mb_size
@@ -176,14 +189,14 @@ class AsymmetricPPOLearner:
                 hi = min(N_sync, lo + mb_size)
                 idx = perm[lo:hi]
 
-                obs = batch.obs[idx].to(self.device, non_blocking=True)
-                masks = batch.masks[idx].to(self.device, non_blocking=True)
-                opp_hands = batch.opp_hands[idx].to(self.device, non_blocking=True)
-                actions = batch.actions[idx].to(self.device, non_blocking=True)
-                old_logps = batch.old_logps[idx].to(self.device, non_blocking=True)
-                adv = adv_norm[idx].to(self.device, non_blocking=True)
-                rets = batch.returns[idx].to(self.device, non_blocking=True)
-                is_macro = batch.is_macro[idx].to(self.device, non_blocking=True)
+                obs = b_obs.index_select(0, idx)
+                masks = b_masks.index_select(0, idx)
+                opp_hands = b_opp_hands.index_select(0, idx)
+                actions = b_actions.index_select(0, idx)
+                old_logps = b_old_logps.index_select(0, idx)
+                adv = b_adv.index_select(0, idx)
+                rets = b_rets.index_select(0, idx)
+                is_macro = b_is_macro.index_select(0, idx)
 
                 is_accum_boundary = ((step_idx + 1) % accum == 0) or (step_idx + 1 == n_chunks)
                 # Suppress DDP all-reduce on intermediate accumulation steps
@@ -265,25 +278,23 @@ class AsymmetricPPOLearner:
                     self.optimizer.zero_grad(set_to_none=True)
 
                 with torch.no_grad():
-                    approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
-                    clip_frac = ((ratio - 1.0).abs() > self.cfg.clip_eps).float().mean().item()
-
-                tot_pg += pg_loss.item()
-                tot_vf += vf_loss.item()
-                tot_hl += hl_loss.item()
-                tot_aux += aux_loss.item()
-                tot_ent += ent_per_step.mean().item()
-                tot_kl += approx_kl
-                tot_clip += clip_frac
-                epoch_kl_sum += approx_kl
+                    approx_kl = ((ratio - 1.0) - log_ratio).mean()
+                    clip_frac = ((ratio - 1.0).abs() > self.cfg.clip_eps).float().mean()
+                    tot_pg.add_(pg_loss.detach())
+                    tot_vf.add_(vf_loss.detach())
+                    tot_hl.add_(hl_loss.detach())
+                    tot_aux.add_(aux_loss.detach())
+                    tot_ent.add_(ent_per_step.detach().mean())
+                    tot_kl.add_(approx_kl)
+                    tot_clip.add_(clip_frac)
+                    epoch_kl_sum.add_(approx_kl)
                 epoch_mbs += 1
                 n_mbs += 1
 
-            mean_epoch_kl = epoch_kl_sum / max(epoch_mbs, 1)
+            mean_epoch_kl_t = epoch_kl_sum / max(epoch_mbs, 1)
             if self.ddp and dist.is_initialized():
-                kl_t = torch.tensor([mean_epoch_kl], device=self.device)
-                dist.all_reduce(kl_t, op=dist.ReduceOp.AVG)
-                mean_epoch_kl = float(kl_t.item())
+                dist.all_reduce(mean_epoch_kl_t, op=dist.ReduceOp.AVG)
+            mean_epoch_kl = float(mean_epoch_kl_t.item())
             if self.cfg.target_kl > 0.0 and mean_epoch_kl > 1.5 * self.cfg.target_kl:
                 early_stopped = True
                 break
@@ -295,14 +306,15 @@ class AsymmetricPPOLearner:
 
         adam_lr, muon_lr = self.optimizer.get_lrs()
         denom = max(n_mbs, 1)
+        stats_vec = torch.stack([tot_pg, tot_vf, tot_hl, tot_aux, tot_ent, tot_kl, tot_clip]).cpu().tolist()
         return {
-            "pg_loss": tot_pg / denom,
-            "vf_loss": tot_vf / denom,
-            "hl_loss": tot_hl / denom,
-            "aux_loss": tot_aux / denom,
-            "entropy": tot_ent / denom,
-            "approx_kl": tot_kl / denom,
-            "clip_frac": tot_clip / denom,
+            "pg_loss": stats_vec[0] / denom,
+            "vf_loss": stats_vec[1] / denom,
+            "hl_loss": stats_vec[2] / denom,
+            "aux_loss": stats_vec[3] / denom,
+            "entropy": stats_vec[4] / denom,
+            "approx_kl": stats_vec[5] / denom,
+            "clip_frac": stats_vec[6] / denom,
             "explained_var": float(explained_var),
             "early_stopped": float(early_stopped),
             "adam_lr": adam_lr,

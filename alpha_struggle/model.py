@@ -110,8 +110,8 @@ def hl_gauss_targets(
     sigma: float,
 ) -> torch.Tensor:
     """Compute HL-Gauss (Farebrother et al., 2024) soft bin targets `(B, K)` for scalar returns."""
-    # CDF of N(y, sigma^2) evaluated at bin edges
-    y = returns.clamp(edges[0].item(), edges[-1].item()).unsqueeze(-1)  # (B, 1)
+    # CDF of N(y, sigma^2) evaluated at bin edges (tensor clamp avoids CUDA-CPU .item() syncs)
+    y = returns.clamp(min=edges[0], max=edges[-1]).unsqueeze(-1)  # (B, 1)
     z = (edges.unsqueeze(0) - y) / (math.sqrt(2.0) * sigma)
     cdf = 0.5 * (1.0 + torch.erf(z))
     probs = (cdf[:, 1:] - cdf[:, :-1]).clamp(min=0.0)
@@ -365,6 +365,21 @@ class AlphaStruggleNet(nn.Module):
             self.ussr_net.load_state_dict(us_sd, strict=True)
         else:
             self.ussr_net = None
+
+        # Optional torch.compile callable for _forward_single (set via enable_compile(); never in state_dict)
+        self._compiled_forward_single = None
+
+    def enable_compile(self) -> None:
+        """Compile single-tower forward path(s) for training without altering state_dict keys.
+
+        Keeps rollout/eval inference eager (variable small batch sizes avoid guard overhead),
+        while fusing feature-engineering, Transformer, candidate scorer, and head ops in train().
+        """
+        self._compiled_forward_single = torch.compile(self._forward_single, dynamic=True)
+        if self.ussr_net is not None:
+            self.ussr_net._compiled_forward_single = torch.compile(
+                self.ussr_net._forward_single, dynamic=True
+            )
 
     def _is_optional_warm_start_key(self, key: str) -> bool:
         suffixes: list[str] = []
@@ -694,6 +709,17 @@ class AlphaStruggleNet(nn.Module):
 
         return out
 
+    def _run_tower(
+        self,
+        tower: AlphaStruggleNet,
+        obs: torch.Tensor,
+        action_mask: torch.Tensor | None,
+        opp_true_hand: torch.Tensor | None,
+    ) -> dict[str, torch.Tensor]:
+        if tower.training and tower._compiled_forward_single is not None:
+            return tower._compiled_forward_single(obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
+        return tower._forward_single(obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
+
     def forward(
         self,
         obs: torch.Tensor,
@@ -706,21 +732,21 @@ class AlphaStruggleNet(nn.Module):
         and USSR rows (`obs[:, 3785] <= 0.5`) through `self.ussr_net` at 1.0x FLOPs per decision.
         """
         if self.ussr_net is None:
-            return self._forward_single(obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
+            return self._run_tower(self, obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
 
         is_us = obs[:, GLOBAL_SLICE.start + 61] > 0.5
         i_us = torch.nonzero(is_us, as_tuple=False).squeeze(-1)
         i_ussr = torch.nonzero(~is_us, as_tuple=False).squeeze(-1)
 
         if i_ussr.numel() == 0:
-            out = self._forward_single(obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
+            out = self._run_tower(self, obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
             if self.training:
                 zero_touch = sum(p.sum() for p in self.ussr_net.parameters()) * 0.0
                 out["value_scalar"] = out["value_scalar"] + zero_touch
             return out
 
         if i_us.numel() == 0:
-            out = self.ussr_net._forward_single(obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
+            out = self._run_tower(self.ussr_net, obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
             if self.training:
                 zero_touch = sum(
                     p.sum() for n, p in self.named_parameters() if not n.startswith("ussr_net.")
@@ -733,8 +759,8 @@ class AlphaStruggleNet(nn.Module):
         p_us = opp_true_hand.index_select(0, i_us) if opp_true_hand is not None else None
         p_ussr = opp_true_hand.index_select(0, i_ussr) if opp_true_hand is not None else None
 
-        out_us = self._forward_single(obs.index_select(0, i_us), action_mask=m_us, opp_true_hand=p_us)
-        out_ussr = self.ussr_net._forward_single(obs.index_select(0, i_ussr), action_mask=m_ussr, opp_true_hand=p_ussr)
+        out_us = self._run_tower(self, obs.index_select(0, i_us), action_mask=m_us, opp_true_hand=p_us)
+        out_ussr = self._run_tower(self.ussr_net, obs.index_select(0, i_ussr), action_mask=m_ussr, opp_true_hand=p_ussr)
 
         order = torch.argsort(torch.cat([i_us, i_ussr], dim=0))
         return {

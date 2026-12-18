@@ -82,6 +82,7 @@ def main() -> None:
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
 
     train_cfg = cfg.get("train", {})
     total_updates = int(args.updates if args.updates is not None else train_cfg.get("total_updates", 1000))

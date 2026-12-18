@@ -268,7 +268,7 @@ class VectorizedSelfPlayCollector:
         self._opp_entry = entry
         return entry
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def _infer_learner(
         self,
         learner: AlphaStruggleNet,
@@ -277,10 +277,12 @@ class VectorizedSelfPlayCollector:
         opp_hand_np: np.ndarray | None,
         temperature: float = 1.0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        obs_t = torch.from_numpy(np.ascontiguousarray(obs_np[:, :BASE_OBS_SIZE])).to(self.device, non_blocking=True)
-        mask_t = torch.from_numpy(np.ascontiguousarray(mask_np[:, :BASE_ACTION_SIZE])).to(self.device, non_blocking=True)
+        o_arr = obs_np if (obs_np.shape[1] == BASE_OBS_SIZE and obs_np.flags.c_contiguous) else np.ascontiguousarray(obs_np[:, :BASE_OBS_SIZE])
+        m_arr = mask_np if (mask_np.shape[1] == BASE_ACTION_SIZE and mask_np.flags.c_contiguous) else np.ascontiguousarray(mask_np[:, :BASE_ACTION_SIZE])
+        obs_t = torch.from_numpy(o_arr).to(self.device, non_blocking=True)
+        mask_t = torch.from_numpy(m_arr).to(self.device, non_blocking=True)
         priv_t = (
-            torch.from_numpy(np.ascontiguousarray(opp_hand_np)).to(self.device, non_blocking=True)
+            torch.from_numpy(opp_hand_np if opp_hand_np.flags.c_contiguous else np.ascontiguousarray(opp_hand_np)).to(self.device, non_blocking=True)
             if (self.use_privileged_critic and opp_hand_np is not None)
             else None
         )
@@ -300,7 +302,7 @@ class VectorizedSelfPlayCollector:
             is_macro.cpu().numpy(),
         )
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def _infer_opponent(
         self,
         opp_net: AlphaStruggleNet,
@@ -308,8 +310,10 @@ class VectorizedSelfPlayCollector:
         mask_np: np.ndarray,
         temperature: float = 1.0,
     ) -> np.ndarray:
-        obs_t = torch.from_numpy(np.ascontiguousarray(obs_np[:, :BASE_OBS_SIZE])).to(self.device, non_blocking=True)
-        mask_t = torch.from_numpy(np.ascontiguousarray(mask_np[:, :BASE_ACTION_SIZE])).to(self.device, non_blocking=True)
+        o_arr = obs_np if (obs_np.shape[1] == BASE_OBS_SIZE and obs_np.flags.c_contiguous) else np.ascontiguousarray(obs_np[:, :BASE_OBS_SIZE])
+        m_arr = mask_np if (mask_np.shape[1] == BASE_ACTION_SIZE and mask_np.flags.c_contiguous) else np.ascontiguousarray(mask_np[:, :BASE_ACTION_SIZE])
+        obs_t = torch.from_numpy(o_arr).to(self.device, non_blocking=True)
+        mask_t = torch.from_numpy(m_arr).to(self.device, non_blocking=True)
         use_amp = self.amp_dtype is not None and self.device.type == "cuda"
         with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=use_amp):
             out = opp_net(obs_t, action_mask=mask_t, opp_true_hand=None)
@@ -398,9 +402,14 @@ class VectorizedSelfPlayCollector:
             actions_all = np.zeros(self.num_envs, dtype=np.int64)
 
             if learner_idx.size > 0:
-                l_obs = obs[learner_idx, :BASE_OBS_SIZE].copy()
-                l_masks = masks[learner_idx, :BASE_ACTION_SIZE].copy()
-                l_opp_h = self._opp_hands_buf[learner_idx].copy()
+                if learner_idx.size == self.num_envs:
+                    l_obs = np.array(obs[:, :BASE_OBS_SIZE], copy=True, order="C")
+                    l_masks = np.array(masks[:, :BASE_ACTION_SIZE], copy=True, order="C")
+                    l_opp_h = self._opp_hands_buf.copy()
+                else:
+                    l_obs = obs[learner_idx, :BASE_OBS_SIZE].copy()
+                    l_masks = masks[learner_idx, :BASE_ACTION_SIZE].copy()
+                    l_opp_h = self._opp_hands_buf[learner_idx].copy()
 
                 l_acts, l_logps, l_vals, l_macro = self._infer_learner(
                     learner, l_obs, l_masks, l_opp_h, temperature=temperature
@@ -415,16 +424,19 @@ class VectorizedSelfPlayCollector:
                     is_m = bool(l_macro[k])
                     v_est = float(l_vals[k])
                     # Capture critical full-game Mid/Late-War & DEFCON-2 states into practice pool
+                    # (lazy fast path avoids >95% of C++ get_state() deep copies)
                     if (
                         self.practice_pool is not None
                         and not self.is_practice_env[ei]
                         and not self.is_late_war_scenario_env[ei]
                         and is_m
                     ):
-                        self.practice_pool.maybe_capture(
-                            self.runner.get_state(ei),
+                        self.practice_pool.maybe_capture_lazy(
+                            lambda _ei=ei: self.runner.get_state(_ei),
                             value_est=v_est,
                             is_macro=True,
+                            turn=int(_turns[ei]),
+                            vp=int(_vps[ei]),
                         )
                     self._trajs[(ei, side)].append(
                         obs=l_obs[k],
