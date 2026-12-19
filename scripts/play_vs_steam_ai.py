@@ -1445,6 +1445,100 @@ def _read_latest_ussr_gamelog(
     return lines if len(lines) >= 2 else None
 
 
+def _execute_cmc_cancel_or_pass(
+    hud_url: str,
+    engine_url: str,
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+    countries: dict[str, list[float]],
+    prop: dict[str, Any],
+    icon_cache: dict[str, int],
+) -> bool:
+    """Handle ts_engine's optional US Cuban Missile Crisis (#40) cancel decision (`rcid == 40`) on
+    Playdek's 'Play Your Action Round' screen WITHOUT ever phantom-draining `PointNode #7/#12`!
+
+    - If model chose `CONFIRM_DONE / PASS`: commit PASS in shadow (0 Steam clicks, CMC stays active).
+    - If model chose `PointNode #7 (West Germany)` or `#12 (Turkey)`: click the active `#40` icon on
+      Steam to open Playdek's cancel prompt, remove 2 influence from the chosen country, and commit
+      in shadow ONLY after Steam confirms. If the `#40` icon isn't found or doesn't open the cancel
+      prompt, fall back to committing `CONFIRM_DONE / PASS` in shadow so `CMC_ACTIVE_USSR` stays
+      truthfully active (preventing suicidal coups on Steam!).
+    """
+    intent = str(prop.get("ui_intent", ""))
+    if intent == "confirm_done":
+        _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+        print("[vs_ai] Cuban Missile Crisis (#40): model kept CMC active (PASS) -> proceeding to SELECT_CARD", flush=True)
+        return True
+
+    target_cid = int(prop["target_country_id"]) if prop.get("target_country_id") is not None else -1
+    if intent == "country" and target_cid in (7, 12) and str(target_cid) in countries:
+        slots = detect_active_effect_icon_slots(frame)
+        cmc_slot = next((s for s in slots if icon_cache.get(s["sig"]) == 40), None)
+        if cmc_slot is not None:
+            ix, iy = float(cmc_slot["click_xy"][0]), float(cmc_slot["click_xy"][1])
+            print(
+                f"[vs_ai] Cuban Missile Crisis (#40): clicking icon {cmc_slot['side']}:{cmc_slot['slot']} ({ix:.3f},{iy:.3f}) "
+                f"to cancel via {prop.get('target_country_name', f'#{target_cid}')}",
+                flush=True,
+            )
+            _req(f"{hud_url}/api/click_norm", {"nx": ix, "ny": iy, "label": "Open CMC Cancel Prompt"})
+            time.sleep(0.50)
+            f_cmc = _capture_raw(hud_url)
+            if f_cmc is not None:
+                c_top = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_cmc, [0.22, 0.06, 0.78, 0.14]))
+                c_top_flat = re.sub(r"[^a-z]", "", c_top)
+                c_bot = ocr_roi(perceptor, f_cmc, [0.74, 0.65, 0.99, 0.79])
+                has_cancel_btn = any(
+                    float(cxy[0]) >= 0.82 and re.sub(r"[^a-z]", "", t.lower()) in ("cancel", "back", "decline")
+                    for t, _, cxy in c_bot
+                )
+                entered_cmc = (
+                    is_map_influence_prompt(c_top)
+                    or any(k in c_top_flat for k in ("cuban", "missile", "remove", "westgermany", "turkey"))
+                    or has_cancel_btn
+                )
+                if entered_cmc:
+                    cam_dy = detect_camera_dy(f_cmc)
+                    nx, ny = countries[str(target_cid)]
+                    ny_adj = max(0.09, min(0.768, float(ny) + cam_dy))
+                    cname = prop.get("target_country_name", f"#{target_cid}")
+                    print(f"[vs_ai] Cuban Missile Crisis (#40): removing 2 US influence from {cname} ({nx:.3f},{ny_adj:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": float(nx), "ny": ny_adj, "label": f"Cancel CMC {cname}"})
+                    time.sleep(0.50)
+                    f_cmc2 = _capture_raw(hud_url)
+                    if f_cmc2 is not None:
+                        t2 = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_cmc2, [0.22, 0.06, 0.78, 0.14]))
+                        if "commit" in t2 or _has_glowing_right_circle(f_cmc2) or has_modal_confirm_circle(f_cmc2):
+                            mx, my = find_modal_confirm_xy(f_cmc2)
+                            _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Commit CMC Cancel"})
+                            time.sleep(0.65)
+                        f_cmc3 = _capture_raw(hud_url)
+                        t3_flat = re.sub(
+                            r"[^a-z]",
+                            "",
+                            " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_cmc3, [0.22, 0.06, 0.78, 0.14])),
+                        ) if f_cmc3 is not None else "playyouraction"
+                        if not any(k in t3_flat for k in ("remove", "cuban", "missile")):
+                            _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+                            print(f"[vs_ai] Cuban Missile Crisis (#40) cancelled on Steam & shadow via {cname}!", flush=True)
+                            return True
+                else:
+                    # Clicked icon opened a read-only tooltip -> close it cleanly before falling back to PASS!
+                    _req(f"{hud_url}/api/click_norm", {"nx": ix, "ny": iy, "label": "Close Read-Only CMC Tooltip"})
+                    time.sleep(0.30)
+
+    # Safe fallback: NEVER phantom-drain PointNode #7/#12 in shadow when Steam didn't cancel CMC!
+    pass_act = _pick_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done")
+    if pass_act is not None:
+        _req(f"{engine_url}/commit_action", {"flat_action_id": pass_act["flat_action_id"]})
+        print(
+            f"[vs_ai] Cuban Missile Crisis (#40) cancel not executed on Steam -> committed PASS in shadow to keep CMC_ACTIVE_USSR truthfully synced!",
+            flush=True,
+        )
+        return True
+    return False
+
+
 def _sync_active_effect_icons(
     hud_url: str,
     engine_url: str,
@@ -1470,21 +1564,24 @@ def _sync_active_effect_icons(
 
     cur_eff = set((shadow or {}).get("active_effects") or [])
     recent_hist = (shadow or {}).get("history") or []
+    # ts_engine semantics: CMC_ACTIVE_US = US played #40 (left icon, threatens USSR);
+    # CMC_ACTIVE_USSR = USSR played #40 (right icon, threatens US)!
     cmc_us_known = "CMC_ACTIVE_US" in cur_eff or any(
-        rec.get("side") == "USSR" and "SelectCard #40" in str(rec.get("action_name", ""))
+        rec.get("side") == "US" and "SelectCard #40" in str(rec.get("action_name", ""))
         for rec in recent_hist[-14:]
     )
     cmc_ussr_known = "CMC_ACTIVE_USSR" in cur_eff or any(
-        rec.get("side") == "US" and "SelectCard #40" in str(rec.get("action_name", ""))
+        rec.get("side") == "USSR" and "SelectCard #40" in str(rec.get("action_name", ""))
         for rec in recent_hist[-14:]
     )
 
     # Count uncached slots per side on Row 1 (turn-long effects) so if Cuban Missile Crisis (#40)
-    # is already known active in shadow, we recognize its icon WITHOUT clicking it (clicking the US
-    # CMC icon in Playdek enters the interactive "Cancel Cuban Missile Crisis / Remove 2 Influence" prompt!).
+    # is already known active in shadow, we recognize its icon WITHOUT clicking it (clicking an active
+    # CMC icon in Playdek can enter the interactive "Cancel Cuban Missile Crisis / Remove 2 Influence" prompt!).
     uncached_left_r1 = [s for s in slots if s["side"] == "left" and s.get("row") == 1 and s["sig"] not in icon_cache]
     uncached_left_all = [s for s in slots if s["side"] == "left" and s["sig"] not in icon_cache]
     uncached_right_r1 = [s for s in slots if s["side"] == "right" and s.get("row") == 1 and s["sig"] not in icon_cache]
+    uncached_right_all = [s for s in slots if s["side"] == "right" and s["sig"] not in icon_cache]
 
     pre_top_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.22, 0.06, 0.78, 0.14]))
     pre_was_map_prompt = is_map_influence_prompt(pre_top_txt)
@@ -1504,8 +1601,11 @@ def _sync_active_effect_icons(
             ):
                 cid = 40
                 icon_cache[sig] = 40
-                print(f"[vs_ai] Recognized active Cuban Missile Crisis (#40) icon {slot['slot']} without clicking", flush=True)
-            elif cmc_ussr_known and slot["side"] == "right" and len(uncached_right_r1) == 1 and slot in uncached_right_r1:
+                print(f"[vs_ai] Recognized US Cuban Missile Crisis (#40) icon {slot['slot']} without clicking", flush=True)
+            elif cmc_ussr_known and slot["side"] == "right" and (
+                (len(uncached_right_r1) == 1 and slot in uncached_right_r1)
+                or (len(uncached_right_r1) == 0 and len(uncached_right_all) == 1)
+            ):
                 cid = 40
                 icon_cache[sig] = 40
                 print(f"[vs_ai] Recognized USSR Cuban Missile Crisis (#40) icon {slot['slot']} without clicking", flush=True)
@@ -3396,6 +3496,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         and last_ussr_floating_cid[2] not in us_hand_ids
                     ):
                         modal_card_id = int(last_ussr_floating_cid[2])
+                if modal_kind == "space_result" and modal_card_id in (18, 80) and modal_die is None:
+                    modal_mode = "event"
 
                 print(
                     f"[vs_ai] Observed USSR modal '{modal_kind}': card=#{modal_card_id}, country=#{modal_country_id}, die={modal_die}/{modal_opp_die}",
@@ -4153,6 +4255,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             waits = 0
             continue
 
+        # Handle optional US Cuban Missile Crisis (#40) cancel decision explicitly on 'Play Your Action Round'
+        # — NEVER phantom-drain PointNode #7 (West Germany) / #12 (Turkey) in shadow without cancelling on Steam!
+        if rcid == 40 and "playyouraction" in top_flat:
+            if _execute_cmc_cancel_or_pass(hud_url, engine_url, perceptor, frame, countries, prop, effect_icon_cache):
+                waits = 0
+                time.sleep(0.35)
+                continue
+
         # Drain phantom shadow-only US EVENT sub-steps (rcid != 0, or USSR-event-granted free op_mode like phantom CIA Created)
         # when Steam is clearly sitting on "Play Your Action Round"!
         # NEVER drain normal rcid == 0 play_mode steps (Steam keeps "Play Your Action Round" visible while the right card menu is open!).
@@ -4161,7 +4271,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             for rec in (shadow.get("history") or [])[-3:]
         )
         is_phantom_event_op = intent == "op_mode" and not recent_us_sel
-        if "playyouraction" in top_flat and (rcid != 0 or is_phantom_event_op):
+        if "playyouraction" in top_flat and ((rcid != 0 and rcid != 40) or is_phantom_event_op):
             if waits < 2:
                 waits += 1
                 time.sleep(0.45)
@@ -4734,9 +4844,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         time.sleep(0.75)
                         continue
             sem = prop.get("semantic_button", "")
-            # HARD DEFCON-1 SUICIDE GUARD: before clicking CoupAttempt, always cross-check live top-bar DEFCON!
-            # If Steam's real DEFCON already dropped to 2 (e.g. from USSR's Lone Gunman / Che coup) while shadow
-            # still thinks DEFCON >= 3, sync DEFCON=2 immediately and re-query AlphaStruggle before couping!
+            # HARD DEFCON-1 & CMC SUICIDE GUARD: before clicking CoupAttempt, always cross-check live top-bar DEFCON
+            # and verify USSR's Cuban Missile Crisis (CMC_ACTIVE_USSR) is NOT active!
             if sem in ("play_mode_ops_coup", "op_mode_coup"):
                 live_d_guard = detect_defcon_from_top_bar(frame)
                 if live_d_guard is not None and 2 <= int(live_d_guard) <= 5 and int(live_d_guard) != int(shadow.get("defcon", 5)):
@@ -4747,6 +4856,25 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     _req(f"{engine_url}/sync_scalars", {"defcon": int(live_d_guard)})
                     waits = 0
                     continue
+                if "CMC_ACTIVE_USSR" in (shadow.get("active_effects") or []):
+                    safe_non_coup = _pick_legal(
+                        engine_url,
+                        lambda a: any(k in str(a.get("semantic_button", "")) for k in ("influence", "realign", "space", "event")),
+                    )
+                    if safe_non_coup is not None:
+                        safe_sem = str(safe_non_coup.get("semantic_button", ""))
+                        safe_btn = _match_right_button(right_items, safe_sem)
+                        if safe_btn is not None:
+                            print(
+                                f"[vs_ai] Pre-Coup CMC guard blocked CoupAttempt under active CMC_ACTIVE_USSR -> redirecting to '{safe_btn[0]}' {safe_btn[1]}!",
+                                flush=True,
+                            )
+                            _req(f"{hud_url}/api/click_norm", {"nx": safe_btn[1][0], "ny": safe_btn[1][1], "label": f"CMC Safe {safe_btn[0]}"})
+                            _req(f"{engine_url}/commit_action", {"flat_action_id": safe_non_coup["flat_action_id"]})
+                            steps += 1
+                            waits = 0
+                            time.sleep(0.55)
+                            continue
             # For Grain Sales (#67) playing a stolen USSR event for Ops, Playdek sometimes shows a 2-step
             # "Conduct Operations First" menu before revealing "Place Influence / Coup Attempt / Realignment Rolls".
             if rcid == 67 and sem in ("play_mode_ops_influence", "play_mode_ops_coup", "play_mode_ops_realign"):

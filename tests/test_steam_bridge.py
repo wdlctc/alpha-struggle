@@ -2575,3 +2575,110 @@ def test_cancel_unavailable_space_rolls_back_decolonization_and_blocks_space():
     assert not any("Resolution: SPACE" in a["action_name"] for a in bridge.legal_actions())
 
 
+def test_cmc_ussr_icon_zero_click_and_cancel_or_safe_pass(monkeypatch):
+    """USSR's Cuban Missile Crisis (#40 -> CMC_ACTIVE_USSR on right side) must:
+    (1) be recognized with 0 clicks in _sync_active_effect_icons,
+    (2) execute real Steam icon->country->Commit when model cancels via West Germany (#7),
+    (3) NEVER phantom-drain PointNode #7 when the icon is unavailable/read-only (commits PASS instead!).
+    """
+    import scripts.play_vs_steam_ai as pvs
+
+    fake_frame = np.zeros((640, 1024, 3), dtype=np.uint8)
+    right_cmc_slot = {"side": "right", "row": 1, "slot": 0, "click_xy": [0.983, 0.181], "sig": "right:r1:deadbeef00000040"}
+    clicks: list[tuple[float, float, str]] = []
+    committed: list[int] = []
+    synced_payloads: list[dict] = []
+
+    def fake_req(url, body=None, method="POST"):
+        if url.endswith("/api/click_norm"):
+            clicks.append((body["nx"], body["ny"], body["label"]))
+            return {"ok": True}
+        if url.endswith("/sync_active_effects"):
+            synced_payloads.append(dict(body))
+            return {"added": ["CMC_ACTIVE_USSR"], "cleared": []}
+        if url.endswith("/commit_action"):
+            committed.append(int(body["flat_action_id"]))
+            return {"record": {"action_name": f"aid={body['flat_action_id']}", "vp": 15, "defcon": 2}}
+        if url.endswith("/legal_actions"):
+            return {
+                "actions": [
+                    {"flat_action_id": 123, "ui_intent": "country", "target_country_id": 7, "action_name": "PointNode #7 (West Germany)"},
+                    {"flat_action_id": 208, "ui_intent": "confirm_done", "action_name": "CONFIRM_DONE / PASS"},
+                ]
+            }
+        return {}
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda f: False)
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda f: False)
+    monkeypatch.setattr(pvs, "_has_colored_continue_btn", lambda f: False)
+    monkeypatch.setattr(pvs, "_has_glowing_right_circle", lambda f: False)
+    monkeypatch.setattr(pvs, "detect_camera_dy", lambda f: 0.0)
+    monkeypatch.setattr(pvs, "detect_active_effect_icon_slots", lambda f: [right_cmc_slot])
+    monkeypatch.setattr(pvs, "ocr_roi", lambda p, f, roi: [("Play Your Action Round", 0.99, [0.50, 0.09])])
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    # 1. USSR SelectCard #40 in history -> right CMC icon cached with 0 clicks & cmc_ussr=True!
+    cache: dict[str, int] = {}
+    pvs._sync_active_effect_icons(
+        "http://127.0.0.1:8770",
+        "http://127.0.0.1:8771",
+        None,
+        fake_frame,
+        cache,
+        [],
+        shadow={"active_effects": [], "history": [{"side": "USSR", "action_name": "SelectCard #40 (Cuban Missile Crisis)"}]},
+    )
+    assert clicks == []
+    assert cache[right_cmc_slot["sig"]] == 40
+    assert synced_payloads[-1]["cmc_ussr"] is True
+
+    # 2. Model proposes PointNode #7 (West Germany) & Steam enters interactive CMC cancel -> clicks icon, WG, Commit, commits 123!
+    step = {"i": 0}
+
+    def fake_cap(_u):
+        step["i"] += 1
+        return fake_frame
+
+    def fake_ocr_cancel(_p, _f, roi):
+        if step["i"] == 1:
+            return [("Cancel", 0.99, [0.935, 0.727])] if roi[0] >= 0.70 else [("Remove 2 Influence from West Germany or Turkey", 0.99, [0.50, 0.09])]
+        if step["i"] == 2:
+            return [("Commit Your Decision", 0.99, [0.50, 0.09])]
+        return [("Play Your Action Round", 0.99, [0.50, 0.09])]
+
+    monkeypatch.setattr(pvs, "_capture_raw", fake_cap)
+    monkeypatch.setattr(pvs, "ocr_roi", fake_ocr_cancel)
+    prop_wg = {"flat_action_id": 123, "ui_intent": "country", "target_country_id": 7, "target_country_name": "West Germany"}
+    ok = pvs._execute_cmc_cancel_or_pass(
+        "http://127.0.0.1:8770",
+        "http://127.0.0.1:8771",
+        None,
+        fake_frame,
+        {"7": [0.431, 0.177]},
+        prop_wg,
+        cache,
+    )
+    assert ok is True
+    assert committed == [123]
+    assert [lbl for _, _, lbl in clicks] == ["Open CMC Cancel Prompt", "Cancel CMC West Germany", "Commit CMC Cancel"]
+
+    # 3. If #40 icon is missing/read-only on Steam -> MUST commit PASS (208), NEVER phantom-drain 123!
+    clicks.clear()
+    committed.clear()
+    monkeypatch.setattr(pvs, "detect_active_effect_icon_slots", lambda f: [])
+    ok_fb = pvs._execute_cmc_cancel_or_pass(
+        "http://127.0.0.1:8770",
+        "http://127.0.0.1:8771",
+        None,
+        fake_frame,
+        {"7": [0.431, 0.177]},
+        prop_wg,
+        cache,
+    )
+    assert ok_fb is True
+    assert committed == [208]
+    assert clicks == []
+
+
+
