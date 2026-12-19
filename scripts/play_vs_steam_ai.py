@@ -4369,15 +4369,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 waits += 1
                 time.sleep(0.5)
                 continue
-            # During SETUP (especially transitioning from 7 Western Europe -> +2 US handicap) OR right after clicking
-            # PlaceInfluence on a floating card (e.g. Suez Crisis ResolveEventFirst), wait until Playdek explicitly
-            # leaves 'Select Use For Event/Ops Card' and shows "Place ... Influence" so click #1 is never swallowed!
+            # Wait until Playdek explicitly enters "Place ... Influence" (and dismisses any card preview)
+            # BEFORE firing click #1 (prevents menu-closing / card-deal animations from swallowing click #1
+            # WITHOUT ever risking a mid-animation double-click on far-away countries like Canada!).
             if (
                 (prop.get("phase") == "SETUP" and not is_map_influence_prompt(top_txt) and waits < 10)
                 or (
                     not _is_coup_realign_war_prompt(top_flat)
                     and not is_map_influence_prompt(top_txt)
-                    and (any(k in top_flat for k in ("selectuse", "foroperations", "useforevent")) or has_center_card_preview(frame))
+                    and (
+                        any(k in top_flat for k in ("selectuse", "foroperations", "useforevent"))
+                        or has_center_card_preview(frame)
+                        or (rcid == 0 and waits < 3)
+                    )
                     and waits < 4
                 )
             ):
@@ -4399,8 +4403,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             last_pan_dir: str | None = None
             last_clicked_cid: str | None = None
             prev_rem = int(shadow.get("remaining_steps", 0))
-            m_place_rem = re.search(r"place\s*(\d+)", top_txt.lower())
-            place_rem_before = int(m_place_rem.group(1)) if m_place_rem else None
+            m_setup_rem = re.search(r"place\s*(\d+)", top_txt.lower()) if prop.get("phase") == "SETUP" else None
+            setup_rem_before = int(m_setup_rem.group(1)) if m_setup_rem else None
             while (
                 prop is not None
                 and prop["side"] == "US"
@@ -4426,27 +4430,24 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     _req(f"{hud_url}/api/click_norm", {"nx": nx, "ny": ny_adj, "label": prop["target_country_name"]})
                     if n_clicks > 1:
                         time.sleep(0.22)
-                # Verify Playdek actually accepted click #1 of ANY Place-Influence burst (Setup, AR, or Event like
-                # Special Relationship `place 1 influence`) before committing in shadow!
-                if (
-                    burst == 0
-                    and place_rem_before is not None
-                    and (prop.get("phase") == "SETUP" or waits < 3)
-                ):
-                    time.sleep(0.26)
+                # During SETUP only, verify Playdek accepted click #1 (waiting 0.48s so the chip-flight animation
+                # finishes!). NEVER re-click during ACTION_ROUND: Playdek's chip flight to far-corner countries like
+                # Canada (0.202, 0.184) and Containment 'Place N (+1)' displays cause false retries -> double clicks!
+                if prop.get("phase") == "SETUP" and burst == 0 and setup_rem_before is not None:
+                    time.sleep(0.48)
                     f_s_chk = _capture_raw(hud_url)
                     if f_s_chk is not None:
                         top_s_chk = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_s_chk, [0.22, 0.06, 0.78, 0.14]))
                         m_after = re.search(r"place\s*(\d+)", top_s_chk)
-                        if m_after is not None and int(m_after.group(1)) == place_rem_before:
+                        if m_after is not None and int(m_after.group(1)) == setup_rem_before:
                             waits += 1
                             print(
-                                f"[vs_ai] {prop.get('phase')} click on {prop['target_country_name']} not yet registered by Playdek (still rem={place_rem_before}, try={waits}) -> waiting & retrying without committing",
+                                f"[vs_ai] Setup click on {prop['target_country_name']} not yet registered by Playdek (still rem={setup_rem_before}, try={waits}) -> waiting & retrying without committing",
                                 flush=True,
                             )
                             if has_center_card_preview(f_s_chk):
                                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Preview Blocking Influence Click"})
-                            if prop.get("phase") == "SETUP" and waits >= 8:
+                            if waits >= 8:
                                 raise _WindowUnfocusedError(
                                     f"Setup click on {prop['target_country_name']} not accepted after {waits} tries (system dialog or unfocused window?)"
                                 )
