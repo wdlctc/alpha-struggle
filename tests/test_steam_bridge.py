@@ -3097,6 +3097,38 @@ def test_exact_short_cards_che_maps_to_107():
     assert pvs._safe_match_card("OPEC")[0] == 61
 
 
+def test_country_aliases_and_event_candidate_card_ids():
+    """Verify African country aliases and event-card region candidate mappings match real IDs."""
+    import scripts.play_vs_steam_ai as pvs
+    from alpha_struggle.steam_bridge.playdek_ui import get_event_candidate_countries
+    from alpha_struggle.steam_bridge.shadow_sync import COUNTRIES_BY_ID
+
+    assert pvs.match_country_name("W. African States") == 49
+    assert pvs.match_country_name("SE African States") == 61
+    assert pvs.match_country_name("Sudan") == 51
+    assert pvs.match_country_name("Zimbabwe") == 60
+
+    fake_coords = {str(cid): [0.5, 0.4] for cid in range(84)}
+    # #63 Colonial Rear Guards -> Africa + SE Asia only
+    c63 = get_event_candidate_countries(63, fake_coords)
+    assert all(
+        str(COUNTRIES_BY_ID[c]["region"]).lower() == "africa"
+        or "southeast asia" in [s.lower() for s in COUNTRIES_BY_ID[c].get("subregions", [])]
+        for c in c63
+    )
+    # #70 OAS Founded -> Central + South America only
+    c70 = get_event_candidate_countries(70, fake_coords)
+    assert all(str(COUNTRIES_BY_ID[c]["region"]).lower() in ("central america", "south america") for c in c70)
+    # #88 Marine Barracks Bombing -> Middle East only
+    c88 = get_event_candidate_countries(88, fake_coords)
+    assert all(str(COUNTRIES_BY_ID[c]["region"]).lower() == "middle east" for c in c88)
+    # #96 Tear Down this Wall & #99 Pershing II Deployed -> Europe only
+    for cid in (96, 99):
+        c_eu = get_event_candidate_countries(cid, fake_coords)
+        assert all(str(COUNTRIES_BY_ID[c]["region"]).lower() == "europe" for c in c_eu)
+
+
+
 
 
 

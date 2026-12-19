@@ -393,17 +393,17 @@ def get_event_candidate_countries(card_id: int | None, countries: dict[str, list
         cands = [c for c in all_ids if _in_sub(c, "Eastern Europe")]
     elif card_id == 22:  # Independent Reds -> Yugo, Rom, Bulg, Hung, Czech
         cands = [18, 19, 20, 17, 16]
-    elif card_id in (19, 90, 92):  # Truman Doctrine, Tear Down This Wall, Pershing II -> Europe
+    elif card_id in (19, 96, 99):  # Truman Doctrine, Tear Down This Wall, Pershing II Deployed -> Europe
         cands = [c for c in all_ids if _region(c) == "europe"]
     elif card_id == 28:  # Suez Crisis -> UK, France, Israel
         cands = [8, 23, 1]
-    elif card_id in (30, 64):  # Decolonization, Colonial Rear Guards -> Africa + Southeast Asia
+    elif card_id in (30, 63):  # Decolonization, Colonial Rear Guards -> Africa + Southeast Asia
         cands = [c for c in all_ids if _region(c) == "africa" or _in_sub(c, "Southeast Asia")]
-    elif card_id in (72, 75, 47):  # OAS Founded, Liberation Theology, Junta -> Central + South America
+    elif card_id in (70, 75, 47):  # OAS Founded, Liberation Theology, Junta -> Central + South America
         cands = [c for c in all_ids if _region(c) in ("central america", "south america")]
     elif card_id == 74:  # Voice of America -> non-Europe
         cands = [c for c in all_ids if _region(c) != "europe"]
-    elif card_id == 85:  # Marine Barracks Bombing -> Middle East
+    elif card_id == 88:  # Marine Barracks Bombing -> Middle East
         cands = [c for c in all_ids if _region(c) == "middle east"]
     elif card_id == 53:  # South African Unrest -> South Africa / adjacent
         cands = [63, 62, 59]
