@@ -1380,6 +1380,7 @@ class ShadowEngineBridge:
         cmc_us: bool | None = None,
         cmc_ussr: bool | None = None,
         clear_missing: bool = True,
+        clear_flags: list[str] | None = None,
     ) -> dict[str, Any]:
         """Synchronize live Steam active-effect icons directly into ts_engine EffectBits."""
         ts = _get_ts()
@@ -1398,6 +1399,12 @@ class ShadowEngineBridge:
             if bit is not None and not st.has_flag(bit):
                 st.set_flag(bit)
                 added.append(fname)
+
+        for fname in clear_flags or []:
+            bit = getattr(eb, str(fname), None)
+            if bit is not None and st.has_flag(bit):
+                st.clear_flag(bit)
+                cleared.append(str(fname))
 
         for flag_name, flag_val in (
             ("PURGE_US_ACTIVE", purge_us),

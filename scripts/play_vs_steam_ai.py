@@ -668,6 +668,72 @@ def _extract_ussr_headline_card(lines: list[str], excluded_ids: set[int]) -> int
     return None
 
 
+def _detect_un_intervention_for_ussr_modal(
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+    turn: int,
+    ar: int,
+    modal_lines: list[str],
+    last_ussr_floating_cid: tuple[int, int, int] | None = None,
+) -> bool:
+    """Detect whether a USSR Coup/Realignment modal showing a US-event card (e.g. #23 Marshall Plan)
+    was actually played via #32 UN Intervention (which cancels the US event!).
+
+    Playdek's Coup/Realignment modal only prints the paired Ops card's name, whereas the bottom
+    Game Log tab for the current USSR AR already displays 'UN Intervention' as its subtitle.
+    """
+    if (
+        last_ussr_floating_cid is not None
+        and last_ussr_floating_cid[0] == int(turn)
+        and last_ussr_floating_cid[1] == int(ar)
+        and int(last_ussr_floating_cid[2]) == 32
+    ):
+        return True
+    modal_flat = re.sub(r"[^a-z]", "", " ".join(modal_lines).lower())
+    if "unintervention" in modal_flat or "unintervent" in modal_flat:
+        return True
+    if perceptor is None or frame is None:
+        return False
+    log_tabs = ocr_roi(perceptor, frame, [0.04, 0.935, 0.995, 0.999])
+    if not log_tabs:
+        return False
+    wanted_ar = f"ussrar{ar}"
+    wanted_ar_short = f"ssrar{ar}"
+    tab_x: float | None = None
+    # Pass 1: exact (turn, ar) USSR tab
+    for text, _sc, cxy in reversed(log_tabs):
+        if float(cxy[1]) >= 0.975:
+            continue
+        tl = _normalize_gamelog_digits(re.sub(r"[^a-z0-9]", "", text.lower()))
+        if wanted_ar in tl or wanted_ar_short in tl:
+            m_t = re.search(r"turn(\d+)", tl)
+            if m_t and int(m_t.group(1)) != turn:
+                continue
+            tab_x = float(cxy[0])
+            break
+    # Pass 2: rightmost USSR AR tab on screen for the same turn
+    if tab_x is None:
+        ussr_hdrs = [
+            float(cxy[0])
+            for text, _sc, cxy in log_tabs
+            if float(cxy[1]) < 0.975
+            and ("ussr" in re.sub(r"[^a-z0-9]", "", text.lower()) or "ssrar" in re.sub(r"[^a-z0-9]", "", text.lower()))
+            and f"turn{turn}" in _normalize_gamelog_digits(re.sub(r"[^a-z0-9]", "", text.lower()))
+        ]
+        if ussr_hdrs:
+            tab_x = max(ussr_hdrs)
+    if tab_x is None:
+        return False
+    sub_flat = re.sub(
+        r"[^a-z]",
+        "",
+        " ".join(
+            t for t, _sc, cxy in log_tabs if float(cxy[1]) >= 0.973 and abs(float(cxy[0]) - tab_x) < 0.115
+        ).lower(),
+    )
+    return "unintervention" in sub_flat or "unintervent" in sub_flat
+
+
 def _sync_ussr_from_gamelog_lines(
     engine_url: str,
     lines: list[str],
@@ -683,6 +749,7 @@ def _sync_ussr_from_gamelog_lines(
     joined = "\n".join(lines)
     low = joined.lower()
     us_hand_ids = {int(c["id"]) for c in shadow.get("us_hand", [])}
+    had_nato_before = "NATO_ACTIVE" in {str(e).upper() for e in (shadow.get("active_effects") or [])}
 
     # If the (scrolled) Game Log contains revealed USSR cards (e.g. CIA Created* #26 in Headline or AR),
     # persist ALL of them into shadow's known USSR hand right away!
@@ -1021,6 +1088,26 @@ def _sync_ussr_from_gamelog_lines(
         _commit_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done", "ConfirmDone")
 
     summary = _req(f"{engine_url}/summary")
+    # Guard: if USSR played #21 NATO* for Ops from a real Game Log that does NOT contain "Event: NATO"
+    # (because neither Marshall Plan nor Warsaw Pact had triggered on Steam), never let a stale shadow
+    # MARSHALL_PLAN_PLAYED flag falsely activate NATO_ACTIVE!
+    if (
+        not had_nato_before
+        and modal_card_id is None
+        and "nato" in low_ns
+        and "event:nato" not in low_ns
+        and any(k in low_ns for k in ("placeinfluence", "coup", "realign", "spacerace"))
+        and "NATO_ACTIVE" in {str(e).upper() for e in (summary.get("active_effects") or [])}
+    ):
+        try:
+            _req(
+                f"{engine_url}/sync_active_effects",
+                {"active_card_ids": [], "clear_missing": False, "clear_flags": ["NATO_ACTIVE", "MARSHALL_PLAN_PLAYED"]},
+            )
+            print("[vs_ai] Cleared phantom NATO_ACTIVE/MARSHALL_PLAN_PLAYED (USSR NATO* Game Log had no Event: NATO*)", flush=True)
+            summary = _req(f"{engine_url}/summary")
+        except Exception:
+            pass
     return summary["decision_player"] != "USSR" or summary.get("is_terminal", False)
 
 
@@ -3609,11 +3696,35 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             _sync_ussr_from_gamelog_lines(engine_url, hl_lines, shadow)
                         _finish_current_ussr_card_substeps(engine_url)
                         shadow = _req(f"{engine_url}/summary")
+                    sync_modal_lines = list(modal_lines)
+                    sync_modal_cid = modal_card_id
+                    if (
+                        modal_kind in ("coup_result", "realign_result")
+                        and sync_modal_cid is not None
+                        and str(CARDS_BY_ID.get(int(sync_modal_cid), {}).get("side", "")).upper() == "US"
+                    ):
+                        sh_t_un = int(shadow["turn"])
+                        sh_ar_un = int(shadow["ar"])
+                        if _detect_un_intervention_for_ussr_modal(
+                            perceptor,
+                            frame,
+                            sh_t_un,
+                            sh_ar_un,
+                            sync_modal_lines,
+                            last_ussr_floating_cid=last_ussr_floating_cid,
+                        ):
+                            paired_name = CARDS_BY_ID.get(int(sync_modal_cid), {}).get("name", f"#{sync_modal_cid}")
+                            print(
+                                f"[vs_ai] Detected USSR #32 (UN Intervention) pairing with US card #{sync_modal_cid} ({paired_name}) from Game Log bar -> replaying UN Intervention!",
+                                flush=True,
+                            )
+                            sync_modal_lines.extend(["Event: UN Intervention", f"USSR plays {paired_name}"])
+                            sync_modal_cid = 32
                     _sync_ussr_from_gamelog_lines(
                         engine_url,
-                        modal_lines,
+                        sync_modal_lines,
                         shadow,
-                        modal_card_id=modal_card_id,
+                        modal_card_id=sync_modal_cid,
                         modal_mode=modal_mode,
                         modal_country_id=modal_country_id,
                         modal_die=modal_die,
@@ -4355,6 +4466,16 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 flush=True,
             )
             _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+            if rcid == 23:
+                # Phantom Marshall Plan drain means Marshall Plan Event never happened on Steam
+                # (e.g. cancelled by USSR UN Intervention) -> clear MARSHALL_PLAN_PLAYED so future NATO* won't falsely activate!
+                try:
+                    _req(
+                        f"{engine_url}/sync_active_effects",
+                        {"active_card_ids": [], "clear_missing": False, "clear_flags": ["MARSHALL_PLAN_PLAYED"]},
+                    )
+                except Exception:
+                    pass
             continue
 
         # Execute US action by intent

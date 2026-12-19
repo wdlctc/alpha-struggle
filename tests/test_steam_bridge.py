@@ -2966,6 +2966,103 @@ def test_exit_current_game_never_clicks_on_unknown_screen(monkeypatch):
     assert clicks == []
 
 
+def test_ussr_un_intervention_paired_marshall_plan_coup_cancels_event(monkeypatch):
+    """When USSR plays #32 UN Intervention paired with #23 Marshall Plan to Coup Pakistan,
+    Playdek's coup_result modal only shows Marshall Plan while the bottom Game Log bar shows
+    'UN Intervention'. Detecting and replaying #32 UN Intervention must cancel Marshall Plan's
+    US Event so MARSHALL_PLAN_PLAYED stays False (preventing a later phantom NATO_ACTIVE)."""
+    import scripts.play_vs_steam_ai as pvs
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge, _get_ts
+
+    frame = np.zeros((1280, 2048, 3), dtype=np.uint8)
+    monkeypatch.setattr(
+        pvs,
+        "ocr_roi",
+        lambda _p, _f, _roi: [
+            ("Turn2,Headline", 0.9, (0.40, 0.956)),
+            ("Turn2,USSRAR1", 0.9, (0.60, 0.956)),
+            ("UN Intervention", 0.9, (0.60, 0.985)),
+        ],
+    )
+    assert (
+        pvs._detect_un_intervention_for_ussr_modal(
+            object(), frame, turn=2, ar=1, modal_lines=["COUP ATTEMPT IN PAKISTAN", "MARSHALL PLAN"]
+        )
+        is True
+    )
+
+    # Now replay the full UN Intervention + Marshall Plan Coup Pakistan into real ts_engine!
+    ts = _get_ts()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    bridge.macro_influence = False
+    bridge.step_count = 0
+    bridge.synced_turns = {"US": 2, "USSR": 2}
+    bridge.history = []
+    bridge.model_update = 0
+    bridge.model_label = "test"
+    bridge.backend_kind = "test"
+    bridge.device = "cpu"
+    bridge.use_mcts = False
+    bridge._space_attempts_by_turn = {}
+    bridge._pre_select_card_snapshot = None
+    bridge._pre_select_card_id = None
+
+    bridge.import_board_state(
+        {
+            "turn": 2,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "vp": 1,
+            "defcon": 5,
+            "us_hand": [5, 10, 22, 105],
+        }
+    )
+    bridge.state.set_country(32, 2, 0)  # Pakistan with US influence
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(body["side"], body["card_id"], force_from_opp=bool(body.get("force_from_opp")))
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(body["flat_action_id"])}
+        if url.endswith("/commit_die_roll"):
+            return {"record": bridge.commit_die_roll(body["roller_die"], body.get("opp_die", 0))}
+        if url.endswith("/sync_active_effects"):
+            return bridge.sync_active_effects(
+                active_card_ids=list(body.get("active_card_ids") or []),
+                clear_missing=bool(body.get("clear_missing", True)),
+                clear_flags=list(body.get("clear_flags") or []),
+            )
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    ok = pvs._sync_ussr_from_gamelog_lines(
+        "http://fake-engine",
+        ["COUP ATTEMPT IN PAKISTAN", "MARSHALL PLAN", "Event: UN Intervention", "USSR plays Marshall Plan"],
+        bridge.summary(),
+        modal_card_id=32,
+        modal_mode="coup",
+        modal_country_id=32,
+        modal_die=4,
+    )
+    assert ok is True
+    s = bridge.summary()
+    assert s["decision_player"] == "US"
+    assert s["decision_type"] == "SELECT_CARD"
+    assert int(s.get("resolving_card_id", 0)) == 0
+    assert s["defcon"] == 4
+    assert "MARSHALL_PLAN_PLAYED" not in set(s.get("active_effects") or [])
+    assert not bridge.state.has_flag(ts.EffectBits.MARSHALL_PLAN_PLAYED)
+
+
+
 
 
 

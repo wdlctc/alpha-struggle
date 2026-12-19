@@ -124,6 +124,7 @@ def make_handler(bridge: ShadowEngineBridge, lock: threading.Lock):
                             cmc_us=data.get("cmc_us"),
                             cmc_ussr=data.get("cmc_ussr"),
                             clear_missing=bool(data.get("clear_missing", True)),
+                            clear_flags=list(data.get("clear_flags") or []),
                         )
                         self._send_json(res)
                     elif parsed.path == "/import_board_state":
