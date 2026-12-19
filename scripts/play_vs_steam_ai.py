@@ -3621,23 +3621,34 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     modal_mode = "event"
                 elif modal_kind == "space_result":
                     era_excl = _era_excluded_card_ids(int(shadow.get("turn", 10)))
-                    card_boxes = ocr_roi(perceptor, frame, [0.11, 0.31, 0.34, 0.50])
-                    cm = _match_card_from_ocr_boxes(card_boxes, min_score=0.68, excluded_ids=era_excl)
-                    if cm:
-                        # A 1-Op card (e.g. Captured Nazi Scientist #18) is NEVER legal to Space Race unless
-                        # Brezhnev Doctrine is active — reject Space-table OCR false matches!
-                        eff_s = {str(e).upper() for e in (shadow.get("active_effects") or [])}
-                        c_ops = int(CARDS_BY_ID.get(int(cm[0]), {}).get("ops", 0))
-                        if c_ops >= 2 or any("BREZHNEV" in e for e in eff_s):
-                            modal_card_id = cm[0]
+                    us_hand_ids_sp = {int(c["id"]) for c in (shadow.get("us_hand") or [])}
+                    eff_s = {str(e).upper() for e in (shadow.get("active_effects") or [])}
+                    fc_sp = read_floating_event_card(perceptor, frame)
+                    if (
+                        fc_sp is not None
+                        and int(fc_sp[0]) not in era_excl
+                        and int(fc_sp[0]) not in us_hand_ids_sp
+                    ):
+                        c_ops = int(CARDS_BY_ID.get(int(fc_sp[0]), {}).get("ops", 0))
+                        if c_ops >= 2 or int(fc_sp[0]) in (18, 80) or any("BREZHNEV" in e for e in eff_s):
+                            modal_card_id = int(fc_sp[0])
+                    if modal_card_id is None:
+                        card_boxes = ocr_roi(perceptor, frame, [0.11, 0.31, 0.34, 0.50])
+                        cm = _match_card_from_ocr_boxes(card_boxes, min_score=0.72, excluded_ids=era_excl | us_hand_ids_sp)
+                        if cm:
+                            c_ops = int(CARDS_BY_ID.get(int(cm[0]), {}).get("ops", 0))
+                            if c_ops >= 2 or int(cm[0]) in (18, 80) or any("BREZHNEV" in e for e in eff_s):
+                                modal_card_id = cm[0]
                     modal_die = count_playdek_die_pips(frame, roi=(0.838, 0.585, 0.892, 0.656))
                     # Captured Nazi Scientist (#18) and "One Small Step..." (#80) advance the Space Race track as
                     # EVENTS with NO die roll — classify them as 'event' rather than 'space' so shadow never
                     # rejects them as a duplicate Space Race attempt!
                     modal_mode = "event" if (modal_card_id in (18, 80) and modal_die is None) else "space"
                 else:
+                    era_excl = _era_excluded_card_ids(int(shadow.get("turn", 10)))
+                    us_hand_ids_mod = {int(c["id"]) for c in (shadow.get("us_hand") or [])}
                     # On multi-Realignment cards (e.g. Pershing II #99 2nd/3rd realign), shadow already knows the
-                    # active USSR card — keep it instead of mis-OCR'ing a map country label as '#53 South African Unrest'!
+                    # active USSR card — keep it instead of mis-OCR'ing a map country label!
                     if (
                         modal_kind == "realign_result"
                         and shadow.get("decision_player") == "USSR"
@@ -3646,11 +3657,25 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     ):
                         modal_card_id = int(shadow["pending_op_card_id"])
                     else:
-                        era_excl = _era_excluded_card_ids(int(shadow.get("turn", 10)))
-                        card_boxes = ocr_roi(perceptor, frame, [0.11, 0.25, 0.35, 0.56])
-                        cm = _match_card_from_ocr_boxes(card_boxes, min_score=0.68, excluded_ids=era_excl)
-                        if cm:
-                            modal_card_id = cm[0]
+                        # Prefer the crisp lower-right floating card dock (pure white header at 2048x1280 Retina!)
+                        # over the left-modal box [0.11..0.35, 0.25..0.56] — on realign_result that left-modal box
+                        # is the TARGET COUNTRY TILE (e.g. 'Panama' -> false #64 Panama Canal Returned!), NOT a card!
+                        fc_pref = read_floating_event_card(perceptor, frame)
+                        if (
+                            fc_pref is not None
+                            and int(fc_pref[0]) not in era_excl
+                            and int(fc_pref[0]) not in us_hand_ids_mod
+                        ):
+                            modal_card_id = int(fc_pref[0])
+                        elif modal_kind != "realign_result":
+                            card_boxes = ocr_roi(perceptor, frame, [0.11, 0.25, 0.35, 0.56])
+                            cm = _match_card_from_ocr_boxes(
+                                card_boxes,
+                                min_score=0.74,
+                                excluded_ids=era_excl | us_hand_ids_mod,
+                            )
+                            if cm:
+                                modal_card_id = cm[0]
                     if modal_kind == "coup_result":
                         modal_mode = "coup"
                         m_ctry = re.search(r"coup\s+in\s+([a-z\s\.\-/]+)", modal_low)
