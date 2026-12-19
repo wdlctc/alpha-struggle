@@ -2926,6 +2926,47 @@ def test_ussr_salt_headline_discard_pick_not_full_hand_reveal():
     assert pvs._extract_paired_card_from_gamelog(lines, excluded_ids={43}) == 57
 
 
+def test_window_owner_guard_rejects_antigravity_and_non_game_apps():
+    """find_twilight_window / SafeActuator must NEVER match or click IDEs, browsers, or terminals
+    whose window title contains 'Twilight Struggle' (e.g. Antigravity 'Twilight Struggle RL Training')."""
+    import pytest
+    from alpha_struggle.steam_bridge.window_io import SafeActuator, WindowRect, is_twilight_game_owner
+
+    assert is_twilight_game_owner("Twilight Struggle") is True
+    assert is_twilight_game_owner("TwilightStruggle") is True
+    assert is_twilight_game_owner("TwilightStruggle.exe") is True
+    assert is_twilight_game_owner("Antigravity") is False
+    assert is_twilight_game_owner("Google Chrome") is False
+    assert is_twilight_game_owner("Cursor") is False
+    assert is_twilight_game_owner("Steam Helper") is False
+    assert is_twilight_game_owner("Terminal") is False
+    assert is_twilight_game_owner("") is False
+
+    act = SafeActuator(dry_run=False, click_delay=0.0)
+    bad_rect = WindowRect(x=0, y=66, width=1512, height=841, title="Twilight Struggle RL Training", owner="Antigravity")
+    with pytest.raises(RuntimeError, match="Refused to click non-game window"):
+        act.click_norm(bad_rect, 0.5, 0.5, label="Should Never Click")
+    with pytest.raises(RuntimeError, match="Refused to drag non-game window"):
+        act.drag_norm(bad_rect, 0.8, 0.9, 0.2, 0.9, label="Should Never Drag")
+
+
+def test_exit_current_game_never_clicks_on_unknown_screen(monkeypatch):
+    """When screen classification returns 'unknown', exit_current_game must NEVER move/click the mouse."""
+    from alpha_struggle.steam_bridge import playdek_menu as pm
+
+    clicks: list[tuple[float, float, str]] = []
+    monkeypatch.setattr(pm, "_http_json", lambda _url, body=None, method="POST": {"ok": True})
+    monkeypatch.setattr(pm, "_capture_raw", lambda _url: np.zeros((640, 1024, 3), dtype=np.uint8))
+    monkeypatch.setattr(pm, "detect_playdek_screen", lambda _p, _f: ("unknown", []))
+    monkeypatch.setattr(pm, "_click", lambda _u, nx, ny, label: clicks.append((nx, ny, label)) or {"ok": True})
+    monkeypatch.setattr(pm.time, "sleep", lambda _s: None)
+
+    ok = pm.exit_current_game("http://fake", None, max_steps=10, log_fn=lambda _m: None)
+    assert ok is False
+    assert clicks == []
+
+
+
 
 
 

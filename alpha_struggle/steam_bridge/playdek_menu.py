@@ -204,6 +204,7 @@ def exit_current_game(
     When `forfeit=False`, uses EXIT GAME (saves the game in the list).
     """
     _http_json(f"{hud_url}/api/dry_run", {"dry_run": False})
+    unknown_streak = 0
     for step in range(max_steps):
         frame = _capture_raw(hud_url)
         if frame is None:
@@ -214,6 +215,17 @@ def exit_current_game(
 
         if screen in ("offline_game_list", "create_game", "main_menu"):
             return True
+
+        if screen == "unknown":
+            # NEVER blindly move or click the mouse when screen is unrecognized (e.g. loading splash,
+            # transient fade, or occluded window). Wait briefly and abort if it persists!
+            unknown_streak += 1
+            if unknown_streak >= 4:
+                log_fn("[menu:exit] Aborting exit_current_game: screen stayed 'unknown' (refusing blind clicks).")
+                return False
+            time.sleep(0.8)
+            continue
+        unknown_streak = 0
 
         if screen == "forfeit_confirm":
             xy = _find_text_xy(items, ("confirm",)) or (0.500, 0.690)

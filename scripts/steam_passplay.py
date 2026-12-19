@@ -133,9 +133,7 @@ class PassPlayController:
     def capture_frame(self, allow_monitor_fallback: bool = False) -> bool:
         with self.lock:
             self.permissions = check_os_permissions()
-            fresh_rect = find_twilight_window()
-            if fresh_rect is not None:
-                self.window_rect = fresh_rect
+            self.window_rect = find_twilight_window()
             rect = self.window_rect
             if rect is None and allow_monitor_fallback:
                 rect = get_primary_monitor_rect()
@@ -1001,8 +999,7 @@ def make_handler(ctrl: PassPlayController):
                 self._send_json(ctrl.ocr_full_frame())
             elif parsed.path == "/api/focus":
                 with ctrl.lock:
-                    if ctrl.window_rect is None:
-                        ctrl.window_rect = find_twilight_window()
+                    ctrl.window_rect = find_twilight_window()
                     ok = focus_window(ctrl.window_rect) if ctrl.window_rect else False
                 self._send_json({"ok": ok})
             elif parsed.path == "/api/click_norm":
@@ -1013,9 +1010,7 @@ def make_handler(ctrl: PassPlayController):
                 clicks = int(data.get("clicks", 1))
                 with ctrl.lock:
                     ctrl.permissions = check_os_permissions()
-                    fresh_rect = find_twilight_window()
-                    if fresh_rect is not None:
-                        ctrl.window_rect = fresh_rect
+                    ctrl.window_rect = find_twilight_window()
                     if ctrl.window_rect is None:
                         self._send_json({"ok": False, "error": "No Twilight Struggle window found"})
                         return
@@ -1044,9 +1039,7 @@ def make_handler(ctrl: PassPlayController):
                 duration = float(data.get("duration", 0.30))
                 with ctrl.lock:
                     ctrl.permissions = check_os_permissions()
-                    fresh_rect = find_twilight_window()
-                    if fresh_rect is not None:
-                        ctrl.window_rect = fresh_rect
+                    ctrl.window_rect = find_twilight_window()
                     if ctrl.window_rect is None:
                         self._send_json({"ok": False, "error": "No Twilight Struggle window found"})
                         return

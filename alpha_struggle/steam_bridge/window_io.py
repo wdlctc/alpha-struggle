@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import os
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -130,6 +131,50 @@ def _macos_is_fullscreen_bounds(bx: int, by: int, bw: int, bh: int) -> bool:
     return by == 0 and bw >= 1280 and bh >= 800
 
 
+_NON_GAME_OWNER_TOKENS: tuple[str, ...] = (
+    "antigravity",
+    "cursor",
+    "code",
+    "electron",
+    "chrome",
+    "chromium",
+    "safari",
+    "firefox",
+    "arc",
+    "brave",
+    "edge",
+    "terminal",
+    "iterm",
+    "warp",
+    "alacritty",
+    "kitty",
+    "steam",
+    "finder",
+    "lark",
+    "feishu",
+    "slack",
+    "discord",
+    "wechat",
+    "notes",
+    "preview",
+    "python",
+)
+
+
+def is_twilight_game_owner(owner: str) -> bool:
+    """Return True ONLY when `owner` belongs to the actual Twilight Struggle game process.
+
+    Prevents matching IDEs, browsers, terminals, or chat windows (e.g. Antigravity titled
+    'Twilight Struggle RL Training') whose window title happens to mention 'Twilight Struggle'.
+    """
+    owner_flat = re.sub(r"[^a-z0-9]", "", str(owner or "").lower())
+    if not owner_flat:
+        return False
+    if any(bad in owner_flat for bad in _NON_GAME_OWNER_TOKENS):
+        return False
+    return ("twilightstruggle" in owner_flat) or ("twilight" in owner_flat) or ("playdek" in owner_flat)
+
+
 def find_twilight_window(title_keywords: tuple[str, ...] = ("twilight struggle", "twilightstruggle")) -> WindowRect | None:
     """Locate the Twilight Struggle desktop window on macOS or Windows."""
     sys_name = platform.system()
@@ -161,6 +206,8 @@ def find_twilight_window(title_keywords: tuple[str, ...] = ("twilight struggle",
                         continue
                     owner = str(w.get("kCGWindowOwnerName", ""))
                     name = str(w.get("kCGWindowName", ""))
+                    if not is_twilight_game_owner(owner):
+                        continue
                     hay = f"{owner} {name}".lower()
                     if any(k in hay for k in title_keywords):
                         b = w.get("kCGWindowBounds", {})
@@ -639,6 +686,8 @@ class SafeActuator:
             "clicks": clicks,
         }
         if not self.dry_run:
+            if rect.owner and not is_twilight_game_owner(rect.owner):
+                raise RuntimeError(f"Refused to click non-game window owner={rect.owner!r} title={rect.title!r}")
             import pyautogui
 
             if (platform.system() == "Darwin" and rect.pid) or (platform.system() == "Windows" and rect.hwnd):
@@ -684,6 +733,8 @@ class SafeActuator:
             "to_screen": [sx1, sy1],
         }
         if not self.dry_run:
+            if rect.owner and not is_twilight_game_owner(rect.owner):
+                raise RuntimeError(f"Refused to drag non-game window owner={rect.owner!r} title={rect.title!r}")
             import pyautogui
 
             if (platform.system() == "Darwin" and rect.pid) or (platform.system() == "Windows" and rect.hwnd):
