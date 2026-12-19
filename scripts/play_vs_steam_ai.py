@@ -1948,44 +1948,46 @@ def _align_shadow_to_us_event(
     us_hand_ids = {int(c["id"]) for c in shadow.get("us_hand", [])}
     phase = str(shadow.get("phase", ""))
 
-    # 2. HEADLINE: sync USSR's Headline card so ts_engine enters US's active Headline event prompt!
-    if phase == "HEADLINE" and shadow.get("decision_player") == "USSR" and shadow.get("decision_type") == "SELECT_CARD":
-        us_hl_id = None
-        for rec in reversed(shadow.get("history", [])[-4:]):
-            m = re.search(r"SelectCard #(\d+)", str(rec.get("action_name", "")))
-            if m and rec.get("side") == "US":
-                us_hl_id = int(m.group(1))
-                break
-        excluded = set(us_hand_ids)
-        if us_hl_id is not None:
-            excluded.add(us_hl_id)
-        ussr_hl_cid = ev_cid_hint if (ev_cid_hint is not None and ev_cid_hint not in excluded) else None
-        # Try bottom Headline tab subtitle & top-right USSR Headline preview thumbnail
-        if ussr_hl_cid is None:
-            hl_texts = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.94, 0.96, 0.998])] + [
-                t for t, _, _ in ocr_roi(perceptor, frame, [0.78, 0.03, 0.91, 0.17])
-            ]
-            for ln in hl_texts:
-                for part in re.split(r"[&+]", ln):
-                    m = _safe_match_card(part, min_score=0.72, excluded_ids=excluded)
-                    if m is not None:
-                        ussr_hl_cid = int(m[0])
-                        break
-                if ussr_hl_cid is not None:
+    # 2. HEADLINE: sync USSR's Headline card (if not yet selected) AND finish any remaining USSR Headline
+    #    substeps (e.g. Che #107 optional 2nd coup CONFIRM_DONE) so ts_engine enters US's active Headline event!
+    if phase == "HEADLINE" and shadow.get("decision_player") == "USSR":
+        if shadow.get("decision_type") == "SELECT_CARD":
+            us_hl_id = None
+            for rec in reversed(shadow.get("history", [])[-4:]):
+                m = re.search(r"SelectCard #(\d+)", str(rec.get("action_name", "")))
+                if m and rec.get("side") == "US":
+                    us_hl_id = int(m.group(1))
                     break
-        if ussr_hl_cid is not None:
-            ens = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": ussr_hl_cid})
-            if ens.get("ok", True):
-                _commit_legal(engine_url, lambda a: a.get("target_card_id") == ussr_hl_cid, f"ModelAlign USSR Headline #{ussr_hl_cid}")
-        else:
-            # USSR's Headline not revealed yet because US's higher-Ops Headline is resolving first -> pick lowest-Ops legal USSR Headline card
-            legal = _req(f"{engine_url}/legal_actions")["actions"]
-            hl_opts = [a for a in legal if a.get("target_card_id") is not None and int(a["target_card_id"]) not in excluded]
-            if hl_opts:
-                hl_opts.sort(key=lambda a: (int(CARDS_BY_ID.get(int(a["target_card_id"]), {}).get("ops", 4)), int(a["target_card_id"])))
-                pick = hl_opts[0]
-                _req(f"{engine_url}/commit_action", {"flat_action_id": pick["flat_action_id"]})
-                print(f"[vs_ai] ModelAlign HEADLINE -> committed low-Ops USSR Headline {pick['action_name']} so US model plays Headline event!", flush=True)
+            excluded = set(us_hand_ids)
+            if us_hl_id is not None:
+                excluded.add(us_hl_id)
+            ussr_hl_cid = ev_cid_hint if (ev_cid_hint is not None and ev_cid_hint not in excluded) else None
+            # Try bottom Headline tab subtitle & top-right USSR Headline preview thumbnail
+            if ussr_hl_cid is None:
+                hl_texts = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.94, 0.96, 0.998])] + [
+                    t for t, _, _ in ocr_roi(perceptor, frame, [0.78, 0.03, 0.91, 0.17])
+                ]
+                for ln in hl_texts:
+                    for part in re.split(r"[&+]", ln):
+                        m = _safe_match_card(part, min_score=0.72, excluded_ids=excluded)
+                        if m is not None:
+                            ussr_hl_cid = int(m[0])
+                            break
+                    if ussr_hl_cid is not None:
+                        break
+            if ussr_hl_cid is not None:
+                ens = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": ussr_hl_cid})
+                if ens.get("ok", True):
+                    _commit_legal(engine_url, lambda a: a.get("target_card_id") == ussr_hl_cid, f"ModelAlign USSR Headline #{ussr_hl_cid}")
+            else:
+                # USSR's Headline not revealed yet because US's higher-Ops Headline is resolving first -> pick lowest-Ops legal USSR Headline card
+                legal = _req(f"{engine_url}/legal_actions")["actions"]
+                hl_opts = [a for a in legal if a.get("target_card_id") is not None and int(a["target_card_id"]) not in excluded]
+                if hl_opts:
+                    hl_opts.sort(key=lambda a: (int(CARDS_BY_ID.get(int(a["target_card_id"]), {}).get("ops", 4)), int(a["target_card_id"])))
+                    pick = hl_opts[0]
+                    _req(f"{engine_url}/commit_action", {"flat_action_id": pick["flat_action_id"]})
+                    print(f"[vs_ai] ModelAlign HEADLINE -> committed low-Ops USSR Headline {pick['action_name']} so US model plays Headline event!", flush=True)
         sh_now = _req(f"{engine_url}/summary")
         # If USSR's higher-Ops Headline resolves first in ts_engine while Steam has already moved on to US's Headline,
         # drain USSR's pending Headline steps in shadow until ts_engine hands off to US, then re-sync the live board!
@@ -2001,7 +2003,15 @@ def _align_shadow_to_us_event(
                 leg = _req(f"{engine_url}/legal_actions")["actions"]
                 if not leg:
                     break
-                pick = next((a for a in leg if a.get("semantic_button") in ("done", "decline", "cancel", "skip")), leg[0])
+                pick = next(
+                    (
+                        a
+                        for a in leg
+                        if a.get("ui_intent") == "confirm_done"
+                        or a.get("semantic_button") in ("done", "decline", "cancel", "skip")
+                    ),
+                    leg[0],
+                )
                 _req(f"{engine_url}/commit_action", {"flat_action_id": pick["flat_action_id"]})
             sh_now = _req(f"{engine_url}/summary")
         if sh_now.get("decision_player") == "US":

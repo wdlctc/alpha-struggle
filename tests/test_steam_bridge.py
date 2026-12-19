@@ -3148,6 +3148,67 @@ def test_restore_map_pan_returns_false_when_locked_and_true_when_centered(monkey
     assert pvs._restore_map_pan("http://fake", "up") is True
 
 
+def test_align_shadow_to_us_event_drains_ussr_headline_substep_che_to_voa(monkeypatch):
+    """When USSR's higher-Ops Headline (#107 Che) is still on an optional 2nd-coup POINT_NODE substep
+    in shadow while Steam has already moved to US's Headline (#74 The Voice of America),
+    _align_shadow_to_us_event must commit USSR's CONFIRM_DONE/PASS and hand off directly to US!"""
+    import scripts.play_vs_steam_ai as pvs
+
+    state = {"step": 0}
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/summary"):
+            if state["step"] == 0:
+                return {
+                    "phase": "HEADLINE",
+                    "decision_player": "USSR",
+                    "decision_type": "POINT_NODE",
+                    "resolving_card_id": 107,
+                    "us_hand": [],
+                    "countries": {},
+                }
+            return {
+                "phase": "HEADLINE",
+                "decision_player": "US",
+                "decision_type": "POINT_NODE",
+                "resolving_card_id": 74,
+                "us_hand": [],
+                "countries": {},
+            }
+        if url.endswith("/legal_actions"):
+            return {
+                "actions": [
+                    {"flat_action_id": 150, "ui_intent": "country", "action_name": "PointNode #70"},
+                    {"flat_action_id": 208, "ui_intent": "confirm_done", "action_name": "CONFIRM_DONE / PASS"},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            assert body["flat_action_id"] == 208  # Must choose CONFIRM_DONE/PASS over a 2nd coup!
+            state["step"] = 1
+            return {"record": {"action_name": "CONFIRM_DONE / PASS"}}
+        return {"ok": True}
+
+    dummy = np.zeros((640, 1024, 3), dtype=np.uint8)
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: False)
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda _f: False)
+    monkeypatch.setattr(pvs, "_has_colored_continue_btn", lambda _f: False)
+    monkeypatch.setattr(pvs, "read_board_countries_from_frame", lambda *_a, **_kw: {})
+
+    ok = pvs._align_shadow_to_us_event(
+        "http://hud",
+        "http://eng",
+        None,
+        dummy,
+        {},
+        {"turn": 5, "ar": 0},
+        {"phase": "HEADLINE", "decision_player": "USSR", "decision_type": "POINT_NODE", "resolving_card_id": 107, "us_hand": []},
+    )
+    assert ok is True
+    assert state["step"] == 1
+
+
+
 
 
 
