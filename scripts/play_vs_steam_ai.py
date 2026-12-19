@@ -312,22 +312,34 @@ def _read_grain_sales_stolen_card(
                     return int(m_w[0])
         return None
 
-    # 1. Card preview / left-shifted menu card / center dialog [0.16..0.82, 0.12..0.62]
-    #    (always scan when center preview is visible, OR check narrow center-left card region [0.22..0.72, 0.12..0.60])
-    roi_gs = [0.16, 0.12, 0.82, 0.62] if has_center_card_preview(frame) else [0.22, 0.12, 0.72, 0.60]
-    c_gs = ocr_roi(perceptor, frame, roi_gs)
-    hit_c = _match_lines_window(c_gs)
-    if hit_c is not None:
-        return hit_c
-    # 2. Lower-right floating event card dock
+    # 1. Top bar prompt text ("Play Central America Scoring?" / "Play <Card>?") — most authoritative, zero map noise!
+    if top_txt:
+        m_q = re.search(r"\bplay\s+([a-z0-9\s\-\'\"\/\*\.]{3,48}?)\s*\?", top_txt, re.IGNORECASE)
+        if m_q:
+            m_top_q = _safe_match_card(m_q.group(1).strip(), min_score=0.76, excluded_ids=excluded)
+            if m_top_q is not None:
+                return int(m_top_q[0])
+        m_top = _safe_match_card(top_txt, min_score=0.80, excluded_ids=excluded)
+        if m_top is not None:
+            return int(m_top[0])
+    # 2. Lower-right floating event card dock (handles stacked Grain Sales + stolen card cleanly!)
     gs_fl = read_floating_event_card(perceptor, frame)
     if gs_fl is not None and int(gs_fl[0]) not in excluded:
         return int(gs_fl[0])
-    # 3. Top bar prompt text (e.g. "Play Europe Scoring?" or "Play <Card>?")
-    if top_txt:
-        m_top = _safe_match_card(top_txt, min_score=0.78, excluded_ids=excluded)
-        if m_top is not None:
-            return int(m_top[0])
+    # 3. Centered / left-shifted card preview [0.16..0.82, 0.12..0.62] ONLY when a card preview overlay is
+    #    actually present (either has_center_card_preview or an explicit card header like EARLY/MID/LATE WAR) —
+    #    NEVER match bare world-map country labels ('Pakistan'+'India' -> false Indo-Pakistani War #24)!
+    has_preview = has_center_card_preview(frame)
+    roi_gs = [0.16, 0.12, 0.82, 0.62] if has_preview else [0.22, 0.12, 0.72, 0.60]
+    c_gs = ocr_roi(perceptor, frame, roi_gs)
+    if has_preview or any(
+        k in re.sub(r"[^a-z]", "", t.lower())
+        for t, _, _ in c_gs
+        for k in ("earlywar", "midwar", "latewar", "optionalcard", "maynotbeheld")
+    ):
+        hit_c = _match_lines_window(c_gs)
+        if hit_c is not None:
+            return hit_c
     return None
 
 
@@ -3263,7 +3275,17 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 waits = 0
                 continue
 
-        if any(k in top_flat for k in ("selectuse", "foroperations", "useforevent")) or "select use" in top_txt:
+        is_grain_sales_play_prompt = (
+            int(shadow.get("resolving_card_id", 0)) == 67
+            and shadow.get("decision_type") == "SELECT_PLAY_MODE"
+            and "playyouraction" not in top_flat
+            and ("play" in top_flat and ("?" in top_txt or "scoring" in top_flat))
+        )
+        if (
+            any(k in top_flat for k in ("selectuse", "foroperations", "useforevent"))
+            or "select use" in top_txt
+            or is_grain_sales_play_prompt
+        ):
             # First check via OCR if the right-side OpMode/PlayMode buttons are ALREADY open
             # (alongside the zoomed card preview)! Never use `_has_right_action_menu(frame)` here:
             # China's red map flag inside [0.72..0.98, 0.26..0.58] triggers its saturation check

@@ -3062,6 +3062,32 @@ def test_ussr_un_intervention_paired_marshall_plan_coup_cancels_event(monkeypatc
     assert not bridge.state.has_flag(ts.EffectBits.MARSHALL_PLAN_PLAYED)
 
 
+def test_grain_sales_stolen_card_prefers_top_prompt_and_dock_never_bare_map(monkeypatch):
+    """When Grain Sales (#67) shows 'Play Central America Scoring?' with no center preview,
+    _read_grain_sales_stolen_card must read #37 from top_txt / floating dock and NEVER scan
+    the bare world map (where 'Pakistan'+'India' used to false-match #24 Indo-Pakistani War)."""
+    import scripts.play_vs_steam_ai as pvs
+
+    frame = np.zeros((1280, 2048, 3), dtype=np.uint8)
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: False)
+    # If bare map were scanned, it would return Pakistan + India -> Indo-Pakistani War (#24)!
+    monkeypatch.setattr(
+        pvs,
+        "ocr_roi",
+        lambda _p, _f, _roi: [("Pakistan", 0.9, (0.65, 0.39)), ("India", 0.9, (0.70, 0.42))],
+    )
+    monkeypatch.setattr(pvs, "read_floating_event_card", lambda _p, _f: (37, "Central America Scoring"))
+
+    assert (
+        pvs._read_grain_sales_stolen_card(
+            None, frame, us_hand_ids=set(), top_txt="us headline play central america scoring? e.genmany poland"
+        )
+        == 37
+    )
+    assert pvs._read_grain_sales_stolen_card(None, frame, us_hand_ids=set(), top_txt="") == 37
+
+
+
 
 
 
