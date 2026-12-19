@@ -3128,6 +3128,27 @@ def test_country_aliases_and_event_candidate_card_ids():
         assert all(str(COUNTRIES_BY_ID[c]["region"]).lower() == "europe" for c in c_eu)
 
 
+def test_restore_map_pan_returns_false_when_locked_and_true_when_centered(monkeypatch):
+    """`_restore_map_pan` must return False if a modal locks the camera (so caller keeps
+    `pending_camera_restore` armed until Banner Continue clears) and True once centered."""
+    import scripts.play_vs_steam_ai as pvs
+
+    dummy = np.zeros((640, 1024, 3), dtype=np.uint8)
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _url: dummy)
+    monkeypatch.setattr(pvs, "_drag_norm", lambda *_a, **_kw: True)
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    # Case 1: Map locked behind Die Preview modal -> dy never improves -> returns False
+    monkeypatch.setattr(pvs, "detect_camera_dy", lambda _f: -0.079)
+    assert pvs._restore_map_pan("http://fake", "up") is False
+
+    # Case 2: Map unlocked after Banner Continue -> dy converges to 0 -> returns True
+    dys = iter([-0.079, -0.004])
+    monkeypatch.setattr(pvs, "detect_camera_dy", lambda _f: next(dys, -0.004))
+    assert pvs._restore_map_pan("http://fake", "up") is True
+
+
+
 
 
 

@@ -857,6 +857,21 @@ def import_live_steam_state(
         time.sleep(0.25)
         frame = _capture_raw(hud_url)
 
+    # Re-center severely panned map camera (e.g. left shifted south at dy=-0.08 after a South America coup)
+    # BEFORE scanning the 84 board countries so Canada/UK/West Germany/East Germany/Poland are not clipped off-screen!
+    if frame is not None and not full_scan:
+        cur_imp_dy = detect_camera_dy(frame)
+        if abs(cur_imp_dy) >= 0.035:
+            try:
+                from scripts.play_vs_steam_ai import _restore_map_pan
+
+                _restore_map_pan(hud_url, "down" if cur_imp_dy > 0 else "up")
+                f_rec_imp = _capture_raw(hud_url)
+                if f_rec_imp is not None:
+                    frame = f_rec_imp
+            except Exception:
+                pass
+
     from alpha_struggle.steam_bridge.playdek_ui import read_floating_event_card
 
     hud = read_top_hud(perceptor, frame)

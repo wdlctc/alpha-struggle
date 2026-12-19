@@ -2261,13 +2261,16 @@ def _pan_map_for_country(hud_url: str, ny: float, cam_dy: float) -> tuple[float,
         return cam_dy, None
 
 
-def _restore_map_pan(hud_url: str, pan_dir: str | None) -> None:
+def _restore_map_pan(hud_url: str, pan_dir: str | None) -> bool:
     """After temporarily panning to click an edge country (Nordics / Argentina), closed-loop drag the map
     back to default center (|dy| < 0.015), adapting drag magnitude to Playdek's real scroll sensitivity
     so the camera converges smoothly instead of oscillating (-0.05 <-> +0.05).
+
+    Returns True when the camera is centered (|dy| < 0.020), False if map panning was locked (e.g. by a
+    Coup/Realignment Die Preview modal) or left a significant residual offset.
     """
     if pan_dir is None:
-        return
+        return True
     try:
         print(f"[vs_ai] Restoring map camera back to default center (from {'Nordics' if pan_dir == 'down' else 'South'})", flush=True)
         prev_dy: float | None = None
@@ -2281,7 +2284,7 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> None:
             cur_dy = detect_camera_dy(f_chk)
             if abs(cur_dy) < 0.015:
                 print(f"[vs_ai] Map camera centered (dy={cur_dy:+.4f}) after {attempt} drag(s)", flush=True)
-                return
+                return True
             if prev_dy is not None and prev_mag is not None and prev_mag > 1e-4:
                 actual_delta = abs(cur_dy - prev_dy)
                 if actual_delta >= 0.005:
@@ -2290,7 +2293,7 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> None:
                     no_improve += 1
                     if no_improve >= 2:
                         print(f"[vs_ai] Map camera restore stopped early (dy={cur_dy:+.4f}, no further improvement)", flush=True)
-                        return
+                        return abs(cur_dy) < 0.020
                 else:
                     no_improve = 0
             prev_dy = cur_dy
@@ -2312,8 +2315,10 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> None:
             end_dy = detect_camera_dy(f_end)
             if abs(end_dy) >= 0.015:
                 print(f"[vs_ai] Map camera restore finished with residual dy={end_dy:+.4f}", flush=True)
+            return abs(end_dy) < 0.020
     except Exception:
         pass
+    return False
 
 
 def _find_glowing_with_dy(frame: np.ndarray, countries: dict[str, list[float]], cam_dy: float) -> list[int]:
@@ -2785,6 +2790,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
     gamelog_exact_turn: int = 0
     last_tehran_sync_key: tuple[int, int] | None = None
     last_grain_sales_sync_key: tuple[int, int] | None = None
+    pending_camera_restore: str | None = None
     effect_icon_cache: dict[str, int] = {}
     last_effect_sigs: list[str] = []
     last_ussr_floating_cid: tuple[int, int, int] | None = None  # (turn, ar, card_id)
@@ -3074,6 +3080,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 # Playdek's TURN/ROUND banner takes ~0.7s to slide off-screen; dragging the bottom Game Log bar
                 # before the banner clears gets swallowed!
                 time.sleep(0.75)
+                if pending_camera_restore is not None:
+                    # Restore map camera deferred from an edge-country Coup/Realign/War (which locked the
+                    # camera behind its Die Preview modal until now!)
+                    if _restore_map_pan(hud_url, pending_camera_restore):
+                        pending_camera_restore = None
                 continue
             # Grain Sales to Soviets (#67) "Return It" banner: NEVER blindly click Return It before AlphaStruggle
             # evaluates the REAL stolen USSR card! If shadow is still awaiting USSR Headline/substeps, hand off
@@ -4635,8 +4646,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 prop = _req(f"{engine_url}/propose_action")["proposal"]
                 time.sleep(0.18 if sh_now.get("phase") == "SETUP" else (0.10 if int(prop.get("resolving_card_id", 0) if prop else 0) else 0.06))
             if last_pan_dir is not None:
-                time.sleep(0.20)
-                _restore_map_pan(hud_url, last_pan_dir)
+                if sh_now.get("waiting_for_die"):
+                    # Clicking an edge country (e.g. Uruguay/Argentina) for Coup/Realignment/War immediately
+                    # opens Playdek's Die Preview modal, which locks map panning — defer restoring camera
+                    # until AFTER the die roll completes and Banner Continue clears!
+                    print(
+                        f"[vs_ai] Deferring map camera restore until after die roll & Banner Continue (pan_dir={last_pan_dir})",
+                        flush=True,
+                    )
+                    pending_camera_restore = last_pan_dir
+                else:
+                    time.sleep(0.20)
+                    if not _restore_map_pan(hud_url, last_pan_dir):
+                        pending_camera_restore = last_pan_dir
             if burst > 0:
                 time.sleep(0.32)
             continue
