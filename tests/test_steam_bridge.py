@@ -2878,6 +2878,55 @@ def test_gamelog_tab_matches_ssrar_dropped_leading_u(monkeypatch):
     assert clicked and abs(clicked[0][0] - 0.609) < 0.02
 
 
+def test_read_top_hud_recovers_trailing_digit_drop_and_21_vp(monkeypatch):
+    """When wide-strip OCR drops the trailing digit of '18' -> '1' or leading digit of '21' -> '1',
+    read_top_hud's 48px BGR fallback must recover 18 (and clamp 21 -> 20)."""
+    from alpha_struggle.steam_bridge import playdek_ui as pui
+
+    frame = np.full((1280, 2048, 3), (40, 40, 40), dtype=np.uint8)
+    vp_x0 = pui._scale_center_x(0.422, 2048, 1280)
+    vp_x1 = pui._scale_center_x(0.483, 2048, 1280)
+    frame[int(0.005 * 1280) : int(0.075 * 1280), int(vp_x0 * 2048) : int(vp_x1 * 2048)] = (195, 110, 30)  # solid blue US
+
+    monkeypatch.setattr(pui, "detect_defcon_from_top_bar", lambda _f: 3)
+    monkeypatch.setattr(
+        pui,
+        "ocr_roi",
+        lambda _p, _f, _roi: [("1", 0.99, (vp_x0 + 0.01, 0.025)), ("5", 0.8, (0.52, 0.025))],
+    )
+
+    class _FakeP18:
+        def _get_ocr(self):
+            return lambda _img: ([([[0, 0], [10, 0], [10, 10], [0, 10]], "18", 0.99)], None)
+
+    assert pui.read_top_hud(_FakeP18(), frame)["vp"] == 18
+
+    class _FakeP21:
+        def _get_ocr(self):
+            return lambda _img: ([([[0, 0], [10, 0], [10, 10], [0, 10]], "21", 0.99)], None)
+
+    assert pui.read_top_hud(_FakeP21(), frame)["vp"] == 20
+
+
+def test_ussr_salt_headline_discard_pick_not_full_hand_reveal():
+    """SALT Negotiations* 'USSRrevealsABMTreaty' is a 1-card discard pickup, NOT a full-hand reveal
+    (like CIA Created*), and must parse as paired card #57 (ABM Treaty)."""
+    import scripts.play_vs_steam_ai as pvs
+
+    lines = [
+        "DEFCONimprovesto4",
+        "PlaceInfluence(4Ops):",
+        "US+3 inCuba[3][3]",
+        "Event:SALTNegotiations*",
+        "DEFCONimprovesto5",
+        "USSRrevealsABMTreaty",
+        "SALT Negotiations*isnowin",
+    ]
+    assert pvs._extract_revealed_ussr_cards_from_gamelog(lines, us_hand_ids=set()) == []
+    assert pvs._extract_paired_card_from_gamelog(lines, excluded_ids={43}) == 57
+
+
+
 
 
 

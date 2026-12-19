@@ -354,10 +354,14 @@ def _sync_live_hud_scalars(engine_url: str, hud: dict[str, Any], shadow: dict[st
     # Only sync non-terminal values (-19..19, DEFCON 2..5) so a misread digit never terminates the engine
     if live_vp is not None and -19 <= int(live_vp) <= 19 and int(live_vp) != cur_vp:
         lvp = int(live_vp)
-        # Filter 2-digit VP OCR leading-'1' drops (e.g. "16" -> "6", "-14" -> "-4"):
-        # require 4 consecutive agreeing frames for exact -10 magnitude drops, and 2 frames for other >=8 VP jumps.
-        is_leading_one_drop = abs(cur_vp) >= 10 and (cur_vp * lvp > 0) and (abs(cur_vp) - abs(lvp) == 10)
-        needed_frames = 4 if is_leading_one_drop else (2 if abs(lvp - cur_vp) >= 8 else 1)
+        # Filter 2-digit VP OCR single-digit drops: leading-'1' drop ("16" -> "6", "-14" -> "-4") OR
+        # trailing-digit drop ("18" -> "1", "11" -> "1", "20" -> "2"): require 4 consecutive agreeing frames.
+        is_single_digit_drop = (
+            abs(cur_vp) >= 10
+            and (cur_vp * lvp > 0)
+            and (abs(cur_vp) - abs(lvp) == 10 or abs(lvp) == abs(cur_vp) // 10)
+        )
+        needed_frames = 4 if is_single_digit_drop else (2 if abs(lvp - cur_vp) >= 8 else 1)
         if needed_frames > 1:
             if _PENDING_VP_JUMP == lvp:
                 _PENDING_VP_JUMP_COUNT += 1
@@ -452,7 +456,15 @@ def _extract_revealed_ussr_cards_from_gamelog(
 ) -> list[int]:
     """Parse revealed USSR hand card IDs from a (possibly scrolled) Game Log entry such as CIA Created*."""
     joined_low = " ".join(lines).lower()
+    joined_flat = re.sub(r"[^a-z]", "", joined_low)
     if not any(k in joined_low for k in ("reveal", "cia created", "ciacreated", "ussr hand", "ussrhand")):
+        return []
+    # Do NOT mistake a 1-card discard pickup (SALT Negotiations* / Star Wars*) or single-card peek
+    # ("USSR reveals ABM Treaty") for a full-hand reveal like CIA Created* / Lone Gunman / Aldrich Ames!
+    is_explicit_hand_reveal = any(
+        k in joined_flat for k in ("ciacreated", "lonegunman", "aldrichames", "ussrhand", "opponenthand", "soviethand")
+    )
+    if not is_explicit_hand_reveal and any(k in joined_flat for k in ("saltnegotiation", "starwars")):
         return []
     excluded = set(us_hand_ids or set()) | {6, 26, 62}
 
@@ -593,10 +605,11 @@ def _merge_scrolled_gamelog_pages(pages: list[list[str]]) -> list[str]:
 
 
 def _extract_paired_card_from_gamelog(lines: list[str], excluded_ids: set[int]) -> int | None:
-    """Extract the secondary/paired card from a multi-card Game Log (e.g. UN Intervention -> 'USSRplaysNORAD*')."""
+    """Extract the secondary/paired card from a multi-card Game Log (e.g. UN Intervention -> 'USSRplaysNORAD*',
+    or SALT Negotiations* -> 'USSRrevealsABMTreaty')."""
     for ln in lines:
         low_ln = ln.strip().lower()
-        m_kw = re.search(r"(?:plays|discards?|returns?)\s*(.+)$", low_ln)
+        m_kw = re.search(r"(?:plays|discards?|returns?|reveals?|takes?)\s*(.+)$", low_ln)
         if m_kw:
             cand = m_kw.group(1).strip()
             m = _safe_match_card(cand, min_score=0.72, excluded_ids=excluded_ids)
@@ -682,8 +695,9 @@ def _sync_ussr_from_gamelog_lines(
         except Exception:
             pass
 
-    # Case A: Headline Phase (only need USSR's Headline card!)
-    if phase == "HEADLINE" and shadow["decision_type"] == "SELECT_CARD":
+    # Case A: Headline Phase (only when choosing USSR's initial Headline card, NOT inside an active
+    # Headline event substep such as SALT Negotiations #43 picking a card from DISCARD_PILE!)
+    if phase == "HEADLINE" and shadow["decision_type"] == "SELECT_CARD" and int(shadow.get("resolving_card_id", 0)) == 0:
         us_hl_id = None
         for rec in reversed(shadow.get("history", [])[-4:]):
             m = re.search(r"SelectCard #(\d+)", str(rec.get("action_name", "")))
@@ -783,14 +797,20 @@ def _sync_ussr_from_gamelog_lines(
         if cid is None:
             print(f"[vs_ai] Could not identify USSR played card from lines={lines}", flush=True)
             return False
-        ens = _req(
-            f"{engine_url}/ensure_card_in_hand",
-            {"side": "USSR", "card_id": cid, "force_from_opp": bool(from_gamelog_title and cid in us_hand_ids)},
-        )
-        if not ens.get("ok", True):
-            print(f"[vs_ai] Refused USSR SelectCard #{cid}: {ens}", flush=True)
-            return False
+        # For discard-pile pick events (SALT Negotiations #43 / Star Wars #85), the chosen card lives
+        # in DISCARD_PILE, NOT USSR's hand — calling ensure_card_in_hand would pull it out of discard!
+        if cur_rcid not in (43, 85):
+            ens = _req(
+                f"{engine_url}/ensure_card_in_hand",
+                {"side": "USSR", "card_id": cid, "force_from_opp": bool(from_gamelog_title and cid in us_hand_ids)},
+            )
+            if not ens.get("ok", True):
+                print(f"[vs_ai] Refused USSR SelectCard #{cid}: {ens}", flush=True)
+                return False
         rec = _commit_legal(engine_url, lambda a: a.get("target_card_id") == cid, f"SelectCard #{cid}")
+        if rec is None and cur_rcid in (43, 85):
+            # Fallback if USSR skipped or card location drifted in discard pile: check CONFIRM_DONE / pass
+            rec = _commit_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done", f"SkipDiscardPick #{cur_rcid}")
         if rec is None:
             print(f"[vs_ai] SelectCard #{cid} was not legal in shadow engine!", flush=True)
             return False

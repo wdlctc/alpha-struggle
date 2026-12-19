@@ -111,8 +111,8 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                     if v == 0:
                         if vp_sign == 0:
                             vp_val = 0
-                    elif 1 <= v <= 20 and vp_sign != 0:
-                        vp_val = vp_sign * v
+                    elif 1 <= v <= 25 and vp_sign != 0:
+                        vp_val = vp_sign * min(20, v)
             else:
                 if "ussr" in tflat and vp_sign == 0:
                     vp_sign = -1
@@ -149,19 +149,18 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                 elif "us" in tflat:
                     active_side = "US"
 
-    # Dedicated high-contrast Turn-digit fallback when the wide strip missed or misread bold "09"/"10"
+    # Dedicated clean-scale BGR Turn-digit fallback (48px target height matches RapidOCR DBNet/CRNN optimal scale)
     if turn_val is None or turn_val == 1:
         t_x0 = _scale_center_x(0.492, w, h)
         t_x1 = _scale_center_x(0.556, w, h)
-        t_crop = frame[int(0.006 * h) : int(0.052 * h), int(t_x0 * w) : int(t_x1 * w)]
+        t_crop = frame[int(0.005 * h) : int(0.057 * h), int(t_x0 * w) : int(t_x1 * w)]
         if t_crop.size > 0:
-            scale_t = max(1.0, min(3.0, 120.0 / max(1, t_crop.shape[0])))
-            up_t = cv2.resize(t_crop, None, fx=scale_t, fy=scale_t, interpolation=cv2.INTER_CUBIC)
-            gray_t = cv2.cvtColor(up_t, cv2.COLOR_BGR2GRAY)
-            _, bw_t = cv2.threshold(gray_t, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-            pad_t = cv2.copyMakeBorder(bw_t, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+            scale_t = 48.0 / max(1, t_crop.shape[0])
+            interp_t = cv2.INTER_AREA if scale_t < 1.0 else cv2.INTER_CUBIC
+            rs_t = cv2.resize(t_crop, None, fx=scale_t, fy=scale_t, interpolation=interp_t)
+            pad_t = cv2.copyMakeBorder(rs_t, 12, 12, 16, 16, cv2.BORDER_REPLICATE)
             ocr_fn = perceptor._get_ocr()
-            t_res, _ = ocr_fn(cv2.cvtColor(pad_t, cv2.COLOR_GRAY2BGR))
+            t_res, _ = ocr_fn(pad_t)
             if t_res:
                 for item in t_res:
                     t_norm = (
@@ -189,21 +188,22 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                 m_vp = re.search(r"\b(\d{1,2})\b", text)
                 if m_vp:
                     v = int(m_vp.group(1))
-                    if 1 <= v <= 20:
-                        vp_val = vp_sign * v
+                    if 1 <= v <= 25:
+                        vp_val = vp_sign * min(20, v)
                         break
 
-    # Dedicated high-contrast VP-digit fallback when wide strip missed or dropped leading '1' (e.g. "14" -> "4")
+    # Dedicated clean-scale BGR VP-digit fallback when wide strip missed or dropped either digit of a
+    # 2-digit VP (e.g. "21"->"1", "18"->"1", "14"->"4"). Dark ink on bright red/blue reads at 0.999
+    # confidence at 48px BGR height (inverted Otsu + huge upscaling breaks DBNet on bold 2-digit numbers).
     if vp_sign != 0 and (vp_val is None or abs(vp_val) < 10):
-        vp_d_crop = frame[int(0.006 * h) : int(0.052 * h), int(vp_x0 * w) : int(vp_x1 * w)]
+        vp_d_crop = frame[int(0.005 * h) : int(0.058 * h), int(vp_x0 * w) : int(vp_x1 * w)]
         if vp_d_crop.size > 0:
-            scale_v = max(1.0, min(3.0, 120.0 / max(1, vp_d_crop.shape[0])))
-            up_v = cv2.resize(vp_d_crop, None, fx=scale_v, fy=scale_v, interpolation=cv2.INTER_CUBIC)
-            gray_v = cv2.cvtColor(up_v, cv2.COLOR_BGR2GRAY)
-            _, bw_v = cv2.threshold(gray_v, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-            pad_v = cv2.copyMakeBorder(bw_v, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+            scale_v = 48.0 / max(1, vp_d_crop.shape[0])
+            interp_v = cv2.INTER_AREA if scale_v < 1.0 else cv2.INTER_CUBIC
+            rs_v = cv2.resize(vp_d_crop, None, fx=scale_v, fy=scale_v, interpolation=interp_v)
+            pad_v = cv2.copyMakeBorder(rs_v, 12, 12, 16, 16, cv2.BORDER_REPLICATE)
             ocr_fn_v = perceptor._get_ocr()
-            v_res, _ = ocr_fn_v(cv2.cvtColor(pad_v, cv2.COLOR_GRAY2BGR))
+            v_res, _ = ocr_fn_v(pad_v)
             if v_res:
                 for item in v_res:
                     v_norm = (
@@ -217,8 +217,11 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                     m_v2 = re.search(r"(\d{1,2})", v_norm)
                     if m_v2:
                         vv2 = int(m_v2.group(1))
-                        if 1 <= vv2 <= 20 and (vp_val is None or (vv2 >= 10 and vv2 % 10 == abs(vp_val))):
-                            vp_val = vp_sign * vv2
+                        if 1 <= vv2 <= 25 and (
+                            vp_val is None
+                            or (vv2 >= 10 and (vv2 % 10 == abs(vp_val) or vv2 // 10 == abs(vp_val)))
+                        ):
+                            vp_val = vp_sign * min(20, vv2)
                             break
 
     return {
