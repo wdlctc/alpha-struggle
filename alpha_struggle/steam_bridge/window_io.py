@@ -435,13 +435,13 @@ def _cgimage_to_bgr(cg_img: Any, crop_top_frac: float = 0.0) -> np.ndarray | Non
 
 
 def _capture_macos_cgwindow(rect: WindowRect) -> np.ndarray | None:
-    """Capture a macOS window's client area directly via CGWindowListCreateImage (unoccluded, 1x nominal)."""
+    """Capture a macOS window's client area directly via CGWindowListCreateImage at native BestResolution (e.g. 2048x1280 on 2x Retina)."""
     if platform.system() != "Darwin" or not rect.hwnd:
         return None
     try:
         import Quartz
 
-        opts = Quartz.kCGWindowImageBoundsIgnoreFraming | Quartz.kCGWindowImageNominalResolution
+        opts = Quartz.kCGWindowImageBoundsIgnoreFraming | Quartz.kCGWindowImageBestResolution
         cg_img = Quartz.CGWindowListCreateImage(
             Quartz.CGRectNull,
             Quartz.kCGWindowListOptionIncludingWindow,
@@ -455,10 +455,16 @@ def _capture_macos_cgwindow(rect: WindowRect) -> np.ndarray | None:
         bgr = _cgimage_to_bgr(cg_img, crop_top_frac=crop_frac)
         if bgr is None:
             return None
-        if rect.width > 0 and rect.height > 0 and (bgr.shape[1] != rect.width or bgr.shape[0] != rect.height):
-            import cv2
+        # Preserve native Retina pixels (2x = 2048x1280 on 1024x640 logical window -> 4x sharper OCR!),
+        # only snapping minor 1-2px rounding drift to exact integer scale multiples of (rect.width, rect.height).
+        if rect.width > 0 and rect.height > 0:
+            scale_mult = max(1, int(round(float(bgr.shape[1]) / float(rect.width))))
+            tgt_w = int(rect.width * scale_mult)
+            tgt_h = int(rect.height * scale_mult)
+            if bgr.shape[1] != tgt_w or bgr.shape[0] != tgt_h:
+                import cv2
 
-            bgr = cv2.resize(bgr, (int(rect.width), int(rect.height)), interpolation=cv2.INTER_AREA)
+                bgr = cv2.resize(bgr, (tgt_w, tgt_h), interpolation=cv2.INTER_AREA)
         return np.ascontiguousarray(bgr)
     except Exception:
         return None

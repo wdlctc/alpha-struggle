@@ -2703,5 +2703,34 @@ def test_extract_gamelog_exact_countries_preserves_north_korea_3_7():
     assert exact[7] == (1, 1)
 
 
+def test_read_board_countries_2048x1280_and_preserves_7_when_ocr_misreads_1(monkeypatch):
+    """At native 2048x1280 Retina resolution, tile cropping must scale 2x cleanly, and when OCR returns
+    a physically impossible digit (e.g. '1' on solid-red USSR-controlled North Korea 3/7, stab=3),
+    read_board_countries_from_frame must preserve existing_board's valid (3, 7) instead of clamping to (3, 6)."""
+    import scripts.import_steam_state as iss
+
+    frame = np.full((1280, 2048, 3), (60, 80, 90), dtype=np.uint8)
+    nx, ny = 0.876, 0.2734
+    px, py = int(round(nx * 2048)), int(round(ny * 1280))
+    # Left half: uncontrolled US white tile with blue ink (3); Right half: USSR-controlled solid red tile (7)
+    frame[py - 6 : py + 30, px - 38 : px] = (235, 235, 235)
+    frame[py + 2 : py + 20, px - 26 : px - 12] = (200, 80, 30)  # blue ink inside white tile
+    frame[py - 6 : py + 30, px : px + 38] = (25, 30, 195)  # solid crimson red controlled tile
+    frame[py + 2 : py + 20, px + 12 : px + 26] = (40, 220, 235)  # yellow digit inside red tile
+
+    monkeypatch.setattr(iss, "detect_camera_dy", lambda _f: 0.0)
+    # Simulate RapidOCR reading US=3 cleanly but misreading USSR yellow '7' as '1'
+    monkeypatch.setattr(iss, "_ocr_tile_digit", lambda _p, _patch, side, is_controlled=None: 3 if side == "US" else 1)
+
+    board = iss.read_board_countries_from_frame(
+        perceptor=None,
+        frame=frame,
+        countries={"43": [nx, ny]},
+        existing_board={43: (3, 7)},
+    )
+    assert board[43] == (3, 7), f"Expected preserved (3, 7), got {board[43]}"
+
+
+
 
 

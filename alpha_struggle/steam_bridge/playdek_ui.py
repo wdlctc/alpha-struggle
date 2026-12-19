@@ -898,10 +898,12 @@ def detect_active_effect_icon_slots(frame: np.ndarray) -> list[dict[str, Any]]:
             patch = gray[y0:y1, x0:x1]
             if patch.shape[0] < 10 or patch.shape[1] < 10:
                 break
-            border = np.concatenate([patch[:2, :].ravel(), patch[-2:, :].ravel(), patch[:, :2].ravel(), patch[:, -2:].ravel()])
+            bw_p = max(2, int(round(2.0 * h / 640.0)))
+            pad_p = max(3, int(round(3.0 * h / 640.0)))
+            border = np.concatenate([patch[:bw_p, :].ravel(), patch[-bw_p:, :].ravel(), patch[:, :bw_p].ravel(), patch[:, -bw_p:].ravel()])
             b_hi = float((border > 175).mean())
             b_std = float(border.std())
-            inner = patch[3:-3, 3:-3]
+            inner = patch[pad_p:-pad_p, pad_p:-pad_p]
             in_hi = float((inner > 170).mean())
             in_std = float(inner.std())
             if row_idx == 0:

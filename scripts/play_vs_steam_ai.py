@@ -1393,9 +1393,11 @@ def _read_latest_ussr_gamelog(
         hh, ww = f_img.shape[:2]
         boxes_p = ocr_roi(perceptor, f_img, [x0_p, 0.64, x1_p, 0.985])
         dark_b: list[tuple[str, float, list[float]]] = []
+        ry_p = max(10, int(round(10.0 * hh / 640.0)))
+        rx_p = max(18, int(round(18.0 * ww / 1024.0)))
         for t, sc, cxy in boxes_p:
             px, py = int(cxy[0] * ww), int(cxy[1] * hh)
-            patch = f_img[max(0, py - 10) : min(hh, py + 10), max(0, px - 18) : min(ww, px + 18)]
+            patch = f_img[max(0, py - ry_p) : min(hh, py + ry_p), max(0, px - rx_p) : min(ww, px + rx_p)]
             if patch.size > 0 and float(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).mean()) <= 122.0:
                 dark_b.append((t, sc, cxy))
         max_by = max((float(cxy[1]) for _, _, cxy in dark_b), default=0.0)

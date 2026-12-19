@@ -128,8 +128,9 @@ def _ocr_bw_digit(ocr: Any, bw: np.ndarray) -> int | None:
 
 
 def _tile_to_bw(patch_bgr: np.ndarray, side: str, is_controlled: bool) -> np.ndarray:
-    """Upscale a Playdek influence tile crop and isolate the digit glyph as black-on-white."""
-    up = cv2.resize(patch_bgr, None, fx=4.0, fy=4.0, interpolation=cv2.INTER_CUBIC)
+    """Upscale a Playdek influence tile crop to ~72px tall and isolate the digit glyph as black-on-white."""
+    up_f = max(1.5, min(4.0, 4.0 * 18.0 / max(10.0, float(patch_bgr.shape[0]))))
+    up = cv2.resize(patch_bgr, None, fx=up_f, fy=up_f, interpolation=cv2.INTER_CUBIC)
     b, g, r = up[:, :, 0].astype(np.int32), up[:, :, 1].astype(np.int32), up[:, :, 2].astype(np.int32)
     if is_controlled:
         if side == "US":
@@ -161,8 +162,8 @@ def _strip_tile_border_bars(bw: np.ndarray) -> np.ndarray:
         is_right_border = (x + cw >= bw_w and (x >= int(bw_w * 0.72) or ch >= int(bh * 0.78))) or (
             x + cw >= int(bw_w * 0.86) and cw <= int(bw_w * 0.18) and ch >= int(bh * 0.65)
         )
-        # Top/bottom divider bars are very flat or full-width horizontal lines (never chop rounded tops like '6')
-        is_tb_border = ((y == 0) or (y + ch >= bh)) and (ch <= int(bh * 0.14) or cw >= int(bw_w * 0.78))
+        # Top/bottom divider bars are very flat or full-width horizontal lines (never chop '7' top bar or '6' top curve!)
+        is_tb_border = ((y == 0) or (y + ch >= bh)) and (ch <= int(bh * 0.10) or cw >= int(bw_w * 0.78))
         if is_left_border or is_right_border or is_tb_border:
             bw_clean[labels == lbl] = 255
     return bw_clean
@@ -231,9 +232,11 @@ def _ocr_tile_digit(perceptor: ScreenPerceptor, patch_bgr: np.ndarray, side: str
                 )
                 rsc = float(rec_res[0][1])
                 rm = re.search(r"(\d{1,2})", rtxt)
-                if rm and rsc >= 0.65:
+                if rm:
                     rval = int(rm.group(1))
-                    if 1 <= rval <= 15:
+                    # Require higher confidence for '1' on fast-path (the #1 misread of thin '7' on red tiles!)
+                    min_fast_conf = 0.90 if rval == 1 else 0.65
+                    if 1 <= rval <= 15 and rsc >= min_fast_conf:
                         return _store(rval)
         except Exception:
             pass
@@ -259,14 +262,19 @@ def _ocr_tile_digit(perceptor: ScreenPerceptor, patch_bgr: np.ndarray, side: str
 def _count_detected_tiles(frame: np.ndarray, countries: dict[str, list[float]], dy: float) -> int:
     """Fast (<2ms) count of populated countries at vertical camera offset `dy`."""
     h, w = frame.shape[:2]
+    sx = float(w) / 1024.0
+    sy = float(h) / 640.0
+    dy_top = max(2, int(round(3.0 * sy)))
+    dy_bot = max(8, int(round(15.0 * sy)))
+    dx_half = max(10, int(round(19.0 * sx)))
     cnt = 0
     for _cid_str, (nx, ny) in countries.items():
         ny_adj = ny + dy
         if not (0.01 <= nx <= 0.99 and 0.11 <= ny_adj <= 0.77):
             continue
         px, py = int(round(nx * w)), int(round(ny_adj * h))
-        u_pres, _ = _detect_influence_tile(frame[max(0, py - 3) : min(h, py + 15), max(0, px - 19) : max(1, px)], "US")
-        r_pres, _ = _detect_influence_tile(frame[max(0, py - 3) : min(h, py + 15), max(0, px) : min(w, px + 19)], "USSR")
+        u_pres, _ = _detect_influence_tile(frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px - dx_half) : max(1, px)], "US")
+        r_pres, _ = _detect_influence_tile(frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px) : min(w, px + dx_half)], "USSR")
         if u_pres or r_pres:
             cnt += 1
     return cnt
@@ -294,6 +302,11 @@ def read_board_countries_from_frame(
         if hits_zero >= hits_shifted:
             cam_dy = 0.0
     out: dict[int, tuple[int, int]] = {}
+    sx = float(w) / 1024.0
+    sy = float(h) / 640.0
+    dy_top = max(2, int(round(3.0 * sy)))
+    dy_bot = max(8, int(round(15.0 * sy)))
+    dx_half = max(10, int(round(19.0 * sx)))
     for cid_str, (nx, ny) in countries.items():
         cid = int(cid_str)
         ny_adj = ny + cam_dy
@@ -301,9 +314,9 @@ def read_board_countries_from_frame(
             continue
         stab = int(COUNTRIES_BY_ID.get(cid, {}).get("stability", 1))
         px, py = int(round(nx * w)), int(round(ny_adj * h))
-        # Left half = US influence tile; right half = USSR influence tile
-        us_patch = frame[max(0, py - 3) : min(h, py + 15), max(0, px - 19) : max(1, px)]
-        ussr_patch = frame[max(0, py - 3) : min(h, py + 15), max(0, px) : min(w, px + 19)]
+        # Left half = US influence tile; right half = USSR influence tile (scaled for 1024x640, 2048x1280 Retina, etc.)
+        us_patch = frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px - dx_half) : max(1, px)]
+        ussr_patch = frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px) : min(w, px + dx_half)]
         u_pres, u_ctrl = _detect_influence_tile(us_patch, "US")
         r_pres, r_ctrl = _detect_influence_tile(ussr_patch, "USSR")
         us_raw = _ocr_tile_digit(perceptor, us_patch, "US", is_controlled=u_ctrl) if u_pres else 0
@@ -327,15 +340,17 @@ def read_board_countries_from_frame(
                 ussr_val = stab if r_ctrl else 1
         else:
             ussr_val = 0
-        # Enforce Twilight Struggle control-vs-stability invariants to eliminate single-digit OCR outliers (e.g. "11" on uncontrolled)
+        # Enforce Twilight Struggle control-vs-stability invariants. When OCR returns a physically impossible
+        # digit (e.g. misreading '7' as '1' on a solid-red USSR-controlled North Korea 3/7), preserve the
+        # existing valid shadow value (`prev_r=7`) rather than clamping down to `us_val + stab` (`6`)!
         if u_pres and not u_ctrl and us_val >= ussr_val + stab:
-            us_val = max(1, ussr_val + stab - 1)
+            us_val = int(prev_u) if (1 <= prev_u < ussr_val + stab) else max(1, ussr_val + stab - 1)
         if r_pres and not r_ctrl and ussr_val >= us_val + stab:
-            ussr_val = max(1, us_val + stab - 1)
+            ussr_val = int(prev_r) if (1 <= prev_r < us_val + stab) else max(1, us_val + stab - 1)
         if u_ctrl and us_val < ussr_val + stab:
-            us_val = ussr_val + stab
+            us_val = int(prev_u) if (prev_u >= ussr_val + stab) else (ussr_val + stab)
         if r_ctrl and ussr_val < us_val + stab:
-            ussr_val = us_val + stab
+            ussr_val = int(prev_r) if (prev_r >= us_val + stab) else (us_val + stab)
         out[cid] = (us_val, ussr_val)
     return out
 
