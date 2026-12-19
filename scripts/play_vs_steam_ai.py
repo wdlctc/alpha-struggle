@@ -410,6 +410,42 @@ def _commit_legal(engine_url: str, predicate, desc: str) -> dict[str, Any] | Non
     return rec
 
 
+def _extract_gamelog_exact_countries(lines: list[str]) -> dict[int, tuple[int, int]]:
+    """Extract exact post-move `[us][ussr]` influence pairs explicitly printed in Playdek's Game Log
+    (e.g. `USSR+4inNorthKorea[3][7]`, `USSR-1inYugoslavia[O][o]`, or 2-line wrapped `USSR+1inWestGermany` + `[1][1]`).
+
+    Protects freshly Game-Log-verified countries from being downgraded by fuzzy 10x12px map-tile OCR
+    (such as misreading red-box yellow `7` in North Korea `3/7` as `6`!).
+    """
+    out: dict[int, tuple[int, int]] = {}
+    joined_lines: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        if joined_lines and re.fullmatch(r"[\[\(]\s*[0-9oO]\s*[\]\)]\s*[\[\(]\s*[0-9oO]\s*[\]\)]", s):
+            joined_lines[-1] = f"{joined_lines[-1]} {s}"
+        else:
+            joined_lines.append(s)
+
+    for s in joined_lines:
+        m = re.search(
+            r"(?:ussr|us)\s*[+\-]\s*\d+\s*in\s*([a-zA-Z\.\-/\s]+?)\s*[\[\(]\s*([0-9oO]{1,2})\s*[\]\)]\s*[\[\(]\s*([0-9oO]{1,2})\s*[\]\)]",
+            s,
+            re.IGNORECASE,
+        )
+        if not m:
+            continue
+        cid = match_country_name(m.group(1).strip())
+        if cid is None:
+            continue
+        u_str = m.group(2).replace("O", "0").replace("o", "0")
+        r_str = m.group(3).replace("O", "0").replace("o", "0")
+        if u_str.isdigit() and r_str.isdigit():
+            out[int(cid)] = (int(u_str), int(r_str))
+    return out
+
+
 def _extract_revealed_ussr_cards_from_gamelog(
     lines: list[str],
     us_hand_ids: set[int] | None = None,
@@ -2623,6 +2659,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
     last_hud_key: tuple[int, int, str] = (-1, -1, "")
     last_read_log_key: tuple[int, int] | None = None
     last_board_sync_key: tuple[int, int] | None = None
+    gamelog_exact_countries: dict[int, tuple[int, int]] = {}
+    gamelog_exact_turn: int = 0
     last_tehran_sync_key: tuple[int, int] | None = None
     last_grain_sales_sync_key: tuple[int, int] | None = None
     effect_icon_cache: dict[str, int] = {}
@@ -3840,6 +3878,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 continue
 
             print(f"[vs_ai] Read USSR Game Log (T{shadow['turn']} AR{shadow['ar']} {shadow['phase']}): {log_lines}", flush=True)
+            gl_exact = _extract_gamelog_exact_countries(log_lines)
+            if gl_exact:
+                cur_sh_turn_gl = int(shadow.get("turn", 0))
+                if cur_sh_turn_gl != gamelog_exact_turn:
+                    gamelog_exact_countries.clear()
+                    gamelog_exact_turn = cur_sh_turn_gl
+                gamelog_exact_countries.update(gl_exact)
             ok = _sync_ussr_from_gamelog_lines(engine_url, log_lines, shadow)
             if ok:
                 last_read_log_key = cur_log_key
@@ -4027,6 +4072,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         if isinstance(v, (list, tuple)) and len(v) == 2
                     }
                     live_board = read_board_countries_from_frame(perceptor, f_sync, countries, existing_board=existing_board or None)
+                    # Protect countries whose exact `[us][ussr]` was just confirmed by Playdek's Game Log this turn
+                    # (e.g. `USSR+4inNorthKorea[3][7]`) so fuzzy 10x12px tile OCR never downgrades `3/7` -> `3/6`!
+                    if gamelog_exact_turn == int(shadow.get("turn", 0)) and gamelog_exact_countries:
+                        for cid_g, pair_g in gamelog_exact_countries.items():
+                            if existing_board.get(cid_g) == pair_g and live_board.get(cid_g) != pair_g:
+                                live_board[cid_g] = pair_g
                     pop_cnt = sum(1 for u, r in live_board.values() if u or r)
                     # Compare ONLY over countries actually scanned in `live_board` (centered single-frame scan omits
                     # ~5 clipped Nordics/South America edge countries; comparing against all 84 falsely rejects valid
@@ -4316,9 +4367,20 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 waits += 1
                 time.sleep(0.5)
                 continue
-            # During SETUP (especially transitioning from 7 Western Europe -> +2 US handicap), wait until
-            # Playdek explicitly shows "Place ... Influence" so click #8 (e.g. Iran) is never dropped during transition!
-            if prop.get("phase") == "SETUP" and not is_map_influence_prompt(top_txt) and waits < 10:
+            # During SETUP (especially transitioning from 7 Western Europe -> +2 US handicap) OR right after clicking
+            # PlaceInfluence on a floating card (e.g. Suez Crisis ResolveEventFirst), wait until Playdek explicitly
+            # leaves 'Select Use For Event/Ops Card' and shows "Place ... Influence" so click #1 is never swallowed!
+            if (
+                (prop.get("phase") == "SETUP" and not is_map_influence_prompt(top_txt) and waits < 10)
+                or (
+                    not _is_coup_realign_war_prompt(top_flat)
+                    and not is_map_influence_prompt(top_txt)
+                    and (any(k in top_flat for k in ("selectuse", "foroperations", "useforevent")) or has_center_card_preview(frame))
+                    and waits < 4
+                )
+            ):
+                if has_center_card_preview(frame):
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Preview Before Influence Click"})
                 waits += 1
                 time.sleep(0.35)
                 continue
@@ -4335,7 +4397,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             last_pan_dir: str | None = None
             last_clicked_cid: str | None = None
             prev_rem = int(shadow.get("remaining_steps", 0))
-            m_place_rem = re.search(r"place\s*(\d+)", top_txt.lower()) if (prop.get("phase") == "SETUP" or rcid == 0) else None
+            m_place_rem = re.search(r"place\s*(\d+)", top_txt.lower())
             place_rem_before = int(m_place_rem.group(1)) if m_place_rem else None
             while (
                 prop is not None
@@ -4362,12 +4424,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     _req(f"{hud_url}/api/click_norm", {"nx": nx, "ny": ny_adj, "label": prop["target_country_name"]})
                     if n_clicks > 1:
                         time.sleep(0.22)
-                # Verify Playdek actually accepted click #1 of a Place-Influence burst (e.g. 'Place 7/3 Influence' ->
-                # decremented) before committing in shadow! Prevents card-menu closing or deal animations from swallowing clicks.
+                # Verify Playdek actually accepted click #1 of ANY Place-Influence burst (Setup, AR, or Event like
+                # Special Relationship `place 1 influence`) before committing in shadow!
                 if (
                     burst == 0
                     and place_rem_before is not None
-                    and (prop.get("phase") == "SETUP" or (place_rem_before >= 2 and waits < 3))
+                    and (prop.get("phase") == "SETUP" or waits < 3)
                 ):
                     time.sleep(0.26)
                     f_s_chk = _capture_raw(hud_url)
@@ -4389,6 +4451,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             time.sleep(0.35)
                             break
                 last_clicked_cid = cid
+                gamelog_exact_countries.pop(int(cid), None)
                 _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
                 steps += 1
                 burst += 1

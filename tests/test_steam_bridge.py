@@ -2681,4 +2681,27 @@ def test_cmc_ussr_icon_zero_click_and_cancel_or_safe_pass(monkeypatch):
     assert clicks == []
 
 
+def test_extract_gamelog_exact_countries_preserves_north_korea_3_7():
+    """Playdek Game Log lines like `USSR+4inNorthKorea[3][7]` and wrapped `[1][1]` must parse into exact
+    country influence pairs so fuzzy map-tile OCR never downgrades North Korea 3/7 -> 3/6."""
+    import scripts.play_vs_steam_ai as pvs
+
+    lines = [
+        "Turn3,USSRAR2",
+        "The China Card",
+        "Place Influence(4Ops):",
+        "USSR+4inNorthKorea[3][7]",
+        "USSR+1inIndia[2][3]",
+        "USSR-1inYugoslavia[O][o]",
+        "USSR+1inWestGermany",
+        "[1][1]",
+    ]
+    exact = pvs._extract_gamelog_exact_countries(lines)
+    assert exact[43] == (3, 7)
+    assert exact[33] == (2, 3)
+    assert exact[18] == (0, 0)
+    assert exact[7] == (1, 1)
+
+
+
 
