@@ -3087,6 +3087,17 @@ def test_grain_sales_stolen_card_prefers_top_prompt_and_dock_never_bare_map(monk
     assert pvs._read_grain_sales_stolen_card(None, frame, us_hand_ids=set(), top_txt="") == 37
 
 
+def test_exact_short_cards_che_maps_to_107():
+    """'Che' must map to #107 (Che), never #105 (Special Relationship)."""
+    import scripts.play_vs_steam_ai as pvs
+
+    hit = pvs._safe_match_card("Che")
+    assert hit is not None and hit[0] == 107 and hit[1] == "Che"
+    assert pvs._safe_match_card("NATO")[0] == 21
+    assert pvs._safe_match_card("OPEC")[0] == 61
+
+
+
 
 
 

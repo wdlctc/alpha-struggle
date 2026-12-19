@@ -176,7 +176,7 @@ def match_country_name(raw_text: str) -> int | None:
 
 
 _EXACT_SHORT_CARDS: dict[str, int] = {
-    "che": 105,
+    "che": 107,
     "nato": 21,
     "opec": 61,
     "fidel": 8,
