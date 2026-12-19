@@ -70,6 +70,7 @@ def make_handler(bridge: ShadowEngineBridge, lock: threading.Lock):
                             str(data["side"]),
                             list(data.get("card_ids", [])),
                             mark_known=bool(data.get("mark_known", False)),
+                            preserve_min_size=bool(data.get("preserve_min_size", False)),
                         )
                         self._send_json({"result": res, "synced_turns": dict(bridge.synced_turns)})
                     elif parsed.path == "/propose_action":

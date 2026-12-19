@@ -684,14 +684,21 @@ class ShadowEngineBridge:
         )
         return [cid for cid in range(1, 111) if self.state.get_card_location(cid) in locs]
 
-    def sync_observed_hand(self, side: str, observed_card_ids: list[int], mark_known: bool = False) -> dict[str, Any]:
+    def sync_observed_hand(
+        self,
+        side: str,
+        observed_card_ids: list[int],
+        mark_known: bool = False,
+        preserve_min_size: bool = False,
+    ) -> dict[str, Any]:
         """Reconcile the shadow engine's hand for `side` to match the exact cards observed on Steam's screen.
 
         Any card currently in `side`'s shadow hand that is NOT in `observed_card_ids` is returned to
         DRAW_DECK; any card in `observed_card_ids` not yet in `side`'s shadow hand is moved from
-        DRAW_DECK (or opponent's unknown hand during Turn 1 setup before opponent's hand is synced)
-        into `side`'s hand. When `mark_known=True` (e.g. CIA Created* / Lone Gunman reveal), marks
-        `side`'s hand public via `ts.reveal_hand` so the neural policy explicitly observes the known cards.
+        DRAW_DECK (or opponent's hand) into `side`'s hand. When `mark_known=True` (e.g. CIA Created* /
+        Lone Gunman reveal), marks `side`'s hand public via `ts.reveal_hand`. When `preserve_min_size=True`
+        (used for partial scrolled opponent hand reveals), NEVER shrinks `side`'s hand below its current
+        size: keeps enough non-overlapping existing cards as UNKNOWN so USSR never runs out of cards early.
         """
         ts = _get_ts()
         side = side.upper()
@@ -709,9 +716,22 @@ class ShadowEngineBridge:
         removed_from_hand = sorted(cur_hand - obs_set)
         added_to_hand = sorted(obs_set - cur_hand)
 
+        # If preserve_min_size=True and observed cards are fewer than current hand (e.g. scrolled CIA Created*
+        # Game Log missed 1-2 cards), keep enough existing non-scoring cards as UNKNOWN so hand size never shrinks!
+        keep_unknown: list[int] = []
+        if preserve_min_size and len(obs_set) < len(cur_hand):
+            shortfall = len(cur_hand) - len(obs_set)
+            scoring_ids_p = {k for k, v in CARDS_BY_ID.items() if int(v.get("ops", -1)) == 0}
+            rem_sorted = sorted(removed_from_hand, key=lambda c: (1 if c in scoring_ids_p else 0, c))
+            keep_unknown = rem_sorted[:shortfall]
+            keep_set = set(keep_unknown)
+            removed_from_hand = [c for c in removed_from_hand if c not in keep_set]
+
         # Return stale cards in shadow hand back to draw deck
         for cid in removed_from_hand:
             self.state.set_card_location(cid, ts.CardLocation.DRAW_DECK)
+        for cid in keep_unknown:
+            self.state.set_card_location(cid, target_loc)
 
         # Move newly observed cards into target hand (swapping from opponent hand — BOTH unknown and
         # known, e.g. after T3 discard reshuffle or CIA Created reveal — so opponent hand size NEVER shrinks!)

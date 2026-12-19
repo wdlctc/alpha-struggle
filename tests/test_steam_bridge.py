@@ -3208,6 +3208,60 @@ def test_align_shadow_to_us_event_drains_ussr_headline_substep_che_to_voa(monkey
     assert state["step"] == 1
 
 
+def test_cia_reveal_preserve_min_size_era_filter_war_modal_and_lrag():
+    """Verify: (1) preserve_min_size=True prevents partial CIA Created* reveals from shrinking USSR's hand;
+    (2) 'Arab-lsraeli War' OCR typo classifies as 'war_result' (not 'generic_summary');
+    (3) _era_excluded_card_ids blocks Mid War (#41 Nuclear Subs) on T1-T3 and Late War (#82) on T1-T7;
+    (4) 'lrag' / 'irag' match #24 Iraq."""
+    import scripts.play_vs_steam_ai as pvs
+    from alpha_struggle.steam_bridge.playdek_ui import classify_playdek_modal
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge, _get_ts
+
+    # 1. Partial USSR reveal must NOT shrink USSR's hand from 8 -> 6
+    ts = _get_ts()
+    b = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    b.state = ts.GameState()
+    ts.Engine.init_game(b.state, 42)
+    b.autosave_path = None
+    b.macro_influence = False
+    b.step_count = 0
+    b.synced_turns = {"US": 1, "USSR": 1}
+    b.history = []
+    b.model_update = 0
+    b.model_label = "test"
+    b.backend_kind = "test"
+    b.device = "cpu"
+    b.use_mcts = False
+    b._space_attempts_by_turn = {}
+    b._pre_select_card_snapshot = None
+    b._pre_select_card_id = None
+
+    assert len(b.get_hand_ids("USSR")) == 8
+    us_ids = set(b.get_hand_ids("US"))
+    partial_six = [c for c in (9, 19, 32, 29, 7, 30, 14, 16, 20, 21) if c not in us_ids][:6]
+    b.sync_observed_hand("USSR", partial_six, mark_known=True, preserve_min_size=True)
+    assert len(b.get_hand_ids("USSR")) == 8
+    assert set(partial_six).issubset(set(b.get_hand_ids("USSR")))
+
+    # 2. Arab-lsraeli War modal classifies as war_result
+    assert classify_playdek_modal(["Arab-lsraeli War", "Result Summary", "Defeat"]) == "war_result"
+    assert classify_playdek_modal(["War in Israel", "Result Summary", "Victory"]) == "war_result"
+
+    # 3. Era filter blocks Mid/Late War on T1-T3 and Late War on T4-T7
+    excl_t1 = pvs._era_excluded_card_ids(1)
+    assert 41 in excl_t1  # Nuclear Subs (Mid War)
+    assert 82 in excl_t1  # Iranian Hostage Crisis (Late War)
+    assert 21 not in excl_t1  # NATO (Early War)
+    excl_t5 = pvs._era_excluded_card_ids(5)
+    assert 41 not in excl_t5
+    assert 82 in excl_t5
+
+    # 4. Iraq OCR typo alias
+    assert pvs.match_country_name("lrag") == 24
+    assert pvs.match_country_name("irag") == 24
+
+
+
 
 
 

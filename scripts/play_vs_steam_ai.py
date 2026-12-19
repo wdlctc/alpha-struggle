@@ -146,6 +146,10 @@ _COUNTRY_ALIASES.update(
         "saharanstates": 50,
         "dominican rep": 73,
         "dominicanrep": 73,
+        "iraq": 24,
+        "irag": 24,
+        "lrag": 24,
+        "lraq": 24,
         "spain portugal": 9,
         "spainportugal": 9,
         "laos cambodia": 35,
@@ -182,6 +186,17 @@ _EXACT_SHORT_CARDS: dict[str, int] = {
     "fidel": 8,
     "suez": 28,
 }
+
+
+def _era_excluded_card_ids(turn: int) -> set[int]:
+    """Return card IDs that cannot physically exist in the Twilight Struggle deck on `turn`
+    (no Middle/Late War cards on T1-T3; no Late War cards on T4-T7)."""
+    t = int(turn)
+    if t <= 3:
+        return {cid for cid, meta in CARDS_BY_ID.items() if str(meta.get("age", "")).lower() != "early war"}
+    if t <= 7:
+        return {cid for cid, meta in CARDS_BY_ID.items() if str(meta.get("age", "")).lower() == "late war"}
+    return set()
 
 
 def _safe_match_card(
@@ -366,14 +381,14 @@ def _sync_live_hud_scalars(engine_url: str, hud: dict[str, Any], shadow: dict[st
     # Only sync non-terminal values (-19..19, DEFCON 2..5) so a misread digit never terminates the engine
     if live_vp is not None and -19 <= int(live_vp) <= 19 and int(live_vp) != cur_vp:
         lvp = int(live_vp)
-        # Filter 2-digit VP OCR single-digit drops: leading-'1' drop ("16" -> "6", "-14" -> "-4") OR
-        # trailing-digit drop ("18" -> "1", "11" -> "1", "20" -> "2"): require 4 consecutive agreeing frames.
+        # Filter 2-digit VP OCR single-digit drops (4 frames) AND general >=3 VP single-frame misreads
+        # (e.g. "10" -> "7" -> "10") with 2-frame agreement!
         is_single_digit_drop = (
             abs(cur_vp) >= 10
             and (cur_vp * lvp > 0)
             and (abs(cur_vp) - abs(lvp) == 10 or abs(lvp) == abs(cur_vp) // 10)
         )
-        needed_frames = 4 if is_single_digit_drop else (2 if abs(lvp - cur_vp) >= 8 else 1)
+        needed_frames = 4 if is_single_digit_drop else (2 if abs(lvp - cur_vp) >= 3 else 1)
         if needed_frames > 1:
             if _PENDING_VP_JUMP == lvp:
                 _PENDING_VP_JUMP_COUNT += 1
@@ -763,16 +778,25 @@ def _sync_ussr_from_gamelog_lines(
     us_hand_ids = {int(c["id"]) for c in shadow.get("us_hand", [])}
     had_nato_before = "NATO_ACTIVE" in {str(e).upper() for e in (shadow.get("active_effects") or [])}
 
-    # If the (scrolled) Game Log contains revealed USSR cards (e.g. CIA Created* #26 in Headline or AR),
-    # persist ALL of them into shadow's known USSR hand right away!
     rev_gl_cids = _extract_revealed_ussr_cards_from_gamelog(lines, us_hand_ids=us_hand_ids)
-    if rev_gl_cids:
+
+    def _sync_revealed_ussr_hand_safe() -> None:
+        if not rev_gl_cids:
+            return
         try:
-            _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": rev_gl_cids, "mark_known": True})
+            _req(
+                f"{engine_url}/sync_observed_hand",
+                {"side": "USSR", "card_ids": rev_gl_cids, "mark_known": True, "preserve_min_size": True},
+            )
             rev_names = [CARDS_BY_ID.get(c, {}).get("name", f"#{c}") for c in rev_gl_cids]
             print(f"[vs_ai] Remembered USSR hand from scrolled Game Log ({len(rev_gl_cids)} cards, mark_known=True): {rev_names}", flush=True)
         except Exception:
             pass
+
+    # During ACTION_ROUND, sync revealed cards before replaying; during HEADLINE, commit USSR's Headline card
+    # FIRST because Playdek's CIA Created* reveal lists USSR's POST-Headline hand (not pre-Headline)!
+    if phase != "HEADLINE":
+        _sync_revealed_ussr_hand_safe()
 
     # Case A: Headline Phase (only when choosing USSR's initial Headline card, NOT inside an active
     # Headline event substep such as SALT Negotiations #43 picking a card from DISCARD_PILE!)
@@ -783,7 +807,7 @@ def _sync_ussr_from_gamelog_lines(
             if m and rec.get("side") == "US":
                 us_hl_id = int(m.group(1))
                 break
-        excluded = set(us_hand_ids)
+        excluded = set(us_hand_ids) | _era_excluded_card_ids(int(shadow.get("turn", 10)))
         if us_hl_id is not None:
             excluded.add(us_hl_id)
         cid = modal_card_id if (modal_card_id is not None and modal_card_id not in excluded) else None
@@ -799,6 +823,7 @@ def _sync_ussr_from_gamelog_lines(
         rec = _commit_legal(engine_url, lambda a: a.get("target_card_id") == cid, f"Headline #{cid}")
         if rec is None:
             return False
+        _sync_revealed_ussr_hand_safe()
         # If USSR's Headline immediately asks USSR for countries/branch (e.g. Decolonization, Socialist Governments,
         # Warsaw Pact, COMECON, De-Stalinization), fall through into Step 3/4 so the real Headline placements in
         # `lines` are committed into shadow instead of being guessed later!
@@ -1523,6 +1548,22 @@ def _read_latest_ussr_gamelog(
         max_by = max((float(cxy[1]) for _, _, cxy in dark_b), default=0.0)
         return [t for t, _, _ in dark_b], max_by
 
+    # Sample pre-click brightness directly above the tab so we can detect & toggle-close an open popup
+    # even if its color profile missed find_open_gamelog_popups()!
+    def _tab_above_luma(img_f: np.ndarray | None, tx: float) -> float | None:
+        if img_f is None or img_f.size == 0:
+            return None
+        hh_l, ww_l = img_f.shape[:2]
+        x0_l = max(0, int((tx - 0.06) * ww_l))
+        x1_l = min(ww_l, int((tx + 0.06) * ww_l))
+        y0_l = max(0, int(0.74 * hh_l))
+        y1_l = min(hh_l, int(0.90 * hh_l))
+        patch_l = img_f[y0_l:y1_l, x0_l:x1_l]
+        if patch_l.size == 0:
+            return None
+        return float(cv2.cvtColor(patch_l, cv2.COLOR_BGR2GRAY).mean())
+
+    pre_tab_luma = _tab_above_luma(cur_f, float(target_xy[0]))
     _req(f"{hud_url}/api/click_norm", {"nx": target_xy[0], "ny": 0.972, "label": "Open USSR Game Log"})
     time.sleep(0.55)
     f_open = _capture_raw(hud_url)
@@ -1592,12 +1633,22 @@ def _read_latest_ussr_gamelog(
         # UNCONDITIONALLY close ANY open Game Log popup before returning — even when exact_span was None
         # on the first frame, header validation failed, or scrolling raised an error — so a lingering popup
         # can NEVER block the floating card dock or hand cards on subsequent actions!
-        _ensure_gamelog_popups_closed(
+        closed_f = _ensure_gamelog_popups_closed(
             hud_url,
             initial_frame=f_last_open,
             reason="after_gamelog_read",
             recheck_if_empty=(exact_span is None),
         )
+        post_img = closed_f if isinstance(closed_f, np.ndarray) else f_last_open
+        if pre_tab_luma is not None and post_img is not None:
+            post_luma = _tab_above_luma(post_img, float(target_xy[0]))
+            if post_luma is not None and (pre_tab_luma - post_luma >= 12.0):
+                print(
+                    f"[vs_ai] Game Log popup above tab x={target_xy[0]:.3f} stayed dark ({pre_tab_luma:.0f}->{post_luma:.0f}) -> toggling tab closed",
+                    flush=True,
+                )
+                _req(f"{hud_url}/api/click_norm", {"nx": target_xy[0], "ny": 0.972, "label": "Toggle Close USSR Game Log"})
+                time.sleep(0.35)
     if len(lines) < 2 and subtitle_lines:
         lines = [target_hdr] + subtitle_lines
     return lines if len(lines) >= 2 else None
@@ -3440,7 +3491,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         all_rev = [int(c["card_id"]) for c in rev_cards if int(c["card_id"]) != 6]
                         rev_ids = [cid_r for cid_r in all_rev if cid_r not in us_own]
                         if rev_ids and (not all_rev or len(rev_ids) * 2 >= len(all_rev)):
-                            _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": rev_ids, "mark_known": True})
+                            _req(
+                                f"{engine_url}/sync_observed_hand",
+                                {"side": "USSR", "card_ids": rev_ids, "mark_known": True, "preserve_min_size": True},
+                            )
                             print(f"[vs_ai] Remembered USSR revealed hand ({len(rev_ids)} cards, mark_known=True): {[c['name'] for c in rev_cards if int(c['card_id']) in rev_ids]}", flush=True)
                 if m_kind in ("view_hand", "defcon_change", "turn_summary", "generic_summary", "scoring_result", "coup_result", "war_result", "realign_result", "space_result", "olympic_result", "summit_result", "trap_result"):
                     modal_dismiss_streak += 1
@@ -3492,6 +3546,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 modal_lines = [t for t, _, _ in modal_items]
                 modal_low = " ".join(t.lower() for t in modal_lines)
                 modal_kind = classify_playdek_modal(modal_lines)
+                # If shadow is actively waiting on a WAR_EVENT die roll (e.g. US played Arab-Israeli War #13
+                # for Ops First and the war event modal fired afterwards), NEVER dismiss it as 'generic_summary'
+                # without committing the WAR_EVENT die roll!
+                if modal_kind == "generic_summary" and w_die is not None and w_die.get("roll_type") == "WAR_EVENT":
+                    modal_kind = "war_result"
 
             if modal_kind in ("defcon_change", "view_hand", "turn_summary", "generic_summary"):
                 if modal_kind == "view_hand":
@@ -3504,7 +3563,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         all_rev_u = [int(c["card_id"]) for c in rev_cards if int(c["card_id"]) != 6]
                         rev_ids = [cid_r for cid_r in all_rev_u if cid_r not in us_own_u]
                         if rev_ids and (not all_rev_u or len(rev_ids) * 2 >= len(all_rev_u)):
-                            _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": rev_ids, "mark_known": True})
+                            _req(
+                                f"{engine_url}/sync_observed_hand",
+                                {"side": "USSR", "card_ids": rev_ids, "mark_known": True, "preserve_min_size": True},
+                            )
                             print(f"[vs_ai] Remembered USSR revealed hand from USSR-side modal ({len(rev_ids)} cards, mark_known=True): {[c['name'] for c in rev_cards if int(c['card_id']) in rev_ids]}", flush=True)
                 mx, my = find_modal_confirm_xy(frame)
                 print(f"[vs_ai] Dismissing USSR-side info modal '{modal_kind}' -> clicking ({mx:.3f}, {my:.3f})", flush=True)
@@ -3558,8 +3620,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         continue
                     modal_mode = "event"
                 elif modal_kind == "space_result":
+                    era_excl = _era_excluded_card_ids(int(shadow.get("turn", 10)))
                     card_boxes = ocr_roi(perceptor, frame, [0.11, 0.31, 0.34, 0.50])
-                    cm = _match_card_from_ocr_boxes(card_boxes, min_score=0.68)
+                    cm = _match_card_from_ocr_boxes(card_boxes, min_score=0.68, excluded_ids=era_excl)
                     if cm:
                         # A 1-Op card (e.g. Captured Nazi Scientist #18) is NEVER legal to Space Race unless
                         # Brezhnev Doctrine is active — reject Space-table OCR false matches!
@@ -3583,8 +3646,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     ):
                         modal_card_id = int(shadow["pending_op_card_id"])
                     else:
+                        era_excl = _era_excluded_card_ids(int(shadow.get("turn", 10)))
                         card_boxes = ocr_roi(perceptor, frame, [0.11, 0.25, 0.35, 0.56])
-                        cm = _match_card_from_ocr_boxes(card_boxes, min_score=0.68)
+                        cm = _match_card_from_ocr_boxes(card_boxes, min_score=0.68, excluded_ids=era_excl)
                         if cm:
                             modal_card_id = cm[0]
                     if modal_kind == "coup_result":
@@ -3629,6 +3693,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     else:
                         modal_mode = "event"
                         modal_die = count_playdek_die_pips(frame)
+                        if modal_die is None and modal_kind == "war_result" and w_die is not None and w_die.get("roll_type") == "WAR_EVENT":
+                            m_wd = re.search(r"(?:victory|defeat|roll|die)\s*[:=]?\s*([1-6])", modal_low)
+                            if m_wd:
+                                modal_die = int(m_wd.group(1))
+                            elif any(k in modal_low for k in ("victory", "success")):
+                                modal_die = 6
+                            elif any(k in modal_low for k in ("defeat", "failed", "failure")):
+                                modal_die = 1
 
                     if modal_country_id is None:
                         mid_boxes = ocr_roi(perceptor, frame, [0.35, 0.20, 0.72, 0.42])

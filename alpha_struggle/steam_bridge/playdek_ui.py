@@ -757,8 +757,26 @@ def classify_playdek_modal(modal_lines: list[str]) -> str | None:
             return "coup_result"
         if "resultpreview" not in flat:
             return "coup_result"
-    if any(k in flat for k in ("koreanwar", "arabisraeliwar", "indopakistaniwar", "brushwar", "iraniraqwar")):
-        if any(k in flat for k in ("resultsummary", "failed", "failure", "success", "targetsummary")):
+    if any(
+        k in flat
+        for k in (
+            "koreanwar",
+            "arabisraeli",
+            "arablsraeli",
+            "israeliwar",
+            "lsraeliwar",
+            "indopakistani",
+            "lndopakistani",
+            "brushwar",
+            "iraniraq",
+            "lraniraq",
+            "warinisrael",
+            "warinsouthkorea",
+            "warinpakistan",
+            "warinindia",
+        )
+    ):
+        if any(k in flat for k in ("resultsummary", "failed", "failure", "success", "targetsummary", "victory", "defeat")):
             return "war_result"
     if "realignment" in flat and any(k in flat for k in ("resultsummary", "success", "failed", "failure", "nochange")):
         return "realign_result"
