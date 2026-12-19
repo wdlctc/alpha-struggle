@@ -1292,10 +1292,11 @@ def _read_latest_ussr_gamelog(
         target_hdr = ""
         if ar > 0:
             wanted_ar = f"ussrar{ar}"
+            wanted_ar_short = f"ssrar{ar}"  # OCR occasionally drops leading 'U' ('Turn2,SSRAR6' vs 'Turn2,USAR6')
             # Pass 1: exact (turn, ar) match with OCR digit normalization
             for text, _sc, cxy in reversed(log_tabs):
                 tl = _normalize_gamelog_digits(re.sub(r"[^a-z0-9]", "", text.lower()))
-                if wanted_ar in tl:
+                if wanted_ar in tl or wanted_ar_short in tl:
                     m_t = re.search(r"turn(\d+)", tl)
                     if m_t and int(m_t.group(1)) != turn:
                         continue
@@ -1315,8 +1316,8 @@ def _read_latest_ussr_gamelog(
                     if float(cxy[1]) >= 0.975:
                         continue
                     tl = _normalize_gamelog_digits(re.sub(r"[^a-z0-9]", "", text.lower()))
-                    if "ussr" in tl and f"turn{turn}" in tl:
-                        m_other = re.search(r"ussrar(\d+)", tl)
+                    if ("ussr" in tl or "ssrar" in tl) and f"turn{turn}" in tl:
+                        m_other = re.search(r"u?ssrar(\d+)", tl)
                         if m_other and int(m_other.group(1)) != ar:
                             continue
                         target_xy = cxy

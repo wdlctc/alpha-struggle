@@ -106,8 +106,13 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                 m_vp = re.search(r"\b(\d{1,2})\b", t_clean)
                 if m_vp:
                     v = int(m_vp.group(1))
-                    if 0 <= v <= 20:
-                        vp_val = 0 if v == 0 else (vp_sign * v if vp_sign != 0 else None)
+                    # Playdek VP=0 is ALWAYS neutral grey ("EVEN", vp_sign==0); a solid red (USSR) or
+                    # blue (US) VP box can NEVER have value 0 (reject "6"->"0" / Turn-"03" bleed misreads!).
+                    if v == 0:
+                        if vp_sign == 0:
+                            vp_val = 0
+                    elif 1 <= v <= 20 and vp_sign != 0:
+                        vp_val = vp_sign * v
             else:
                 if "ussr" in tflat and vp_sign == 0:
                     vp_sign = -1
@@ -150,7 +155,8 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
         t_x1 = _scale_center_x(0.556, w, h)
         t_crop = frame[int(0.006 * h) : int(0.052 * h), int(t_x0 * w) : int(t_x1 * w)]
         if t_crop.size > 0:
-            up_t = cv2.resize(t_crop, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+            scale_t = max(1.0, min(3.0, 120.0 / max(1, t_crop.shape[0])))
+            up_t = cv2.resize(t_crop, None, fx=scale_t, fy=scale_t, interpolation=cv2.INTER_CUBIC)
             gray_t = cv2.cvtColor(up_t, cv2.COLOR_BGR2GRAY)
             _, bw_t = cv2.threshold(gray_t, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
             pad_t = cv2.copyMakeBorder(bw_t, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
@@ -183,15 +189,16 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                 m_vp = re.search(r"\b(\d{1,2})\b", text)
                 if m_vp:
                     v = int(m_vp.group(1))
-                    if 0 <= v <= 20:
-                        vp_val = 0 if v == 0 else vp_sign * v
+                    if 1 <= v <= 20:
+                        vp_val = vp_sign * v
                         break
 
-    # Dedicated high-contrast VP-digit fallback when wide strip dropped leading '1' (e.g. bold "14" -> "4")
+    # Dedicated high-contrast VP-digit fallback when wide strip missed or dropped leading '1' (e.g. "14" -> "4")
     if vp_sign != 0 and (vp_val is None or abs(vp_val) < 10):
         vp_d_crop = frame[int(0.006 * h) : int(0.052 * h), int(vp_x0 * w) : int(vp_x1 * w)]
         if vp_d_crop.size > 0:
-            up_v = cv2.resize(vp_d_crop, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+            scale_v = max(1.0, min(3.0, 120.0 / max(1, vp_d_crop.shape[0])))
+            up_v = cv2.resize(vp_d_crop, None, fx=scale_v, fy=scale_v, interpolation=cv2.INTER_CUBIC)
             gray_v = cv2.cvtColor(up_v, cv2.COLOR_BGR2GRAY)
             _, bw_v = cv2.threshold(gray_v, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
             pad_v = cv2.copyMakeBorder(bw_v, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
@@ -210,8 +217,8 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                     m_v2 = re.search(r"(\d{1,2})", v_norm)
                     if m_v2:
                         vv2 = int(m_v2.group(1))
-                        if 0 <= vv2 <= 20 and (vp_val is None or (vv2 >= 10 and vv2 % 10 == abs(vp_val))):
-                            vp_val = 0 if vv2 == 0 else vp_sign * vv2
+                        if 1 <= vv2 <= 20 and (vp_val is None or (vv2 >= 10 and vv2 % 10 == abs(vp_val))):
+                            vp_val = vp_sign * vv2
                             break
 
     return {

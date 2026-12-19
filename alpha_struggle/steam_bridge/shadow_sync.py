@@ -700,6 +700,8 @@ class ShadowEngineBridge:
         target_loc = ts.CardLocation.HAND_US_UNKNOWN if side == "US" else ts.CardLocation.HAND_USSR_UNKNOWN
         known_loc = ts.CardLocation.HAND_US_KNOWN if side == "US" else ts.CardLocation.HAND_USSR_KNOWN
         opp_unknown = ts.CardLocation.HAND_USSR_UNKNOWN if side == "US" else ts.CardLocation.HAND_US_UNKNOWN
+        opp_known = ts.CardLocation.HAND_USSR_KNOWN if side == "US" else ts.CardLocation.HAND_US_KNOWN
+        opp_locs = (opp_unknown, opp_known)
 
         obs_set = {int(c) for c in observed_card_ids if 1 <= int(c) <= 110}
         cur_hand = set(self.get_hand_ids(side))
@@ -711,23 +713,39 @@ class ShadowEngineBridge:
         for cid in removed_from_hand:
             self.state.set_card_location(cid, ts.CardLocation.DRAW_DECK)
 
-        # Move newly observed cards into target hand (swapping from opponent unknown hand if needed)
+        # Move newly observed cards into target hand (swapping from opponent hand — BOTH unknown and
+        # known, e.g. after T3 discard reshuffle or CIA Created reveal — so opponent hand size NEVER shrinks!)
         swapped_from_opp: list[int] = []
         for cid in added_to_hand:
             prev_loc = self.state.get_card_location(cid)
-            if prev_loc == opp_unknown:
+            if prev_loc in opp_locs:
                 swapped_from_opp.append(cid)
             if prev_loc != known_loc:
                 self.state.set_card_location(cid, known_loc if mark_known else target_loc)
 
-        # If we took cards from opponent's unknown hand (e.g., Turn 1 initial deal before syncing opponent),
-        # replenish opponent's unknown hand count from draw deck so hand counts remain legal.
+        # If we took cards from opponent's hand, replenish opponent's unknown hand count from DRAW_DECK
+        # (preferring non-scoring cards first, falling back to DISCARD_PILE if DRAW_DECK is exhausted)
+        # so opponent's hand count never shrinks and causes ts_engine to skip opponent ARs.
         if swapped_from_opp:
+            scoring_ids = {k for k, v in CARDS_BY_ID.items() if int(v.get("ops", -1)) == 0}
             deck_candidates = [
                 c
                 for c in range(1, 111)
-                if self.state.get_card_location(c) == ts.CardLocation.DRAW_DECK and c not in obs_set
+                if c != 6
+                and c not in obs_set
+                and self.state.get_card_location(c) == ts.CardLocation.DRAW_DECK
             ]
+            deck_candidates.sort(key=lambda c: 1 if c in scoring_ids else 0)
+            if len(deck_candidates) < len(swapped_from_opp):
+                disc_candidates = [
+                    c
+                    for c in range(1, 111)
+                    if c != 6
+                    and c not in obs_set
+                    and self.state.get_card_location(c) == ts.CardLocation.DISCARD_PILE
+                ]
+                disc_candidates.sort(key=lambda c: 1 if c in scoring_ids else 0)
+                deck_candidates.extend(disc_candidates)
             for idx, _ in enumerate(swapped_from_opp):
                 if idx < len(deck_candidates):
                     self.state.set_card_location(deck_candidates[idx], opp_unknown)
@@ -827,7 +845,8 @@ class ShadowEngineBridge:
         if cid in self.get_hand_ids(opp_side):
             if not force_from_opp:
                 return {"ok": False, "card_id": cid, "error": f"card_in_{opp_side.lower()}_hand"}
-            # Replace the stale phantom card in opp_side's hand with an era-legal non-scoring card from DRAW_DECK
+            # Replace the stale phantom card in opp_side's hand with an era-legal non-scoring card
+            # from DRAW_DECK (falling back to DISCARD_PILE if DRAW_DECK is temporarily empty)
             opp_repl = next(
                 (
                     k
@@ -839,6 +858,18 @@ class ShadowEngineBridge:
                 ),
                 None,
             )
+            if opp_repl is None:
+                opp_repl = next(
+                    (
+                        k
+                        for k in sorted(CARDS_BY_ID.keys())
+                        if k != 6
+                        and k != cid
+                        and k not in scoring_ids
+                        and self.state.get_card_location(k) == ts.CardLocation.DISCARD_PILE
+                    ),
+                    None,
+                )
             if opp_repl is not None:
                 self.state.set_card_location(opp_repl, opp_target_loc)
             pulled_from_opp = True

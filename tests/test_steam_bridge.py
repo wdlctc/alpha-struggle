@@ -2731,6 +2731,154 @@ def test_read_board_countries_2048x1280_and_preserves_7_when_ocr_misreads_1(monk
     assert board[43] == (3, 7), f"Expected preserved (3, 7), got {board[43]}"
 
 
+def test_sync_observed_hand_replenishes_opp_known_cards():
+    """After a Turn 3 discard reshuffle (or CIA Created reveal), ts_engine can place USSR's shadow hand
+    in HAND_USSR_KNOWN. Syncing US's observed hand must replenish USSR for cards stolen from BOTH
+    HAND_USSR_UNKNOWN and HAND_USSR_KNOWN so USSR never shrinks from 8 -> 4 cards and skips AR4-AR6."""
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge, _get_ts
+
+    ts = _get_ts()
+    b = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    b.model = None
+    b.device = "cpu"
+    b.obs_features = None
+    b.mcts_sims = 0
+    b._searcher = None
+    b.autosave_path = None
+    b._space_attempts_by_turn = {}
+    b.synced_turns = {"US": 0, "USSR": 0}
+    b._pre_select_card_snapshot = None
+    b._pre_select_card_id = None
+    b.model_update = 0
+    b.model_label = "test"
+    b.checkpoint_path = None
+    b.backend_kind = "test"
+    b.use_mcts = False
+    b.macro_influence = False
+    b.reset()
+
+    b.import_board_state(
+        {
+            "turn": 2,
+            "ar": 6,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "us_hand": [33, 34],
+            "discard_pile": [1, 5, 8, 9, 12, 17, 20, 23, 24, 28, 31, 35],
+            "removed_pile": [4, 7, 11, 13, 14, 15, 21, 22, 26, 36],
+            "vp": -4,
+            "defcon": 4,
+            "china_card_holder": "US",
+            "china_card_playable": True,
+        }
+    )
+    # Finish T2 AR6 US play (#34 Nuclear Test Ban for 4 Ops Influence) -> Turn 3 deal
+    b.commit_action(33)
+    b.commit_action(112)
+    for _ in range(4):
+        b.commit_action(b.legal_actions()[0]["flat_action_id"])
+    if b.waiting_for_die_roll():
+        b.commit_die_roll(1)
+
+    ussr_before = b.get_hand_ids("USSR")
+    assert len(ussr_before) == 8
+    # Confirm ts_engine put dealt T3 USSR cards in HAND_USSR_KNOWN and overlap 4 of them in US's observed hand
+    overlap = ussr_before[:4]
+    us_non_overlap = [c for c in b.get_hand_ids("US") if c not in overlap][:4]
+    res = b.sync_observed_hand("US", overlap + us_non_overlap)
+
+    assert len(res["swapped_from_opp"]) == 4
+    assert len(b.get_hand_ids("US")) == 8
+    assert len(b.get_hand_ids("USSR")) == 8
+    assert set(b.get_hand_ids("US")).isdisjoint(set(b.get_hand_ids("USSR")))
+
+
+def test_read_top_hud_rejects_zero_vp_on_colored_box(monkeypatch):
+    """A solid red (USSR) or blue (US) VP box can never be VP=0 (Playdek VP=0 is neutral grey EVEN).
+    Misreading '6' as '0' on a solid red box at 2048x1280 must NOT emit vp=0."""
+    from alpha_struggle.steam_bridge import playdek_ui as pui
+
+    # Synthetic 2048x1280 frame with a solid red USSR VP box
+    frame = np.full((1280, 2048, 3), (40, 40, 40), dtype=np.uint8)
+    vp_x0 = pui._scale_center_x(0.422, 2048, 1280)
+    vp_x1 = pui._scale_center_x(0.483, 2048, 1280)
+    frame[int(0.005 * 1280) : int(0.075 * 1280), int(vp_x0 * 2048) : int(vp_x1 * 2048)] = (30, 30, 190)  # solid red
+
+    class _FakePerceptor:
+        def _get_ocr(self):
+            # Fallback crop reads "6" cleanly
+            return lambda _img: ([([[0, 0], [10, 0], [10, 10], [0, 10]], "6", 0.99)], None)
+
+    monkeypatch.setattr(pui, "detect_defcon_from_top_bar", lambda _f: 3)
+    # Wide strip misreads "6" as "0" on left half
+    monkeypatch.setattr(
+        pui,
+        "ocr_roi",
+        lambda _p, _f, _roi: [("0", 0.9, (vp_x0 + 0.01, 0.025)), ("03", 0.95, (0.52, 0.025))],
+    )
+    hud = pui.read_top_hud(_FakePerceptor(), frame)
+    assert hud["vp"] == -6
+    assert hud["turn"] == 3
+
+    # Even if fallback also returns "0" on a solid red box, vp must be None (never 0!)
+    class _FakePerceptorZero:
+        def _get_ocr(self):
+            return lambda _img: ([([[0, 0], [10, 0], [10, 10], [0, 10]], "0", 0.99)], None)
+
+    hud_zero_err = pui.read_top_hud(_FakePerceptorZero(), frame)
+    assert hud_zero_err["vp"] is None
+
+    # Neutral grey box with "0" legitimately returns vp == 0
+    frame_even = np.full((1280, 2048, 3), (95, 95, 95), dtype=np.uint8)
+    hud_even = pui.read_top_hud(_FakePerceptorZero(), frame_even)
+    assert hud_even["vp"] == 0
+
+
+def test_gamelog_tab_matches_ssrar_dropped_leading_u(monkeypatch):
+    """Bottom Game Log bar OCR like 'Turn2,SSRAR6' (dropped leading 'U') must match T2 USSR AR6
+    without colliding with 'Turn2,USAR6'."""
+    import scripts.play_vs_steam_ai as pvs
+
+    clicked: list[tuple[float, float]] = []
+    frame = np.zeros((1280, 2048, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _url: frame)
+    monkeypatch.setattr(pvs, "_ensure_gamelog_popups_closed", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(pvs, "_find_opened_gamelog_popup_xspan", lambda _f, cx: (cx - 0.09, cx + 0.09))
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        pvs,
+        "_req",
+        lambda url, body=None, method="POST": (
+            clicked.append((float(body["nx"]), float(body["ny"]))) if isinstance(body, dict) and "nx" in body else None
+        )
+        or {"ok": True},
+    )
+
+    def _fake_ocr_roi(_p, _f, roi):
+        if roi[1] >= 0.90:
+            return [
+                ("Turn2,USAR5", 0.9, (0.405, 0.956)),
+                ("Turn2,SSRAR6", 0.9, (0.609, 0.956)),
+                ("Turn2,USAR6", 0.9, (0.799, 0.956)),
+                ("FiveYearPlan", 0.9, (0.598, 0.985)),
+            ]
+        # Opened Game Log popup lines
+        return [
+            ("Turn2,USSRAR6", 0.95, (0.60, 0.74)),
+            ("FiveYearPlan", 0.95, (0.60, 0.78)),
+            ("PlaceInfluence(3Ops):", 0.95, (0.60, 0.82)),
+        ]
+
+    monkeypatch.setattr(pvs, "ocr_roi", _fake_ocr_roi)
+    lines = pvs._read_latest_ussr_gamelog("http://fake", None, frame, turn=2, ar=6)
+    assert lines is not None
+    assert any("FiveYearPlan" in ln for ln in lines)
+    # Must have clicked the Turn2,SSRAR6 tab (~0.609), NOT Turn2,USAR6 (~0.799)!
+    assert clicked and abs(clicked[0][0] - 0.609) < 0.02
+
+
+
 
 
 
