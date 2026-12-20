@@ -3568,6 +3568,19 @@ def test_gamelog_stayed_dark_fallback_clicks_top_header_before_bottom_tab(monkey
     assert close_clicks[0][0] >= 0.795  # Avoided floating card dock [0.70..0.785]!
 
 
+def test_parse_trap_escape_outcome_trusts_banner_text_over_false_pip():
+    """Explicit Quagmire/Bear Trap result text ('Cancelled'/'Escaped' vs 'Failed'/'Remains')
+    must override false Coup-ROI OpenCV pip counts (e.g. pip_die=5 on an escaped banner)."""
+    import scripts.play_vs_steam_ai as pvs
+
+    assert pvs._parse_trap_escape_outcome(["Quagmire*", "Quagmire is no longer in play."], pip_die=5) == 2
+    assert pvs._parse_trap_escape_outcome(["Quagmire*", "Trap Broken! Escaped"], pip_die=6) == 2
+    assert pvs._parse_trap_escape_outcome(["Quagmire*", "Failed! Remains trapped"], pip_die=2) == 5
+    assert pvs._parse_trap_escape_outcome(["Die Roll: 3"], pip_die=5) == 3
+    assert pvs._parse_trap_escape_outcome(["Banner"], pip_die=4) == 4
+
+
+
 
 
 

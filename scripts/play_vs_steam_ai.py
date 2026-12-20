@@ -2876,6 +2876,25 @@ def _load_countries_profile(hud_url: str, profile_path: str | None = None) -> di
     raise FileNotFoundError("No calibrated steam_layout_*.json profile found")
 
 
+def _parse_trap_escape_outcome(trap_lines: list[str], pip_die: int | None) -> int | None:
+    """Resolve binary Quagmire / Bear Trap escape die (1-4 = escaped, 5-6 = still trapped).
+
+    Explicit Playdek banner text overrides OpenCV pip counts (since the trap banner layout differs
+    from Coup's die ROI and false pip counts like 5 on an 'Escaped' banner leave stale QUAGMIRE_ACTIVE).
+    """
+    trap_flat = re.sub(r"[^a-z]", "", " ".join(trap_lines).lower())
+    has_escaped = any(k in trap_flat for k in ("escape", "cancel", "broken", "success", "ended", "nolongerinplay", "cleared"))
+    has_trapped = any(k in trap_flat for k in ("remain", "stilltrapped", "failed", "failure", "unsuccessful", "continues"))
+    if has_escaped and not has_trapped:
+        return 2
+    if has_trapped and not has_escaped:
+        return 5
+    parsed = parse_die_rolls_from_text(trap_lines, needs_two_dice=False)
+    if parsed.roller_die is not None:
+        return int(parsed.roller_die)
+    return int(pip_die) if pip_die is not None else None
+
+
 def _align_live_board_in_place(
     hud_url: str,
     engine_url: str,
@@ -3253,17 +3272,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 # the result banner with a blue Continue button, read the die / escape outcome BEFORE dismissing!
                 w_cont = shadow.get("waiting_for_die")
                 if w_cont and w_cont.get("roll_type") == "TRAP_ESCAPE" and w_cont.get("actor") == "US":
-                    trap_pip = count_playdek_die_pips(frame)
-                    if trap_pip is None:
-                        trap_lines = [t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.16, 0.24, 0.84, 0.72])]
-                        trap_flat = re.sub(r"[^a-z]", "", " ".join(trap_lines))
-                        parsed_tr = parse_die_rolls_from_text(trap_lines, needs_two_dice=False)
-                        if parsed_tr.roller_die is not None:
-                            trap_pip = int(parsed_tr.roller_die)
-                        elif any(k in trap_flat for k in ("remain", "stilltrapped", "failed", "failure", "unsuccessful")):
-                            trap_pip = 5
-                        elif any(k in trap_flat for k in ("escape", "cancel", "broken", "success", "ended")):
-                            trap_pip = 2
+                    # Trap escape (Quagmire / Bear Trap) is purely binary (1-4 escaped, 5-6 still trapped):
+                    # check Playdek's explicit result banner text FIRST so a false Coup-ROI pip count (e.g. 5 on
+                    # a banner announcing 'Quagmire Cancelled' / 'Escaped') can NEVER leave stale QUAGMIRE_ACTIVE!
+                    trap_lines = [t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.14, 0.20, 0.86, 0.74])]
+                    trap_pip = _parse_trap_escape_outcome(trap_lines, count_playdek_die_pips(frame))
                     if trap_pip is not None:
                         rec_tr = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(trap_pip), "opp_die": 0})["record"]
                         print(f"[vs_ai] US Trap Escape Banner die={trap_pip} -> {rec_tr['action_name']} (VP={rec_tr['vp']}, DEFCON={rec_tr['defcon']})", flush=True)
@@ -5043,6 +5056,21 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     )
                     sh_u = _req(f"{engine_url}/summary")
                     _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, sh_u, ev_cid_hint=94)
+                    waits = 0
+                    continue
+                elif (
+                    "QUAGMIRE_ACTIVE" in (shadow.get("active_effects") or [])
+                    and any(k in top_flat for k in ("playyouraction", "playyouract", "selectacardtoheadline"))
+                    and waits >= 2
+                ):
+                    print(
+                        f"[vs_ai] Steam is on normal '{top_txt}' with NO Quagmire modal -> clearing stale QUAGMIRE_ACTIVE in shadow!",
+                        flush=True,
+                    )
+                    _req(
+                        f"{engine_url}/sync_active_effects",
+                        {"active_card_ids": [], "clear_missing": False, "clear_flags": ["QUAGMIRE_ACTIVE"]},
+                    )
                     waits = 0
                     continue
                 else:
