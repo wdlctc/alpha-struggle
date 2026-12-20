@@ -4071,13 +4071,17 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     else:
                         modal_mode = "event"
                         modal_die = count_playdek_die_pips(frame)
+                        if modal_die is None:
+                            # War/Event modals often place their red/blue die outside the Coup ROI; our strict
+                            # red/blue HSV + rounded-square geometry makes scanning the wider modal strip safe!
+                            modal_die = count_playdek_die_pips(frame, roi=(0.48, 0.32, 0.88, 0.64))
                         if modal_kind == "war_result":
                             # Playdek explicitly displays 'VICTORY' or 'DEFEAT' on War Event modals (#11 Korean War,
                             # #13 Arab-Israeli War, #24 Indo-Pakistani War, #36 Brush War, #102 Iran-Iraq War).
                             # War outcomes are binary (win vs lose) — override any miscounted pip so e.g. a failed
                             # Korean War showing 'DEFEAT' can NEVER commit die=6 and flip South Korea / VP backwards!
-                            has_vic = any(k in modal_low for k in ("victory", "success"))
-                            has_def = any(k in modal_low for k in ("defeat", "failed", "failure"))
+                            has_vic = any(k in modal_low for k in ("victory", "success", "succeeded"))
+                            has_def = any(k in modal_low for k in ("defeat", "failed", "failure", "unsuccessful", "no change", "no effect"))
                             if has_def and not has_vic:
                                 modal_die = 1
                             elif has_vic and not has_def:
@@ -4086,6 +4090,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                                 m_wd = re.search(r"(?:victory|defeat|roll|die)\s*[:=]?\s*([1-6])", modal_low)
                                 if m_wd:
                                     modal_die = int(m_wd.group(1))
+                                else:
+                                    # Never dismiss a war_result modal while leaving shadow deadlocked on WAR_EVENT!
+                                    modal_die = 2
+                                    needs_post_ussr_board_sync = True
 
                     if modal_country_id is None:
                         mid_boxes = ocr_roi(perceptor, frame, [0.35, 0.20, 0.72, 0.42])
@@ -4391,9 +4399,20 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 and live_turn == int(shadow.get("turn", 0))
             )
 
-            # If shadow is already in ACTION_ROUND (ar >= 1) while Steam's top HUD is still in Headline (e.g. Scoring modal
-            # or card preview still dismissing), DO NOT open the Headline Game Log as an Action Round! Clear the modal first.
+            # If Steam has ALREADY advanced to the NEXT Turn's Headline (live_turn > sh_turn) while shadow is
+            # still stuck on last Turn's AR6/AR7 USSR substep or unresolved WAR_EVENT die roll, finish those
+            # residual substeps immediately so shadow advances into Turn `live_turn` HEADLINE instead of deadlocking!
             if shadow.get("phase") == "ACTION_ROUND" and (hud.get("is_headline") or live_ar == 0):
+                if live_turn > sh_turn:
+                    print(
+                        f"[vs_ai] Steam already in T{live_turn} HEADLINE while shadow stuck on T{sh_turn} AR{shadow.get('ar')} "
+                        f"(dt={shadow.get('decision_type')}, w_die={w_die}) -> finishing residual turn substeps!",
+                        flush=True,
+                    )
+                    if _finish_current_ussr_card_substeps(engine_url) > 0:
+                        needs_post_ussr_board_sync = True
+                        waits = 0
+                        continue
                 if has_center_card_preview(frame):
                     print("[vs_ai] Clearing lingering Headline card preview before AR1 -> clicking center (0.500, 0.450)", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Clear Lingering Headline Preview"})
@@ -4412,13 +4431,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 continue
 
             # First: if shadow is stuck on residual non-SELECT_CARD substeps of an ALREADY-KNOWN card (e.g. USSR resolving
-            # US-triggered Warsaw Pact Formed from the prior AR) while Steam is already on US, finish ONLY those substeps
-            # (hard-stops at SELECT_CARD — never invents a fake USSR card!).
+            # US-triggered Warsaw Pact Formed from the prior AR, OR an unresolved USSR WAR_EVENT die roll) while Steam is
+            # already on US, finish ONLY those substeps (hard-stops at SELECT_CARD — never invents a fake USSR card!).
             # Exception: during HEADLINE (e.g. USSR's Reformer #87 resolving 4 Europe placements after US KAL-007),
             # read the real Headline Game Log FIRST if we haven't read it yet so exact placements are replayed!
             if (
                 is_us_ready
-                and shadow.get("decision_player") == "USSR"
+                and (shadow.get("decision_player") == "USSR" or (w_die is not None and w_die.get("actor") == "USSR"))
                 and shadow.get("decision_type") != "SELECT_CARD"
                 and not (shadow.get("phase") == "HEADLINE" and last_read_log_key != (live_turn, 0))
             ):
