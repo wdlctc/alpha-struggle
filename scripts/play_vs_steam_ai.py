@@ -3173,6 +3173,31 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     waits = 0
                     time.sleep(0.45)
                     continue
+            # Blockade (#10) with ZERO 3+ Op cards in US hand: Playdek still shows
+            # "You May Discard a Card from Your Hand" with a blue "Do Not Discard" button at (0.932, 0.727),
+            # whereas ts_engine already auto-resolved Blockade's event and advanced to SELECT_OP_MODE!
+            dnd_hit = next(
+                (
+                    (t, cxy)
+                    for t, _, cxy in cont_items
+                    if float(cxy[0]) >= 0.85
+                    and any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("donotdiscar", "nodiscard"))
+                ),
+                None,
+            )
+            if (
+                dnd_hit is not None
+                and shadow["decision_player"] == "US"
+                and shadow["decision_type"] != "SELECT_CARD"
+            ):
+                print(
+                    f"[vs_ai] Auto-clicking '{dnd_hit[0]}' (shadow already past discard at {shadow['decision_type']}) -> {dnd_hit[1]}",
+                    flush=True,
+                )
+                _req(f"{hud_url}/api/click_norm", {"nx": dnd_hit[1][0], "ny": dnd_hit[1][1], "label": "Do Not Discard"})
+                waits = 0
+                time.sleep(0.75)
+                continue
             # Also handle optional right-edge blue banners ("Done / Decline / Skip / Pass / End Turn")
             # Restrict x >= 0.87 so we never accidentally click Game Log tooltip text on the left side of this ROI!
             opt_hit = next(
