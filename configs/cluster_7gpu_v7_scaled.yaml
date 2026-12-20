@@ -48,8 +48,8 @@ model:
 ppo:
   clip_eps: 0.2
   ppo_epochs: 2
-  minibatch_size: 2048
-  grad_accum_steps: 1
+  minibatch_size: 1024
+  grad_accum_steps: 2
   target_kl: 0.03
   value_loss_coef: 0.5
   hl_value_loss_coef: 0.25
