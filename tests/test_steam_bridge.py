@@ -3753,6 +3753,41 @@ def test_read_board_countries_rejects_plus10_leading_one_border_bleed(monkeypatc
     assert board[63] == (3, 0)
 
 
+def test_count_playdek_die_pips_rejects_yellow_map_and_reads_blue_red_dice():
+    """count_playdek_die_pips must strictly filter red/blue die hue + rounded-square geometry so
+    yellow Asia map tiles (India/Burma/Thailand behind a Quagmire banner) return None, while real
+    US blue and USSR red dice return exact 1..6 pip counts."""
+    from alpha_struggle.steam_bridge.playdek_ui import _scale_center_x, count_playdek_die_pips
+
+    h, w = 1280, 2048
+    rx0 = int(_scale_center_x(0.730, w, h) * w)
+    rx1 = int(_scale_center_x(0.810, w, h) * w)
+    y0, y1 = int(0.428 * h), int(0.530 * h)
+
+    # 1. Yellow Asia landmass with 5 dark country-number holes -> MUST return None!
+    f_yellow = np.full((h, w, 3), (40, 40, 40), dtype=np.uint8)
+    f_yellow[y0 + 10 : y1 - 10, rx0 + 10 : rx1 - 10] = (30, 195, 220)  # bright yellow BGR
+    for k in range(5):
+        cv2.circle(f_yellow, (rx0 + 25 + k * 20, (y0 + y1) // 2), 6, (20, 20, 20), -1)
+    assert count_playdek_die_pips(f_yellow) is None
+
+    # 2. Real US blue square die with 4 white pips -> returns 4!
+    f_blue = np.full((h, w, 3), (40, 40, 40), dtype=np.uint8)
+    cx, cy = (rx0 + rx1) // 2, (y0 + y1) // 2
+    cv2.rectangle(f_blue, (cx - 42, cy - 42), (cx + 42, cy + 42), (210, 110, 25), -1)  # solid blue BGR
+    for dx, dy in ((-18, -18), (18, -18), (-18, 18), (18, 18)):
+        cv2.circle(f_blue, (cx + dx, cy + dy), 7, (245, 245, 245), -1)
+    assert count_playdek_die_pips(f_blue) == 4
+
+    # 3. Real USSR red square die with 2 white pips -> returns 2!
+    f_red = np.full((h, w, 3), (40, 40, 40), dtype=np.uint8)
+    cv2.rectangle(f_red, (cx - 42, cy - 42), (cx + 42, cy + 42), (25, 35, 210), -1)  # solid red BGR
+    for dx, dy in ((-18, -18), (18, 18)):
+        cv2.circle(f_red, (cx + dx, cy + dy), 7, (245, 245, 245), -1)
+    assert count_playdek_die_pips(f_red) == 2
+
+
+
 
 
 

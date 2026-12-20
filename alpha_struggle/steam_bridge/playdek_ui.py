@@ -450,42 +450,51 @@ def find_glowing_countries(
     return [cid for _, cid in scored]
 
 
-def _count_pips_in_die_mask(die_mask: np.ndarray, scale: float) -> int | None:
-    """Find the largest die-shaped square-ish contour in a binary HSV die mask and count its 1..6 pip holes."""
+def _count_pips_in_die_mask(die_mask: np.ndarray, scale: float) -> tuple[int, float] | None:
+    """Find the largest true die-shaped rounded square contour in a single-color (blue/red) HSV die mask
+    and count its 1..6 circular pip holes. Returns `(pip_count, die_area)` or `None`.
+
+    Strictly enforces area, squareness, convex solidity, and rectangular extent — NEVER falling back to
+    arbitrary irregular contours (like yellow Asia map tiles or UI borders) when no real die is present!
+    """
     cnts, _ = cv2.findContours(die_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not cnts:
         return None
-    min_die_area = max(120.0, 220.0 * scale)
+    min_die_area = max(140.0, 220.0 * scale)
+    max_die_area = 12000.0 * scale
     valid: list[tuple[float, np.ndarray]] = []
     for c in cnts:
         area = float(cv2.contourArea(c))
-        if area < min_die_area:
+        if area < min_die_area or area > max_die_area:
             continue
         _x, _y, cw, ch = cv2.boundingRect(c)
         if ch <= 0 or cw <= 0:
             continue
         aspect = float(cw) / float(ch)
-        if 0.62 <= aspect <= 1.60:
-            valid.append((area, c))
+        if not (0.72 <= aspect <= 1.38):
+            continue
+        extent = area / float(cw * ch)
+        hull_area = float(cv2.contourArea(cv2.convexHull(c)))
+        solidity = area / max(1.0, hull_area)
+        if extent < 0.65 or solidity < 0.80:
+            continue
+        valid.append((area, c))
     if not valid:
-        # Backward-compatible fallback for small synthetic test crops (<220px die)
-        largest = max(cnts, key=cv2.contourArea)
-        if float(cv2.contourArea(largest)) < 50.0:
-            return None
-        chosen = largest
-    else:
-        valid.sort(key=lambda item: item[0], reverse=True)
-        chosen = valid[0][1]
+        return None
+    valid.sort(key=lambda item: item[0], reverse=True)
+    die_area, chosen = valid[0]
 
     filled = np.zeros_like(die_mask)
     cv2.drawContours(filled, [chosen], -1, 255, thickness=cv2.FILLED)
     holes = cv2.bitwise_and(filled, cv2.bitwise_not(die_mask))
     min_a = max(6.0, 14.0 * scale)
-    max_a = 450.0 * scale
+    max_a = min(450.0 * scale, 0.14 * die_area)
     n_labels, _, stats, _ = cv2.connectedComponentsWithStats(holes)
     pips = [int(stats[i, cv2.CC_STAT_AREA]) for i in range(1, n_labels) if min_a <= stats[i, cv2.CC_STAT_AREA] <= max_a]
     if 1 <= len(pips) <= 6:
-        return len(pips)
+        if len(pips) >= 2 and (max(pips) / max(1.0, float(min(pips)))) > 3.8:
+            return None
+        return (len(pips), die_area)
     return None
 
 
@@ -493,7 +502,9 @@ def count_playdek_die_pips(
     frame: np.ndarray,
     roi: tuple[float, float, float, float] = (0.730, 0.428, 0.810, 0.530),
 ) -> int | None:
-    """Count dark pips (1..6) inside Playdek's red/blue die face using die-shaped HSV contour hole extraction."""
+    """Count dark pips (1..6) inside Playdek's red (USSR) or blue (US) die face using strict HSV hue +
+    rounded-square geometry so yellow/green/brown map regions (e.g. India/Burma/Thailand behind a
+    Quagmire banner) NEVER false-trigger as a die roll."""
     h, w = frame.shape[:2]
     rx0 = _scale_center_x(roi[0], w, h)
     rx1 = _scale_center_x(roi[2], w, h)
@@ -501,9 +512,15 @@ def count_playdek_die_pips(
     if crop.size == 0:
         return None
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    die_face = ((hsv[:, :, 1] > 90) & (hsv[:, :, 2] > 70)).astype(np.uint8) * 255
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    blue_mask = ((H >= 95) & (H <= 132) & (S > 90) & (V > 70)).astype(np.uint8) * 255
+    red_mask = (((H <= 14) | (H >= 164)) & (S > 90) & (V > 70)).astype(np.uint8) * 255
     scale = (w * h) / (1024.0 * 768.0)
-    return _count_pips_in_die_mask(die_face, scale)
+    cands = [r for r in (_count_pips_in_die_mask(blue_mask, scale), _count_pips_in_die_mask(red_mask, scale)) if r is not None]
+    if not cands:
+        return None
+    cands.sort(key=lambda item: item[1], reverse=True)
+    return cands[0][0]
 
 
 def find_modal_confirm_xy(frame: np.ndarray) -> tuple[float, float]:
