@@ -3787,6 +3787,29 @@ def test_count_playdek_die_pips_rejects_yellow_map_and_reads_blue_red_dice():
     assert count_playdek_die_pips(f_red) == 2
 
 
+def test_ocr_tile_digit_rechecks_fast_path_ge10_on_tighter_crop(monkeypatch):
+    """When Fast-Path rec-only returns >=10 (e.g. '13' due to a 2x Retina left beige border bar),
+    _ocr_tile_digit must NOT short-circuit; it must re-verify on the tighter horizontal crop."""
+    import scripts.import_steam_state as iss
+
+    # Synthetic 2x Retina blue controlled tile (36x38px) with white '3'-sized ink
+    tile = np.full((36, 38, 3), (195, 110, 30), dtype=np.uint8)
+    tile[6:30, 10:28] = (245, 245, 245)
+
+    class _FakeOCR:
+        def __call__(self, img, use_det=True, use_cls=False, use_rec=True):
+            if not use_det:
+                return ([("13", 0.92)], None)  # Fast path misreads border bar + '3' as '13'
+            return ([([[0, 0], [10, 0], [10, 10], [0, 10]], "3", 0.99)], None)
+
+    class _FakePerceptor:
+        def _get_ocr(self):
+            return _FakeOCR()
+
+    assert iss._ocr_tile_digit(_FakePerceptor(), tile, "US", is_controlled=True) == 3
+
+
+
 
 
 

@@ -184,8 +184,14 @@ def _ocr_tile_digit(perceptor: ScreenPerceptor, patch_bgr: np.ndarray, side: str
         return None
     if is_controlled is None:
         _pres, is_controlled = _detect_influence_tile(patch_bgr, side)
-    # Trim 1px outer frame to remove dark box divider lines (prevents "1" -> "11" OCR artifacts)
-    inner = patch_bgr[1:-1, 1:-1] if (patch_bgr.shape[0] > 4 and patch_bgr.shape[1] > 4) else patch_bgr
+    # Scale outer-frame trim proportionally (1px at 1024x640, 2px at 2048x1280 Retina) to strip dark box dividers
+    # and bright beige outer edges (prevents 2x Retina "3" -> "13" artifacts on edge tiles like South Africa!).
+    if patch_bgr.shape[0] > 6 and patch_bgr.shape[1] > 6:
+        my = max(1, patch_bgr.shape[0] // 16)
+        mx = max(1, patch_bgr.shape[1] // 16)
+        inner = patch_bgr[my:-my, mx:-mx]
+    else:
+        inner = patch_bgr
 
     # Exact byte cache for unchanged country tiles (only cache when using real RapidOCR, not unit-test mocks)
     ocr = perceptor._get_ocr()
@@ -208,6 +214,9 @@ def _ocr_tile_digit(perceptor: ScreenPerceptor, patch_bgr: np.ndarray, side: str
     bw_clean = _strip_tile_border_bars(bw_raw)
 
     # Fast Path: tight glyph rec-only FIRST (~11ms vs ~110ms for det+rec, and reads wide '9' at ~99% conf!)
+    # Only short-circuit immediately for single-digit 1..9; >=10 readings MUST pass the tighter horizontal
+    # trim re-verification below so a residual vertical border bar next to '3' never short-circuits as '13'!
+    fast_ge10: int | None = None
     ys, xs = np.where(bw_clean < 128)
     if len(xs) >= 15:
         crop_g = bw_clean[
@@ -236,16 +245,19 @@ def _ocr_tile_digit(perceptor: ScreenPerceptor, patch_bgr: np.ndarray, side: str
                     rval = int(rm.group(1))
                     # Require higher confidence for '1' on fast-path (the #1 misread of thin '7' on red tiles!)
                     min_fast_conf = 0.90 if rval == 1 else 0.65
-                    if 1 <= rval <= 15 and rsc >= min_fast_conf:
+                    if 1 <= rval <= 9 and rsc >= min_fast_conf:
                         return _store(rval)
+                    if 10 <= rval <= 15 and rsc >= min_fast_conf:
+                        fast_ge10 = rval
         except Exception:
             pass
 
-    val = _ocr_bw_digit(ocr, bw_clean)
+    val = fast_ge10 if fast_ge10 is not None else _ocr_bw_digit(ocr, bw_clean)
 
-    # Re-verify >=10 readings (which are almost always residual divider bars '1'+digit) or remaining misses on a tighter horizontal crop
+    # Re-verify >=10 readings (which are almost always residual divider/beige border bars '1'+digit) or remaining misses on a tighter proportional horizontal crop
     if (val is None or val >= 10) and inner.shape[1] > 6:
-        trim = inner[:, 2:-2]
+        tx = max(2, inner.shape[1] // 8)
+        trim = inner[:, tx:-tx]
         bw_trim = _strip_tile_border_bars(_tile_to_bw(trim, side, is_controlled))
         val_trim = _ocr_bw_digit(ocr, bw_trim)
         if val_trim is not None and (val is None or (val >= 10 and val_trim < 10)):
