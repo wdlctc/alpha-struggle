@@ -192,10 +192,11 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                         vp_val = vp_sign * min(20, v)
                         break
 
-    # Dedicated clean-scale BGR VP-digit fallback when wide strip missed or dropped either digit of a
-    # 2-digit VP (e.g. "21"->"1", "18"->"1", "14"->"4"). Dark ink on bright red/blue reads at 0.999
-    # confidence at 48px BGR height (inverted Otsu + huge upscaling breaks DBNet on bold 2-digit numbers).
-    if vp_sign != 0 and (vp_val is None or abs(vp_val) < 10):
+    # Dedicated clean-scale 48px BGR VP-digit read whenever VP != 0 (colored blue/red box).
+    # Dark ink on bright red/blue reads at 0.999 confidence at 48px BGR height, whereas inverted Otsu +
+    # wide-strip scaling frequently misreads bold 2-digit VP (e.g. "16"->"7", "12"->"7", "18"->"1", "21"->"1").
+    # Trust the 48px BGR read directly whenever it returns a valid 1..25 VP number (keeping wide-strip only as fallback).
+    if vp_sign != 0:
         vp_d_crop = frame[int(0.005 * h) : int(0.058 * h), int(vp_x0 * w) : int(vp_x1 * w)]
         if vp_d_crop.size > 0:
             scale_v = 48.0 / max(1, vp_d_crop.shape[0])
@@ -205,6 +206,7 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
             ocr_fn_v = perceptor._get_ocr()
             v_res, _ = ocr_fn_v(pad_v)
             if v_res:
+                best_vp: tuple[float, int] | None = None
                 for item in v_res:
                     v_norm = (
                         str(item[1])
@@ -217,12 +219,11 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                     m_v2 = re.search(r"(\d{1,2})", v_norm)
                     if m_v2:
                         vv2 = int(m_v2.group(1))
-                        if 1 <= vv2 <= 25 and (
-                            vp_val is None
-                            or (vv2 >= 10 and (vv2 % 10 == abs(vp_val) or vv2 // 10 == abs(vp_val)))
-                        ):
-                            vp_val = vp_sign * min(20, vv2)
-                            break
+                        sc2 = float(item[2]) if len(item) > 2 else 0.0
+                        if 1 <= vv2 <= 25 and (best_vp is None or sc2 > best_vp[0]):
+                            best_vp = (sc2, vv2)
+                if best_vp is not None:
+                    vp_val = vp_sign * min(20, best_vp[1])
 
     return {
         "vp": vp_val,

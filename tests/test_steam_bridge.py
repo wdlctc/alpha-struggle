@@ -3261,6 +3261,244 @@ def test_cia_reveal_preserve_min_size_era_filter_war_modal_and_lrag():
     assert pvs.match_country_name("irag") == 24
 
 
+def test_read_top_hud_trusts_48px_bgr_over_wide_strip_misread(monkeypatch):
+    """48px BGR VP-digit crop must override wide-strip misreads even when digits share no character
+    (e.g. wide strip reads '7' for '16' or '12', or misreads '18' for '16'), while keeping wide-strip
+    only as fallback when 48px BGR returns nothing."""
+    from alpha_struggle.steam_bridge import playdek_ui as pui
+
+    frame = np.full((1280, 2048, 3), (40, 40, 40), dtype=np.uint8)
+    vp_x0 = pui._scale_center_x(0.422, 2048, 1280)
+    vp_x1 = pui._scale_center_x(0.483, 2048, 1280)
+    frame[int(0.005 * 1280) : int(0.075 * 1280), int(vp_x0 * 2048) : int(vp_x1 * 2048)] = (195, 110, 30)  # solid blue US
+
+    monkeypatch.setattr(pui, "detect_defcon_from_top_bar", lambda _f: 3)
+    # Wide strip misreads "16" as "7" (zero digit overlap!)
+    monkeypatch.setattr(
+        pui,
+        "ocr_roi",
+        lambda _p, _f, _roi: [("7", 0.90, (vp_x0 + 0.01, 0.025)), ("04", 0.95, (0.52, 0.025))],
+    )
+
+    class _FakeP16:
+        def _get_ocr(self):
+            return lambda _img: ([([[0, 0], [10, 0], [10, 10], [0, 10]], "16", 0.999)], None)
+
+    assert pui.read_top_hud(_FakeP16(), frame)["vp"] == 16
+
+    # Wide strip reads wrong 2-digit "18", 48px BGR reads "12" cleanly -> trust 48px BGR
+    monkeypatch.setattr(
+        pui,
+        "ocr_roi",
+        lambda _p, _f, _roi: [("18", 0.85, (vp_x0 + 0.01, 0.025)), ("05", 0.95, (0.52, 0.025))],
+    )
+
+    class _FakeP12:
+        def _get_ocr(self):
+            return lambda _img: ([([[0, 0], [10, 0], [10, 10], [0, 10]], "12", 0.998)], None)
+
+    assert pui.read_top_hud(_FakeP12(), frame)["vp"] == 12
+
+    # If 48px BGR returns empty, keep wide-strip fallback
+    class _FakePEmpty:
+        def _get_ocr(self):
+            return lambda _img: ([], None)
+
+    assert pui.read_top_hud(_FakePEmpty(), frame)["vp"] == 18
+
+
+def test_ussr_gamelog_place_influence_ignores_event_country_lines(monkeypatch):
+    """When USSR plays a US-event card for PlaceInfluence (e.g. #68 John Paul II Elected Pope*),
+    automatic Event +/- lines (`USSR-2inPoland`, `US+1inPoland`) before or after `PlaceInfluence`
+    must NOT hijack the Ops placement targets (`USSR +2 in India`)."""
+    import scripts.play_vs_steam_ai as pvs
+
+    committed_countries: list[int] = []
+    stage = {"dt": "SELECT_CARD"}
+
+    def _fake_req(url, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return {
+                "phase": "ACTION_ROUND",
+                "turn": 6,
+                "ar": 3,
+                "decision_player": "USSR" if stage["dt"] != "DONE" else "US",
+                "decision_type": stage["dt"],
+                "resolving_card_id": 0,
+                "pending_op_card_id": 68,
+                "us_hand": [],
+                "active_effects": [],
+                "defcon": 2,
+                "vp": 16,
+                "waiting_for_die": None,
+                "is_terminal": False,
+            }
+        if url.endswith("/ensure_card_in_hand"):
+            return {"ok": True}
+        if url.endswith("/legal_actions"):
+            if stage["dt"] == "SELECT_CARD":
+                return {"actions": [{"flat_action_id": 1, "target_card_id": 68, "action_name": "SelectCard #68"}]}
+            if stage["dt"] == "SELECT_PLAY_MODE":
+                return {"actions": [{"flat_action_id": 2, "semantic_button": "play_mode_ops_influence", "action_name": "OPS_INFLUENCE"}]}
+            if stage["dt"] == "POINT_NODE":
+                return {
+                    "actions": [
+                        {"flat_action_id": 15, "target_country_id": 15, "action_name": "PointNode #15 (Poland)"},
+                        {"flat_action_id": 33, "target_country_id": 33, "action_name": "PointNode #33 (India)"},
+                    ]
+                }
+            return {"actions": []}
+        if url.endswith("/commit_action"):
+            fid = body["flat_action_id"]
+            if fid == 1:
+                stage["dt"] = "SELECT_PLAY_MODE"
+                return {"record": {"action_name": "SelectCard #68", "vp": 16, "defcon": 2}}
+            if fid == 2:
+                stage["dt"] = "POINT_NODE"
+                return {"record": {"action_name": "OPS_INFLUENCE", "vp": 16, "defcon": 2}}
+            committed_countries.append(fid)
+            if len(committed_countries) >= 2:
+                stage["dt"] = "DONE"
+            return {"record": {"action_name": f"PointNode #{fid}", "vp": 16, "defcon": 2}}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    jp_lines_event_first = [
+        "Turn 6,USSRAR3",
+        "John Paulll Elected Pope*",
+        "Event:JohnPaulllElected",
+        "Pope*",
+        "USSR-2inPoland[0][1]",
+        "US+1inPoland[1][1]",
+        "JohnPaulllElectedPope*is",
+        "nowinplay.",
+        "PlaceInfluence(2Ops):",
+        "USSR +2 in India[0][2]",
+    ]
+    shadow_init = _fake_req("/summary")
+    pvs._sync_ussr_from_gamelog_lines("http://fake", jp_lines_event_first, shadow_init)
+    assert committed_countries == [33, 33]  # India x2, never Poland (#15)!
+
+    # Also test OPS_FIRST ordering where Event: appears AFTER PlaceInfluence
+    committed_countries.clear()
+    stage["dt"] = "SELECT_CARD"
+    jp_lines_ops_first = [
+        "Turn 6,USSRAR3",
+        "John Paulll Elected Pope*",
+        "PlaceInfluence(2Ops):",
+        "USSR +2 in India[0][2]",
+        "Event:JohnPaulllElected",
+        "USSR-2inPoland[0][1]",
+        "US+1inPoland[1][1]",
+    ]
+    pvs._sync_ussr_from_gamelog_lines("http://fake", jp_lines_ops_first, _fake_req("/summary"))
+    assert committed_countries == [33, 33]
+
+
+def test_olympic_die_modal_replays_while_waiting_for_die(monkeypatch):
+    """When shadow is waiting on OLYMPIC_GAMES die roll after USSR SelectCard #20,
+    _sync_ussr_from_gamelog_lines must commit the exact modal die pair (e.g. 2 vs 2)."""
+    import scripts.play_vs_steam_ai as pvs
+
+    die_commits: list[tuple[int, int]] = []
+    waiting = {"val": {"kind": "OLYMPIC_GAMES", "needs_two_dice": True}}
+
+    def _fake_req(url, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return {
+                "phase": "HEADLINE",
+                "turn": 1,
+                "ar": 0,
+                "decision_player": "USSR" if waiting["val"] else "US",
+                "decision_type": "ROLL_DIE" if waiting["val"] else "SELECT_CARD",
+                "resolving_card_id": 20,
+                "pending_op_card_id": 0,
+                "us_hand": [],
+                "active_effects": [],
+                "defcon": 5,
+                "vp": 0,
+                "waiting_for_die": waiting["val"],
+                "is_terminal": False,
+            }
+        if url.endswith("/commit_die_roll"):
+            die_commits.append((int(body["roller_die"]), int(body["opp_die"])))
+            waiting["val"] = None
+            return {"record": {"action_name": "Roll OLYMPIC_GAMES: 2 vs 2", "vp": 0, "defcon": 5}}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    ok = pvs._sync_ussr_from_gamelog_lines(
+        "http://fake",
+        ["Olympic Games", "Tie"],
+        _fake_req("/summary"),
+        modal_card_id=20,
+        modal_die=2,
+        modal_opp_die=2,
+    )
+    assert ok is True
+    assert die_commits == [(2, 2)]
+
+
+def test_align_live_board_in_place_updates_and_rejects_mass_diff(monkeypatch):
+    """_align_live_board_in_place syncs valid diffs (and ignores stale exact-turn protection when
+    protect_exact=False after USSR event fallback) while rejecting suspicious mass diffs."""
+    import scripts.play_vs_steam_ai as pvs
+
+    dummy_frame = np.zeros((1280, 2048, 3), dtype=np.uint8)
+    synced_payloads: list[dict] = []
+
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: dummy_frame)
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: False)
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda _f: False)
+    monkeypatch.setattr(pvs, "_has_colored_continue_btn", lambda _f: False)
+    monkeypatch.setattr(pvs, "_sync_active_effect_icons", lambda *a, **kw: set())
+    monkeypatch.setattr(pvs, "read_china_card_and_hand_counts", lambda _p, _f: {"china_card_holder": "US", "china_card_playable": True})
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    def _fake_req(url, body=None, method="POST"):
+        if url.endswith("/sync_board_countries"):
+            synced_payloads.append(body)
+            return {"ok": True, "changed_countries": 2}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+
+    base_board = {str(i): [2, 0] for i in range(1, 16)}  # 15 populated countries
+    shadow = {"turn": 5, "ar": 4, "countries": base_board}
+
+    # Case 1: 2 countries changed (Iran removed by Muslim Revolution) with protect_exact=False -> syncs!
+    live_good = {i: (2, 0) for i in range(1, 16)}
+    live_good[1] = (0, 0)
+    live_good[2] = (0, 0)
+    monkeypatch.setattr(pvs, "read_board_countries_from_frame", lambda *a, **kw: dict(live_good))
+    ok, f_out, _ = pvs._align_live_board_in_place(
+        "http://hud",
+        "http://eng",
+        None,
+        {},
+        shadow,
+        {},
+        set(),
+        label="Post-USSR-Event T5 AR4",
+        gamelog_exact_turn=5,
+        gamelog_exact_countries={1: (2, 0)},
+        protect_exact=False,
+    )
+    assert ok is True
+    assert f_out is dummy_frame
+    assert synced_payloads[-1]["countries"]["1"] == [0, 0]
+
+    # Case 2: Popup occludes map (15 -> 4 populated) -> rejected!
+    live_occluded = {i: ((2, 0) if i <= 4 else (0, 0)) for i in range(1, 16)}
+    monkeypatch.setattr(pvs, "read_board_countries_from_frame", lambda *a, **kw: dict(live_occluded))
+    ok2, f_out2, _ = pvs._align_live_board_in_place(
+        "http://hud", "http://eng", None, {}, shadow, {}, set(), label="Pre-T6 Headline", protect_exact=False
+    )
+    assert ok2 is False
+    assert f_out2 is None
+
+
+
 
 
 

@@ -1039,7 +1039,30 @@ def _sync_ussr_from_gamelog_lines(
     if modal_country_id is not None:
         country_ops.append(modal_country_id)
     else:
-        for ln in lines:
+        ops_lines = lines
+        if mode == "influence":
+            pi_idx = next(
+                (
+                    i
+                    for i, ln in enumerate(lines)
+                    if any(k in re.sub(r"[^a-z0-9\(]", "", ln.lower()) for k in ("placeinfluence", "einfluence("))
+                ),
+                None,
+            )
+            if pi_idx is not None:
+                # Slice strictly the PlaceInfluence block (stop at any subsequent `Event:` section for OPS_FIRST cards)
+                # so automatic Event +/- lines (e.g. John Paul II `USSR-2inPoland`, `US+1inPoland`) never hijack Ops placements!
+                end_idx = next(
+                    (
+                        j
+                        for j in range(pi_idx + 1, len(lines))
+                        if re.sub(r"[^a-z0-9:]", "", lines[j].lower()).startswith("event:")
+                    ),
+                    len(lines),
+                )
+                tail_on_header = [lines[pi_idx].split(":", 1)[1]] if ":" in lines[pi_idx] else []
+                ops_lines = tail_on_header + lines[pi_idx + 1 : end_idx]
+        for ln in ops_lines:
             m = re.search(r"(?:ussr|us)\s*([+\-])\s*(\d+)\s*in\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*\[|$)", ln, re.IGNORECASE)
             if m:
                 sign = m.group(1)
@@ -2828,6 +2851,88 @@ def _load_countries_profile(hud_url: str, profile_path: str | None = None) -> di
     raise FileNotFoundError("No calibrated steam_layout_*.json profile found")
 
 
+def _align_live_board_in_place(
+    hud_url: str,
+    engine_url: str,
+    perceptor: ScreenPerceptor,
+    countries: dict[str, list[float]],
+    shadow: dict[str, Any],
+    effect_icon_cache: dict[str, int | None],
+    last_effect_sigs: set[str],
+    label: str,
+    gamelog_exact_turn: int = 0,
+    gamelog_exact_countries: dict[int, tuple[int, int]] | None = None,
+    protect_exact: bool = True,
+) -> tuple[bool, Any | None, set[str]]:
+    """Safely read unobstructed 84-country live board + China Card and align shadow engine in place.
+    Returns `(synced_ok, captured_frame_or_None, updated_effect_sigs)`.
+    """
+    try:
+        _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": f"Clear Tooltip For {label} Board Sync"})
+        time.sleep(0.18)
+        f_sync = _capture_raw(hud_url)
+        if (
+            f_sync is None
+            or has_center_card_preview(f_sync)
+            or has_modal_confirm_circle(f_sync)
+            or _has_colored_continue_btn(f_sync)
+        ):
+            return False, None, last_effect_sigs
+        existing_board = {
+            int(k): (int(v[0]), int(v[1]))
+            for k, v in (shadow.get("countries") or {}).items()
+            if isinstance(v, (list, tuple)) and len(v) == 2
+        }
+        live_board = read_board_countries_from_frame(perceptor, f_sync, countries, existing_board=existing_board or None)
+        # Protect countries whose exact `[us][ussr]` was just confirmed by Playdek's Game Log this turn
+        # (e.g. `USSR+4inNorthKorea[3][7]`) so fuzzy 10x12px tile OCR never downgrades `3/7` -> `3/6`!
+        if protect_exact and gamelog_exact_turn == int(shadow.get("turn", 0)) and gamelog_exact_countries:
+            for cid_g, pair_g in gamelog_exact_countries.items():
+                if existing_board.get(cid_g) == pair_g and live_board.get(cid_g) != pair_g:
+                    live_board[cid_g] = pair_g
+        pop_cnt = sum(1 for u, r in live_board.values() if u or r)
+        # Compare ONLY over countries actually scanned in `live_board` (centered single-frame scan omits
+        # ~5 clipped Nordics/South America edge countries; comparing against all 84 falsely rejects valid
+        # alignments whenever >=4 edge countries hold influence!).
+        prev_pop = sum(1 for cid_c in live_board if any(existing_board.get(cid_c, (0, 0))))
+        changed_est = sum(
+            1
+            for cid_c, pair_c in live_board.items()
+            if existing_board.get(cid_c, (0, 0)) != pair_c
+        )
+        is_board_recovery = prev_pop < 25 and pop_cnt >= prev_pop + 10
+        if prev_pop >= 12 and not is_board_recovery and (pop_cnt < prev_pop - 3 or changed_est >= 10):
+            print(
+                f"[vs_ai] {label} board alignment rejected suspicious mass diff "
+                f"(changed={changed_est}, pop={prev_pop}->{pop_cnt}) — skipping to protect shadow board!",
+                flush=True,
+            )
+            return False, None, last_effect_sigs
+        if pop_cnt < 8:
+            return False, None, last_effect_sigs
+        cc_live = read_china_card_and_hand_counts(perceptor, f_sync)
+        sync_res = _req(
+            f"{engine_url}/sync_board_countries",
+            {
+                "countries": {str(cid): [u, r] for cid, (u, r) in live_board.items()},
+                "china_card_holder": cc_live["china_card_holder"],
+                "china_card_playable": cc_live["china_card_playable"],
+            },
+        )
+        if sync_res.get("changed_countries", 0):
+            print(
+                f"[vs_ai] {label} board alignment: updated {sync_res['changed_countries']} countries (pop={pop_cnt}, China={cc_live['china_card_holder']})",
+                flush=True,
+            )
+        new_sigs = _sync_active_effect_icons(
+            hud_url, engine_url, perceptor, f_sync, effect_icon_cache, last_effect_sigs, shadow=shadow
+        )
+        return True, f_sync, new_sigs
+    except Exception as exc:
+        print(f"[vs_ai] {label} board alignment skipped ({exc})", flush=True)
+        return False, None, last_effect_sigs
+
+
 def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile_path: str | None = None) -> bool:
     perceptor = ScreenPerceptor()
     _req(f"{hud_url}/api/dry_run", {"dry_run": False})
@@ -2847,6 +2952,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
     last_hud_key: tuple[int, int, str] = (-1, -1, "")
     last_read_log_key: tuple[int, int] | None = None
     last_board_sync_key: tuple[int, int] | None = None
+    needs_post_ussr_board_sync: bool = False
     gamelog_exact_countries: dict[int, tuple[int, int]] = {}
     gamelog_exact_turn: int = 0
     last_tehran_sync_key: tuple[int, int] | None = None
@@ -3834,6 +3940,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 is_dup_modal_card = (
                     not is_pending_event_first_ops
                     and not is_multi_realign_step
+                    and shadow.get("waiting_for_die") is None
                     and modal_card_id is not None
                     and any(
                         rec.get("side") == "USSR" and f"SelectCard #{modal_card_id}" in str(rec.get("action_name", ""))
@@ -4084,6 +4191,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 and not (shadow.get("phase") == "HEADLINE" and last_read_log_key != (live_turn, 0))
             ):
                 if _finish_current_ussr_card_substeps(engine_url) > 0:
+                    needs_post_ussr_board_sync = True
                     waits = 0
                     continue
 
@@ -4114,7 +4222,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             if last_read_log_key == cur_log_key:
                 if shadow.get("decision_type") != "SELECT_CARD":
                     print(f"[vs_ai] Already read Game Log for T{cur_log_key[0]} AR{cur_log_key[1]} -> finishing residual non-card USSR substeps", flush=True)
-                    _finish_current_ussr_card_substeps(engine_url)
+                    if _finish_current_ussr_card_substeps(engine_url) > 0:
+                        needs_post_ussr_board_sync = True
                     waits = 0
                     continue
                 # Already tried this (turn, ar) and still on SELECT_CARD -> fall through to live re-import cleanly if US is ready
@@ -4342,9 +4451,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             time.sleep(0.75)
             continue
 
-        # 5. US Turn -> continuously align live 84-country board + China Card before EVERY US Action Round decision!
+        # 5. US Turn -> continuously align live 84-country board + China Card before EVERY US Action Round decision,
+        # AND immediately after any guessed USSR interactive-event fallback (e.g. Suez Crisis / Muslim Revolution /
+        # Warsaw Pact / South African Unrest) so shadow board stays exact before the very next US decision!
         ar_board_key = (int(shadow["turn"]), int(shadow["ar"]))
-        if (
+        is_pre_ar_sync = (
             shadow.get("phase") == "ACTION_ROUND"
             and shadow.get("decision_type") == "SELECT_CARD"
             and int(shadow.get("resolving_card_id", 0)) == 0
@@ -4354,68 +4465,35 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             )
             and not has_center_card_preview(frame)
             and last_board_sync_key != ar_board_key
-        ):
-            try:
-                _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": "Clear Tooltip For AR Board Sync"})
-                time.sleep(0.18)
-                f_sync = _capture_raw(hud_url)
-                if (
-                    f_sync is not None
-                    and not has_center_card_preview(f_sync)
-                    and not has_modal_confirm_circle(f_sync)
-                    and not _has_colored_continue_btn(f_sync)
-                ):
-                    existing_board = {
-                        int(k): (int(v[0]), int(v[1]))
-                        for k, v in (shadow.get("countries") or {}).items()
-                        if isinstance(v, (list, tuple)) and len(v) == 2
-                    }
-                    live_board = read_board_countries_from_frame(perceptor, f_sync, countries, existing_board=existing_board or None)
-                    # Protect countries whose exact `[us][ussr]` was just confirmed by Playdek's Game Log this turn
-                    # (e.g. `USSR+4inNorthKorea[3][7]`) so fuzzy 10x12px tile OCR never downgrades `3/7` -> `3/6`!
-                    if gamelog_exact_turn == int(shadow.get("turn", 0)) and gamelog_exact_countries:
-                        for cid_g, pair_g in gamelog_exact_countries.items():
-                            if existing_board.get(cid_g) == pair_g and live_board.get(cid_g) != pair_g:
-                                live_board[cid_g] = pair_g
-                    pop_cnt = sum(1 for u, r in live_board.values() if u or r)
-                    # Compare ONLY over countries actually scanned in `live_board` (centered single-frame scan omits
-                    # ~5 clipped Nordics/South America edge countries; comparing against all 84 falsely rejects valid
-                    # alignments whenever >=4 edge countries hold influence!).
-                    prev_pop = sum(1 for cid_c in live_board if any(existing_board.get(cid_c, (0, 0))))
-                    changed_est = sum(
-                        1
-                        for cid_c, pair_c in live_board.items()
-                        if existing_board.get(cid_c, (0, 0)) != pair_c
-                    )
-                    is_board_recovery = prev_pop < 25 and pop_cnt >= prev_pop + 10
-                    if prev_pop >= 12 and not is_board_recovery and (pop_cnt < prev_pop - 3 or changed_est >= 10):
-                        print(
-                            f"[vs_ai] Pre-AR{ar_board_key[1]} board alignment rejected suspicious mass diff "
-                            f"(changed={changed_est}, pop={prev_pop}->{pop_cnt}) — skipping to protect shadow board!",
-                            flush=True,
-                        )
-                    elif pop_cnt >= 8:
-                        cc_live = read_china_card_and_hand_counts(perceptor, f_sync)
-                        sync_res = _req(
-                            f"{engine_url}/sync_board_countries",
-                            {
-                                "countries": {str(cid): [u, r] for cid, (u, r) in live_board.items()},
-                                "china_card_holder": cc_live["china_card_holder"],
-                                "china_card_playable": cc_live["china_card_playable"],
-                            },
-                        )
-                        last_board_sync_key = ar_board_key
-                        if sync_res.get("changed_countries", 0):
-                            print(
-                                f"[vs_ai] Pre-AR{ar_board_key[1]} board alignment: updated {sync_res['changed_countries']} countries (pop={pop_cnt}, China={cc_live['china_card_holder']})",
-                                flush=True,
-                            )
-                        last_effect_sigs = _sync_active_effect_icons(
-                            hud_url, engine_url, perceptor, f_sync, effect_icon_cache, last_effect_sigs, shadow=shadow
-                        )
-                        frame = f_sync
-            except Exception as exc:
-                print(f"[vs_ai] Pre-AR board alignment skipped ({exc})", flush=True)
+        )
+        is_post_ussr_sync = (
+            needs_post_ussr_board_sync
+            and shadow.get("decision_type") in ("SELECT_CARD", "SELECT_OP_MODE", "SELECT_PLAY_MODE", "POINT_NODE", "CHOOSE_BRANCH")
+            and not has_center_card_preview(frame)
+            and not has_modal_confirm_circle(frame)
+            and not _has_colored_continue_btn(frame)
+        )
+        if is_pre_ar_sync or is_post_ussr_sync:
+            sync_label = f"Pre-AR{ar_board_key[1]}" if is_pre_ar_sync else f"Post-USSR-Event T{ar_board_key[0]} AR{ar_board_key[1]}"
+            ok_b, f_sync, last_effect_sigs = _align_live_board_in_place(
+                hud_url,
+                engine_url,
+                perceptor,
+                countries,
+                shadow,
+                effect_icon_cache,
+                last_effect_sigs,
+                label=sync_label,
+                gamelog_exact_turn=gamelog_exact_turn,
+                gamelog_exact_countries=gamelog_exact_countries,
+                protect_exact=not is_post_ussr_sync,
+            )
+            if ok_b:
+                if is_pre_ar_sync:
+                    last_board_sync_key = ar_board_key
+                needs_post_ussr_board_sync = False
+                if f_sync is not None:
+                    frame = f_sync
 
         # Grain Sales to Soviets (#67): sync Steam's REAL randomly drawn USSR hand card into shadow's
         # `pending_op_card` BEFORE querying AlphaStruggle so the model evaluates the REAL stolen card and
@@ -4569,9 +4647,32 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             if len(dealt_ids) >= 6:
                 _req(f"{engine_url}/sync_observed_hand", {"side": "US", "card_ids": dealt_ids})
                 print(f"[vs_ai] Auto-synced T{turn} US hand ({len(dealt_ids)} cards): {[c['name'] for c in clean_cards if c['card_id'] != 6]}", flush=True)
-                last_effect_sigs = _sync_active_effect_icons(
-                    hud_url, engine_url, perceptor, frame, effect_icon_cache, last_effect_sigs, shadow=shadow
-                )
+                if turn >= 2:
+                    # Align board once the Turn 2+ deal animation settles so end-of-turn USSR events
+                    # (e.g. T5 AR7 De-Stalinization) are synced BEFORE Headline selection and Headline Scoring!
+                    ok_hl_b, f_hl_b, last_effect_sigs = _align_live_board_in_place(
+                        hud_url,
+                        engine_url,
+                        perceptor,
+                        countries,
+                        shadow,
+                        effect_icon_cache,
+                        last_effect_sigs,
+                        label=f"Pre-T{turn} Headline",
+                        protect_exact=False,
+                    )
+                    if ok_hl_b:
+                        needs_post_ussr_board_sync = False
+                        if f_hl_b is not None:
+                            frame = f_hl_b
+                    else:
+                        last_effect_sigs = _sync_active_effect_icons(
+                            hud_url, engine_url, perceptor, frame, effect_icon_cache, last_effect_sigs, shadow=shadow
+                        )
+                else:
+                    last_effect_sigs = _sync_active_effect_icons(
+                        hud_url, engine_url, perceptor, frame, effect_icon_cache, last_effect_sigs, shadow=shadow
+                    )
                 prop = _req(f"{engine_url}/propose_action")["proposal"]
                 if prop is None:
                     continue
