@@ -233,7 +233,76 @@ def _detect_auto_mode(hud_url: str, allow_launch: bool = True) -> str:
     return "resume"
 
 
+def _dismiss_ts_crash_dialog_macos() -> bool:
+    """Safely dismiss ONLY macOS's benign '"TwilightStruggle" quit unexpectedly' crash reporter popup
+    so auto-relaunch after a Playdek Unity crash can refocus the new TwilightStruggle window.
+
+    Strictly verifies via OCR that the UserNotificationCenter dialog explicitly mentions
+    'TwilightStruggle' AND '意外退出' / 'quit unexpectedly' before clicking '忽略' / 'Ignore' —
+    NEVER touches any macOS permission, security, or unrelated system dialog!
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        import Quartz
+        import mss
+        import numpy as np
+        import pyautogui
+        from alpha_struggle.steam_bridge.perception import ScreenPerceptor
+
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+            Quartz.kCGNullWindowID,
+        )
+        target_bounds = None
+        for w in wins or []:
+            if str(w.get("kCGWindowOwnerName") or "") == "UserNotificationCenter":
+                b = w.get("kCGWindowBounds") or {}
+                bw, bh = int(b.get("Width", 0)), int(b.get("Height", 0))
+                if bw >= 120 and bh >= 60:
+                    target_bounds = (int(b.get("X", 0)), int(b.get("Y", 0)), bw, bh)
+                    break
+        if target_bounds is None:
+            return False
+        bx, by, bw, bh = target_bounds
+        with mss.mss() as sct:
+            raw = np.array(sct.grab({"left": bx, "top": by, "width": bw, "height": bh}))[:, :, :3]
+        ih, iw = raw.shape[:2]
+        scale_x = float(bw) / max(1.0, float(iw))
+        scale_y = float(bh) / max(1.0, float(ih))
+        res, _ = ScreenPerceptor()._get_ocr()(raw)
+        if not res:
+            return False
+        full_flat = "".join(ch for ch in "".join(str(r[1]) for r in res).lower() if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+        if "twilightstruggle" not in full_flat or not any(
+            k in full_flat for k in ("意外退出", "quitunexpectedly", "unexpectedly")
+        ):
+            return False
+        for item in res:
+            txt = str(item[1]).strip().lower()
+            if txt in ("忽略", "ignore") or "忽略" in txt or "ignore" in txt:
+                pts = item[0]
+                cx_px = sum(float(pt[0]) for pt in pts) / max(1, len(pts))
+                cy_px = sum(float(pt[1]) for pt in pts) / max(1, len(pts))
+                sx = int(round(bx + cx_px * scale_x))
+                sy = int(round(by + cy_px * scale_y))
+                print(
+                    f"[launch] Dismissing macOS 'TwilightStruggle quit unexpectedly' crash dialog -> clicking '{item[1]}' at ({sx}, {sy})",
+                    flush=True,
+                )
+                pyautogui.moveTo(sx, sy, duration=0.05)
+                pyautogui.mouseDown(x=sx, y=sy, button="left")
+                time.sleep(0.06)
+                pyautogui.mouseUp(x=sx, y=sy, button="left")
+                time.sleep(0.5)
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _sync_before_play(mode: str, py_exe: str, hud_url: str, engine_url: str, allow_launch: bool = True) -> None:
+    _dismiss_ts_crash_dialog_macos()
     if mode in ("auto", "startup"):
         mode = _detect_auto_mode(hud_url, allow_launch=True if mode == "startup" else allow_launch)
     elif allow_launch:
@@ -412,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
                 time.sleep(6.0)
+                _dismiss_ts_crash_dialog_macos()
                 force_startup_next = True
                 continue
             return rc

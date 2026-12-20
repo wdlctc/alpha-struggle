@@ -1754,9 +1754,48 @@ def _read_latest_ussr_gamelog(
                         if luma_after_c is None or (pre_tab_luma - luma_after_c < 12.0):
                             break
                         post_luma = luma_after_c
+    # Filter map-bleed / TS logo artifacts ('Austral', 'Australia', 'TS') before deciding if we read a real body.
+    _MAP_BLEED = {"austral", "australia", "australla", "newzealand", "ts"}
+    lines = [ln for ln in lines if re.sub(r"[^a-z]", "", ln.lower()) not in _MAP_BLEED]
     if len(lines) < 2 and subtitle_lines:
-        lines = [target_hdr] + subtitle_lines
-    return lines if len(lines) >= 2 else None
+        clean_sub = [ln for ln in subtitle_lines if re.sub(r"[^a-z]", "", ln.lower()) not in _MAP_BLEED]
+        if clean_sub:
+            lines = [target_hdr] + clean_sub
+    if len(lines) < 2:
+        return None
+    # For ACTION_ROUND (ar > 0), a body-less tab containing ONLY header + card title (e.g. ['Turn3,USSRAR4',
+    # 'Indo-Pakistani War'] while USSR's war_result/coup_result modal is still about to pop!) is IN-PROGRESS:
+    # return None so we wait for the real modal / completed log instead of prematurely guessing its resolution!
+    if ar > 0:
+        body_flat = re.sub(r"[^a-z0-9:+\\-]", "", " ".join(lines).lower())
+        has_action_body = any(
+            k in body_flat
+            for k in (
+                "event:",
+                "placeinfluence",
+                "einfluence(",
+                "coup",
+                "realign",
+                "spacerace",
+                "ussr+",
+                "us+",
+                "ussr-",
+                "us-",
+                "dieroll",
+                "scoreis",
+                "gains",
+                "defcon",
+                "plays",
+                "reveals",
+                "discards",
+                "trap",
+                "scoring",
+                "isnowinplay",
+            )
+        )
+        if not has_action_body:
+            return None
+    return lines
 
 
 def _execute_cmc_cancel_or_pass(

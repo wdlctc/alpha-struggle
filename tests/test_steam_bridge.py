@@ -3936,6 +3936,32 @@ def test_subtitle_only_ussr_gamelog_defaults_to_safe_influence_not_event(monkeyp
     assert chosen_modes == ["OPS_INFLUENCE"]
 
 
+def test_read_latest_ussr_gamelog_rejects_inprogress_bodyless_ar_tab(monkeypatch):
+    """An in-progress AR tab with only map bleed + header + card name (e.g. ['Austral', 'Turn3,USSRAR4',
+    'Indo-Pakistani War'] before war_result pops) must return None instead of prematurely guessing."""
+    import scripts.play_vs_steam_ai as pvs
+
+    frame = np.full((1280, 2048, 3), (120, 120, 120), dtype=np.uint8)
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: frame)
+    monkeypatch.setattr(pvs, "_req", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(pvs, "_ensure_gamelog_popups_closed", lambda *_a, **_kw: frame)
+    monkeypatch.setattr(pvs, "_find_opened_gamelog_popup_xspan", lambda _f, _tx: (0.73, 0.93))
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    def _fake_ocr(_p, _f, roi):
+        if roi[1] >= 0.90:
+            return [("Turn3,USSRAR4", 0.95, (0.82, 0.956)), ("Indo-Pakistani War", 0.95, (0.82, 0.985))]
+        return [
+            ("Austral", 0.90, (0.76, 0.68)),
+            ("Turn3,USSRAR4", 0.95, (0.82, 0.74)),
+            ("Indo-Pakistani War", 0.95, (0.82, 0.78)),
+        ]
+
+    monkeypatch.setattr(pvs, "ocr_roi", _fake_ocr)
+    assert pvs._read_latest_ussr_gamelog("http://fake", None, frame, turn=3, ar=4) is None
+
+
+
 
 
 
