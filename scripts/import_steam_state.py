@@ -340,6 +340,12 @@ def read_board_countries_from_frame(
                 ussr_val = stab if r_ctrl else 1
         else:
             ussr_val = 0
+        # Reject impossible +10 leading-'1' border-bleed OCR jumps (e.g. South Africa 3/0 -> 13/0
+        # where the hand-tray border line next to '3' OCRs as '13'; no single AR can add +10!).
+        if prev_u > 0 and us_val >= 10 and us_val - prev_u == 10:
+            us_val = int(prev_u)
+        if prev_r > 0 and ussr_val >= 10 and ussr_val - prev_r == 10:
+            ussr_val = int(prev_r)
         # Enforce Twilight Struggle control-vs-stability invariants. When OCR returns a physically impossible
         # digit (e.g. misreading '7' as '1' on a solid-red USSR-controlled North Korea 3/7), preserve the
         # existing valid shadow value (`prev_r=7`) rather than clamping down to `us_val + stab` (`6`)!

@@ -770,6 +770,7 @@ def _sync_ussr_from_gamelog_lines(
     modal_country_id: int | None = None,
     modal_die: int | None = None,
     modal_opp_die: int | None = None,
+    live_defcon: int | None = None,
 ) -> bool:
     """Replay USSR's move into the C++20 shadow engine using parsed Game Log / Modal observations."""
     phase = shadow["phase"]
@@ -1126,6 +1127,17 @@ def _sync_ussr_from_gamelog_lines(
             p_u = _req(f"{engine_url}/propose_action")["proposal"]
             if p_u is not None and p_u["side"] == "USSR":
                 _req(f"{engine_url}/commit_action", {"flat_action_id": p_u["flat_action_id"]})
+    elif summary["decision_player"] == "USSR" and summary["decision_type"] == "CHOOSE_DEFCON":
+        # e.g. #46 How I Learned to Stop Worrying*: parse DEFCON from Game Log or use live Steam top-bar DEFCON
+        # instead of defaulting to DEFCON 5 while Steam is actually at DEFCON 2!
+        gl_defcon = re.findall(r"defcon(?:set|improves|degrades)?to([2-5])", re.sub(r"[^a-z0-9]", "", low))
+        target_d = int(gl_defcon[-1]) if gl_defcon else (int(live_defcon) if live_defcon is not None and 2 <= int(live_defcon) <= 5 else None)
+        if target_d is not None:
+            _commit_legal(engine_url, lambda a, td=target_d: a.get("semantic_button") == f"defcon_{td}", f"DEFCON({target_d})")
+        else:
+            p_u = _req(f"{engine_url}/propose_action")["proposal"]
+            if p_u is not None and p_u["side"] == "USSR":
+                _req(f"{engine_url}/commit_action", {"flat_action_id": p_u["flat_action_id"]})
 
     # 5. Die roll if USSR triggered a roll (Coup / Space / War / Realignment / Olympic / Summit / Trap)
     summary = _req(f"{engine_url}/summary")
@@ -1345,6 +1357,36 @@ def _safe_gamelog_header_click_x(x0: float, x1: float, cx: float) -> float:
     return round(min(0.95, max(0.06, cx)), 4)
 
 
+def _find_gamelog_popup_top_y(frame: np.ndarray | None, x0: float, x1: float) -> float:
+    """Measure the exact top header y-coordinate of an open Playdek Game Log popup in [x0, x1].
+
+    Tall popups reach up to y~0.698 (-> header click y~0.712), whereas short 2-4 line popups
+    (e.g. 'Turn 7, USSR AR3 / Arms Race') start much lower around y~0.80..0.88 where hardcoded
+    y=0.712 misses completely on open ocean!
+    """
+    if frame is None or frame.size == 0:
+        return 0.712
+    hh, ww = frame.shape[:2]
+    px0 = max(0, int((x0 + 0.01) * ww))
+    px1 = min(ww, int((x1 - 0.01) * ww))
+    py0 = int(0.65 * hh)
+    py1 = int(0.935 * hh)
+    if px1 <= px0 + 4 or py1 <= py0 + 4:
+        return 0.712
+    band = frame[py0:py1, px0:px1]
+    gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
+    b = band[:, :, 0].astype(np.int16)
+    r = band[:, :, 2].astype(np.int16)
+    row_dark = ((gray < 95) & ((b - r) <= 6)).mean(axis=1)
+    hits = np.where(row_dark >= 0.45)[0]
+    if hits.size == 0:
+        return 0.712
+    top_y = (py0 + int(hits[0])) / float(hh)
+    if top_y < 0.77:
+        return 0.712
+    return round(min(0.925, top_y + 0.014), 4)
+
+
 def _ensure_gamelog_popups_closed(
     hud_url: str,
     initial_frame: np.ndarray | None = None,
@@ -1381,9 +1423,10 @@ def _ensure_gamelog_popups_closed(
         if not spans:
             break
         for x0, x1, cx in spans:
+            hdr_y = _find_gamelog_popup_top_y(cur_f, x0, x1)
             if p_idx == 0:
                 click_x = _safe_gamelog_header_click_x(x0, x1, cx)
-                click_y = 0.712
+                click_y = hdr_y
                 lbl = "Close Game Log Header"
             elif p_idx == 1:
                 click_x = round(min(0.95, max(0.06, cx)), 4)
@@ -1391,7 +1434,7 @@ def _ensure_gamelog_popups_closed(
                 lbl = "Close Game Log Tab Fallback"
             else:
                 click_x = round(min(0.95, max(0.06, cx)), 4)
-                click_y = 0.712
+                click_y = hdr_y
                 lbl = "Close Game Log Header Retry"
             print(
                 f"[vs_ai] Closing open Game Log popup [{x0:.2f}..{x1:.2f}]{tag} -> ({click_x:.3f}, {click_y:.3f})",
@@ -1664,24 +1707,33 @@ def _read_latest_ussr_gamelog(
         )
         post_img = closed_f if isinstance(closed_f, np.ndarray) else f_last_open
         if pre_tab_luma is not None and post_img is not None:
+            from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popup_spans
+
             post_luma = _tab_above_luma(post_img, float(target_xy[0]))
-            if post_luma is not None and (pre_tab_luma - post_luma >= 12.0):
-                # Playdek's open/scrolled Game Log popups ONLY close when clicking their TOP HEADER BAR (y=0.712) —
-                # clicking the bottom tab (y=0.972) lands inside the scrolled body and leaves the popup open over the
-                # floating card dock! Try the safe top header bar first (using exact_span if known), verify brightness
-                # recovery, and only fall back to center header / bottom tab if still dark.
+            has_open_spans_now = bool(find_open_gamelog_popup_spans(post_img))
+            # If the screen was already dimmed by an active center modal before clicking the tab (pre_tab_luma < 80)
+            # and no Game Log popup span remains open, skip redundant blind fallback clicks!
+            if (
+                post_luma is not None
+                and (pre_tab_luma - post_luma >= 12.0)
+                and (pre_tab_luma >= 80.0 or has_open_spans_now)
+            ):
+                # Playdek's open/scrolled Game Log popups ONLY close when clicking their TOP HEADER BAR (measured via
+                # _find_gamelog_popup_top_y so short 2-line popups at y~0.85 AND tall scrolled popups at y~0.712 both hit!)
                 if exact_span is not None:
                     ex_cx = min(0.95, max(0.08, 0.5 * (exact_span[0] + exact_span[1])))
                     safe_hx = _safe_gamelog_header_click_x(exact_span[0], exact_span[1], ex_cx)
+                    hdr_y_fb = _find_gamelog_popup_top_y(post_img, exact_span[0], exact_span[1])
                     close_attempts = [
-                        (safe_hx, 0.712, "Close Scrolled Game Log Header"),
-                        (round(ex_cx, 4), 0.712, "Close Scrolled Game Log Center Header"),
+                        (safe_hx, hdr_y_fb, "Close Scrolled Game Log Header"),
+                        (round(ex_cx, 4), hdr_y_fb, "Close Scrolled Game Log Center Header"),
                         (float(target_xy[0]), 0.972, "Toggle Close USSR Game Log"),
                     ]
                 else:
                     tx_clamped = round(min(0.95, max(0.06, float(target_xy[0]))), 4)
+                    hdr_y_fb = _find_gamelog_popup_top_y(post_img, max(0.02, tx_clamped - 0.09), min(0.98, tx_clamped + 0.09))
                     close_attempts = [
-                        (tx_clamped, 0.712, "Close USSR Game Log Header"),
+                        (tx_clamped, hdr_y_fb, "Close USSR Game Log Header"),
                         (tx_clamped, 0.972, "Toggle Close USSR Game Log"),
                     ]
                 for cx_c, cy_c, lbl_c in close_attempts:
@@ -2057,16 +2109,40 @@ def _align_shadow_to_us_event(
                 if m and rec.get("side") == "US":
                     us_hl_id = int(m.group(1))
                     break
-            excluded = set(us_hand_ids)
+            excluded = set(us_hand_ids) | _era_excluded_card_ids(int(shadow.get("turn", 10)))
             if us_hl_id is not None:
                 excluded.add(us_hl_id)
             ussr_hl_cid = ev_cid_hint if (ev_cid_hint is not None and ev_cid_hint not in excluded) else None
-            # Try bottom Headline tab subtitle & top-right USSR Headline preview thumbnail
+            # 1. Prioritize the top-right USSR Headline thumbnail [0.78..0.91, 0.03..0.17] FIRST!
+            #    Join wrapped 2-line titles (e.g. ["LONE", "GUNMAN*"] -> "LONE GUNMAN*" #62) so we NEVER
+            #    fall through to an older Turn tab on the left of the bottom bar or a Missile Envy stolen card!
             if ussr_hl_cid is None:
-                hl_texts = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.94, 0.96, 0.998])] + [
-                    t for t, _, _ in ocr_roi(perceptor, frame, [0.78, 0.03, 0.91, 0.17])
-                ]
-                for ln in hl_texts:
+                tr_lines = [t.strip() for t, _, _ in ocr_roi(perceptor, frame, [0.78, 0.03, 0.91, 0.17]) if t.strip()]
+                tr_cands = ([" ".join(tr_lines)] if len(tr_lines) >= 2 else []) + tr_lines
+                for cand in tr_cands:
+                    m = _safe_match_card(cand, min_score=0.72, excluded_ids=excluded)
+                    if m is not None:
+                        ussr_hl_cid = int(m[0])
+                        break
+            # 2. Fallback: scan ONLY the rightmost Headline tab in the bottom Game Log bar (right-to-left),
+            #    splitting on '&'/'+' (e.g. '"Lone Gunman"* & Missile Envy'), NEVER matching older Turn tabs!
+            if ussr_hl_cid is None:
+                bot_items = ocr_roi(perceptor, frame, [0.05, 0.94, 0.98, 0.998])
+                cur_t_str = str(int(shadow.get("turn", 0)))
+                hl_tab_x = None
+                for t_b, _sc_b, cxy_b in reversed(bot_items):
+                    fl_b = re.sub(r"[^a-z0-9]", "", t_b.lower())
+                    if "headline" in fl_b and (not cur_t_str or f"turn{cur_t_str}" in fl_b):
+                        hl_tab_x = float(cxy_b[0])
+                        break
+                sub_items = (
+                    [t_b for t_b, _sc_b, cxy_b in bot_items if abs(float(cxy_b[0]) - hl_tab_x) <= 0.14]
+                    if hl_tab_x is not None
+                    else [t_b for t_b, _sc_b, _cxy_b in reversed(bot_items)]
+                )
+                for ln in sub_items:
+                    if "turn" in ln.lower() and "headline" in ln.lower():
+                        continue
                     for part in re.split(r"[&+]", ln):
                         m = _safe_match_card(part, min_score=0.72, excluded_ids=excluded)
                         if m is not None:
@@ -2090,6 +2166,8 @@ def _align_shadow_to_us_event(
         sh_now = _req(f"{engine_url}/summary")
         # If USSR's higher-Ops Headline resolves first in ts_engine while Steam has already moved on to US's Headline,
         # drain USSR's pending Headline steps in shadow until ts_engine hands off to US, then re-sync the live board!
+        # Special case: Missile Envy (#49) asking USSR which highest-Op card to give US -> read the REAL stolen
+        # card from Playdek's lower-right floating dock (e.g. #50 "We Will Bury You") so US plays its exact Ops!
         for _ in range(12):
             if sh_now.get("is_terminal") or sh_now.get("phase") != "HEADLINE":
                 break
@@ -2098,6 +2176,24 @@ def _align_shadow_to_us_event(
             w_d = sh_now.get("waiting_for_die")
             if w_d is not None:
                 _req(f"{engine_url}/commit_die_roll", {"roller_die": 3, "opp_die": 3})
+            elif sh_now.get("decision_type") == "SELECT_CARD" and int(sh_now.get("resolving_card_id", 0)) == 49:
+                fc_me = read_floating_event_card(perceptor, frame)
+                stolen_cid = int(fc_me[0]) if fc_me is not None else None
+                committed_me = False
+                if stolen_cid is not None and stolen_cid not in us_hand_ids:
+                    ens_me = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": stolen_cid})
+                    if ens_me.get("ok", True):
+                        rec_me = _commit_legal(
+                            engine_url,
+                            lambda a, sc=stolen_cid: a.get("target_card_id") == sc,
+                            f"MissileEnvy Stolen #{stolen_cid}",
+                        )
+                        committed_me = rec_me is not None
+                if not committed_me:
+                    leg = _req(f"{engine_url}/legal_actions")["actions"]
+                    if not leg:
+                        break
+                    _req(f"{engine_url}/commit_action", {"flat_action_id": leg[0]["flat_action_id"]})
             else:
                 leg = _req(f"{engine_url}/legal_actions")["actions"]
                 if not leg:
@@ -4053,7 +4149,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         print(f"[vs_ai] Shadow still in HEADLINE while Steam is AR{hud.get('ar')} -> reading real T{live_t} Headline Game Log first", flush=True)
                         hl_lines = _read_latest_ussr_gamelog(hud_url, perceptor, frame, live_t, 0, retries=2)
                         if hl_lines:
-                            _sync_ussr_from_gamelog_lines(engine_url, hl_lines, shadow)
+                            _sync_ussr_from_gamelog_lines(
+                                engine_url, hl_lines, shadow, live_defcon=detect_defcon_from_top_bar(frame)
+                            )
                         _finish_current_ussr_card_substeps(engine_url)
                         shadow = _req(f"{engine_url}/summary")
                     sync_modal_lines = list(modal_lines)
@@ -4089,6 +4187,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         modal_country_id=modal_country_id,
                         modal_die=modal_die,
                         modal_opp_die=modal_opp_die,
+                        live_defcon=detect_defcon_from_top_bar(frame),
                     )
                 mx, my = find_modal_confirm_xy(frame)
                 _ussr_need_uncover = (
@@ -4381,7 +4480,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     gamelog_exact_countries.clear()
                     gamelog_exact_turn = cur_sh_turn_gl
                 gamelog_exact_countries.update(gl_exact)
-            ok = _sync_ussr_from_gamelog_lines(engine_url, log_lines, shadow)
+            ok = _sync_ussr_from_gamelog_lines(
+                engine_url, log_lines, shadow, live_defcon=detect_defcon_from_top_bar(frame)
+            )
             if ok:
                 last_read_log_key = cur_log_key
                 gamelog_fail_key = None
@@ -4967,10 +5068,15 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 prop = _req(f"{engine_url}/propose_action")["proposal"]
                 time.sleep(0.18 if sh_now.get("phase") == "SETUP" else (0.10 if int(prop.get("resolving_card_id", 0) if prop else 0) else 0.06))
             if last_pan_dir is not None:
-                if sh_now.get("waiting_for_die"):
+                w_pan = sh_now.get("waiting_for_die")
+                is_die_preview_lock = bool(
+                    w_pan and str(w_pan.get("roll_type", "")).upper() in ("COUP", "REALIGNMENT", "WAR_EVENT")
+                )
+                if is_die_preview_lock:
                     # Clicking an edge country (e.g. Uruguay/Argentina) for Coup/Realignment/War immediately
                     # opens Playdek's Die Preview modal, which locks map panning — defer restoring camera
-                    # until AFTER the die roll completes and Banner Continue clears!
+                    # until AFTER the die roll completes and Banner Continue clears! (Do NOT defer for
+                    # TURN_CLEANUP at the end of AR7 PlaceInfluence / Puppet Governments!)
                     print(
                         f"[vs_ai] Deferring map camera restore until after die roll & Banner Continue (pan_dir={last_pan_dir})",
                         flush=True,

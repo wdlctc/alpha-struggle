@@ -3580,6 +3580,180 @@ def test_parse_trap_escape_outcome_trusts_banner_text_over_false_pip():
     assert pvs._parse_trap_escape_outcome(["Banner"], pip_die=4) == 4
 
 
+def test_align_shadow_missile_envy_headline_reads_2line_ussr_hl_and_stolen_card(monkeypatch):
+    """T6 Headline regression: US headlined #49 Missile Envy, USSR headlined #62 "Lone Gunman"*
+    (split across 2 lines in top-right slot), and floating card is stolen #50 "We Will Bury You".
+    Must commit USSR Headline #62 (never older bottom-left #50) and stolen card #50 for rcid=49."""
+    import scripts.play_vs_steam_ai as pvs
+
+    dummy_frame = np.full((1280, 2048, 3), (120, 120, 120), dtype=np.uint8)
+    commits: list[int] = []
+    stage = {"s": "hl_ussr"}
+
+    def _fake_req(url, body=None, method="POST"):
+        if url.endswith("/summary"):
+            if stage["s"] == "hl_ussr":
+                return {
+                    "phase": "HEADLINE",
+                    "turn": 6,
+                    "ar": 0,
+                    "decision_player": "USSR",
+                    "decision_type": "SELECT_CARD",
+                    "resolving_card_id": 0,
+                    "us_hand": [{"id": 57}],
+                    "history": [{"side": "US", "action_name": "SelectCard #49 (Missile Envy)"}],
+                    "waiting_for_die": None,
+                    "is_terminal": False,
+                }
+            if stage["s"] == "me_steal":
+                return {
+                    "phase": "HEADLINE",
+                    "turn": 6,
+                    "ar": 0,
+                    "decision_player": "USSR",
+                    "decision_type": "SELECT_CARD",
+                    "resolving_card_id": 49,
+                    "us_hand": [{"id": 57}],
+                    "waiting_for_die": None,
+                    "is_terminal": False,
+                }
+            return {
+                "phase": "HEADLINE",
+                "turn": 6,
+                "ar": 0,
+                "decision_player": "US",
+                "decision_type": "SELECT_OP_MODE",
+                "resolving_card_id": 0,
+                "pending_op_card_id": 50,
+                "us_hand": [{"id": 57}],
+                "waiting_for_die": None,
+                "is_terminal": False,
+            }
+        if url.endswith("/ensure_card_in_hand"):
+            return {"ok": True}
+        if url.endswith("/legal_actions"):
+            if stage["s"] == "hl_ussr":
+                return {
+                    "actions": [
+                        {"flat_action_id": 50, "target_card_id": 50, "action_name": "SelectCard #50"},
+                        {"flat_action_id": 62, "target_card_id": 62, "action_name": "SelectCard #62"},
+                    ]
+                }
+            return {
+                "actions": [
+                    {"flat_action_id": 31, "target_card_id": 31, "action_name": "SelectCard #31"},
+                    {"flat_action_id": 50, "target_card_id": 50, "action_name": "SelectCard #50"},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            fid = int(body["flat_action_id"])
+            commits.append(fid)
+            if stage["s"] == "hl_ussr":
+                stage["s"] = "me_steal"
+            elif stage["s"] == "me_steal":
+                stage["s"] = "us_ops"
+            return {"record": {"action_name": f"SelectCard #{fid}", "vp": 12, "defcon": 3}}
+        return {"ok": True}
+
+    def _fake_ocr(_p, _f, roi):
+        if roi[1] < 0.20:
+            return [('"LONE', 0.95, [0.84, 0.05]), ('GUNMAN"*', 0.95, [0.84, 0.07])]
+        # Bottom bar has an older Turn 5 tab on left mentioning We Will Bury You
+        return [("We Will Bury You", 0.9, [0.20, 0.97]), ("Turn 6, Headline Phase", 0.95, [0.80, 0.96])]
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    monkeypatch.setattr(pvs, "ocr_roi", _fake_ocr)
+    monkeypatch.setattr(pvs, "read_floating_event_card", lambda _p, _f: (50, "“We Will Bury You”"))
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: True)  # skip board scan
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda _f: False)
+    monkeypatch.setattr(pvs, "_has_colored_continue_btn", lambda _f: False)
+
+    ok = pvs._align_shadow_to_us_event("http://hud", "http://eng", None, dummy_frame, {}, {}, _fake_req("/summary"))
+    assert ok is True
+    assert commits == [62, 50]  # First USSR Headline #62 Lone Gunman, then Missile Envy stolen #50!
+
+
+def test_find_gamelog_popup_top_y_handles_short_and_tall_popups():
+    """Short 2-line Game Log popups (top at y=0.84) must return header y~0.854 instead of hardcoded 0.712."""
+    import scripts.play_vs_steam_ai as pvs
+
+    # Tall popup: y=[0.70..0.99]
+    f_tall = np.full((1280, 2048, 3), (170, 150, 120), dtype=np.uint8)
+    f_tall[int(0.70 * 1280) : int(0.99 * 1280), int(0.73 * 2048) : int(0.93 * 2048)] = (45, 45, 45)
+    y_tall = pvs._find_gamelog_popup_top_y(f_tall, 0.73, 0.93)
+    assert 0.705 <= y_tall <= 0.725
+
+    # Short 2-line popup: y=[0.84..0.99]
+    f_short = np.full((1280, 2048, 3), (170, 150, 120), dtype=np.uint8)
+    f_short[int(0.84 * 1280) : int(0.99 * 1280), int(0.73 * 2048) : int(0.93 * 2048)] = (45, 45, 45)
+    y_short = pvs._find_gamelog_popup_top_y(f_short, 0.73, 0.93)
+    assert 0.845 <= y_short <= 0.865
+
+
+def test_ussr_how_i_learned_choose_defcon_uses_live_defcon(monkeypatch):
+    """When USSR plays #46 How I Learned to Stop Worrying* (CHOOSE_DEFCON) and Game Log omits
+    an explicit DEFCON line, _sync_ussr_from_gamelog_lines must commit live_defcon (e.g. defcon_2)."""
+    import scripts.play_vs_steam_ai as pvs
+
+    committed: list[int] = []
+    stage = {"dt": "CHOOSE_DEFCON"}
+
+    def _fake_req(url, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return {
+                "phase": "ACTION_ROUND",
+                "turn": 6,
+                "ar": 6,
+                "decision_player": "USSR" if stage["dt"] == "CHOOSE_DEFCON" else "US",
+                "decision_type": stage["dt"],
+                "resolving_card_id": 46,
+                "pending_op_card_id": 0,
+                "us_hand": [],
+                "active_effects": [],
+                "defcon": 2,
+                "vp": 14,
+                "waiting_for_die": None,
+                "is_terminal": False,
+            }
+        if url.endswith("/legal_actions"):
+            return {
+                "actions": [
+                    {"flat_action_id": 100 + d, "semantic_button": f"defcon_{d}", "action_name": f"Set DEFCON {d}"}
+                    for d in (2, 3, 4, 5)
+                ]
+            }
+        if url.endswith("/commit_action"):
+            committed.append(int(body["flat_action_id"]))
+            stage["dt"] = "SELECT_CARD"
+            return {"record": {"action_name": f"Set DEFCON {body['flat_action_id'] - 100}", "vp": 14, "defcon": 2}}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    ok = pvs._sync_ussr_from_gamelog_lines(
+        "http://fake",
+        ["Turn6,USSRAR6", "How I Learned ToStopWorrying*", "Event:HowILearnedToStop", "USSRMilitaryOpsto5"],
+        _fake_req("/summary"),
+        live_defcon=2,
+    )
+    assert ok is True
+    assert committed == [102]  # defcon_2, never defcon_5!
+
+
+def test_read_board_countries_rejects_plus10_leading_one_border_bleed(monkeypatch):
+    """When existing_board has South Africa 3/0 and bottom-border bleed causes OCR to return 13/0,
+    read_board_countries_from_frame must reject the impossible +10 jump and keep 3/0."""
+    import scripts.import_steam_state as iss
+
+    frame = np.full((1280, 2048, 3), (80, 80, 80), dtype=np.uint8)
+    monkeypatch.setattr(iss, "detect_camera_dy", lambda _f: 0.0)
+    monkeypatch.setattr(iss, "_detect_influence_tile", lambda _patch, side: (True, True) if side == "US" else (False, False))
+    monkeypatch.setattr(iss, "_ocr_tile_digit", lambda _p, _patch, side, is_controlled=False: 13 if side == "US" else 0)
+
+    board = iss.read_board_countries_from_frame(None, frame, {"63": [0.485, 0.758]}, existing_board={63: (3, 0)})
+    assert board[63] == (3, 0)
+
+
+
 
 
 
