@@ -3961,6 +3961,149 @@ def test_read_latest_ussr_gamelog_rejects_inprogress_bodyless_ar_tab(monkeypatch
     assert pvs._read_latest_ussr_gamelog("http://fake", None, frame, turn=3, ar=4) is None
 
 
+def test_parse_trap_escape_outcome_ignores_bare_map_digits_and_rule_text():
+    """Quagmire/Bear Trap escape parsing must strip instructional/DEFCON rule lines ('1-4 to escape',
+    'DEFCON status will remain at 2') and NEVER misread a bare map digit '5' as a failed escape."""
+    import scripts.play_vs_steam_ai as pvs
+
+    # Bare map noise containing digit '5' (when banner already transitioned to normal Continue) -> None (not 5!)
+    assert pvs._parse_trap_escape_outcome(["France", "5", "U.K.", "E. Germany"], pip_die=None) is None
+    # Instructional text + explicit escape outcome -> 2 (escaped)
+    assert (
+        pvs._parse_trap_escape_outcome(
+            ["Roll 1-4 to escape. 5-6 Quagmire remains", "DEFCON status will remain at 2", "Quagmire Cancelled!"],
+            pip_die=5,
+        )
+        == 2
+    )
+    # Explicit failure text -> 5 (still trapped)
+    assert pvs._parse_trap_escape_outcome(["Quagmire Remains in Play", "Failed!"], pip_die=2) == 5
+    # Prefixed roll text without banner keywords -> exact roll
+    assert pvs._parse_trap_escape_outcome(["Roll: 3", "5"], pip_die=5) == 3
+    # Pure OpenCV pip fallback when no outcome text -> pip_die
+    assert pvs._parse_trap_escape_outcome(["Quagmire", "5"], pip_die=2) == 2
+
+
+def test_is_phantom_us_event_during_ussr_modal_detects_independent_reds_and_headline_drift():
+    """When shadow holds a phantom US event substep (e.g. #22 Independent Reds skipped by Playdek)
+    while Steam already popped USSR's AR1 coup_result modal, drain the phantom step instead of dismissing."""
+    import scripts.play_vs_steam_ai as pvs
+
+    # Exact Batch 3 L442 regression: shadow in HEADLINE US rcid=22, Steam on AR1 USSR coup_result
+    assert pvs._is_phantom_us_event_during_ussr_modal(
+        {"decision_player": "US", "resolving_card_id": 22, "phase": "HEADLINE", "ar": 0},
+        {"ar": 1, "active_side": "USSR"},
+        "coup_result",
+    ) is True
+    # Action round #22 phantom during USSR turn
+    assert pvs._is_phantom_us_event_during_ussr_modal(
+        {"decision_player": "US", "resolving_card_id": 22, "phase": "ACTION_ROUND", "ar": 2},
+        {"ar": 2, "active_side": "USSR"},
+        "war_result",
+    ) is True
+    # Normal US AR (rcid=0) -> False
+    assert pvs._is_phantom_us_event_during_ussr_modal(
+        {"decision_player": "US", "resolving_card_id": 0, "phase": "ACTION_ROUND", "ar": 1},
+        {"ar": 1, "active_side": "US"},
+        "coup_result",
+    ) is False
+    # Non-action info modal ('view_hand') -> False
+    assert pvs._is_phantom_us_event_during_ussr_modal(
+        {"decision_player": "US", "resolving_card_id": 22, "phase": "HEADLINE", "ar": 0},
+        {"ar": 1, "active_side": "USSR"},
+        "view_hand",
+    ) is False
+
+
+def test_sync_live_hud_scalars_skips_eot_defcon_bounce_and_phantom_us_event(monkeypatch):
+    """_sync_live_hud_scalars must NOT bounce DEFCON 3->2 during End-of-Turn -> Headline transition
+    and must NOT drop DEFCON 4->3 while shadow holds phantom US rcid=22 during USSR's AR1 Coup."""
+    import scripts.play_vs_steam_ai as pvs
+
+    calls: list[dict] = []
+
+    def _fake_req(url, body=None, method="POST"):
+        if url.endswith("/sync_scalars"):
+            calls.append(dict(body))
+            return {"changed": body}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    pvs._PENDING_DEFCON_JUMP = None
+    pvs._PENDING_VP_JUMP = None
+    pvs._PENDING_VP_JUMP_COUNT = 0
+
+    # 1. End-of-turn transition: shadow already in HEADLINE (DEFCON=3) while Steam HUD still shows AR6 / EOT DEFCON=2
+    pvs._sync_live_hud_scalars(
+        "http://fake",
+        {"defcon": 2, "ar": 6, "is_end_of_turn": True},
+        {"decision_player": "US", "waiting_for_die": None, "phase": "HEADLINE", "defcon": 3, "vp": 0, "resolving_card_id": 0},
+    )
+    assert calls == [], f"Should skip EOT DEFCON bounce, got {calls}"
+
+    # 2. Phantom US event rcid=22 during USSR AR1 Coup: do NOT drop DEFCON 4->3 before replaying Thailand Coup!
+    pvs._sync_live_hud_scalars(
+        "http://fake",
+        {"defcon": 3, "ar": 1, "active_side": "USSR"},
+        {"decision_player": "US", "waiting_for_die": None, "phase": "HEADLINE", "defcon": 4, "vp": 2, "resolving_card_id": 22},
+    )
+    assert calls == [], f"Should skip DEFCON drop during phantom rcid=22, got {calls}"
+
+    # 3. Normal US AR1: DEFCON sync works as expected
+    pvs._sync_live_hud_scalars(
+        "http://fake",
+        {"defcon": 3, "ar": 1, "active_side": "US"},
+        {"decision_player": "US", "waiting_for_die": None, "phase": "ACTION_ROUND", "defcon": 4, "vp": 2, "resolving_card_id": 0},
+    )
+    assert calls == [{"defcon": 3}]
+
+
+def test_read_latest_ussr_gamelog_pass2_matches_garbled_ssrar_at_far_right(monkeypatch):
+    """Exact Batch 1 L294 regression: 'Turn2,SSRAR' (missing leading 'U' and trailing '6') at the far-right
+    edge of the Game Log bar must match via Pass 2 once the bar stops moving."""
+    import scripts.play_vs_steam_ai as pvs
+
+    frame = np.full((1280, 2048, 3), (120, 120, 120), dtype=np.uint8)
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: frame)
+    monkeypatch.setattr(pvs, "_req", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(pvs, "_drag_norm", lambda *_a, **_kw: True)
+    monkeypatch.setattr(pvs, "_ensure_gamelog_popups_closed", lambda *_a, **_kw: frame)
+    monkeypatch.setattr(pvs, "_find_opened_gamelog_popup_xspan", lambda _f, _tx: (0.50, 0.72))
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    def _fake_ocr(_p, _f, roi):
+        if roi[1] >= 0.90:
+            return [
+                ("Turn 2,USSRAR5", 0.95, (0.216, 0.956)),
+                ("Turn 2,USAR5", 0.95, (0.405, 0.956)),
+                ("Turn2,SSRAR", 0.92, (0.609, 0.956)),
+                ("Fidel*", 0.95, (0.609, 0.985)),
+                ("Turn2,USAR6", 0.95, (0.799, 0.956)),
+            ]
+        return [
+            ("Turn2,USSRAR6", 0.95, (0.60, 0.74)),
+            ("Fidel*", 0.95, (0.60, 0.78)),
+            ("Event:Fidel*", 0.95, (0.60, 0.82)),
+            ("USSR +3 in Cuba [0][3]", 0.95, (0.60, 0.86)),
+        ]
+
+    # Mark popup pixels dark so _read_popup_page accepts them
+    popup_frame = frame.copy()
+    popup_frame[int(0.70 * 1280) : int(0.95 * 1280), int(0.50 * 2048) : int(0.72 * 2048)] = (30, 30, 30)
+    calls_cap = {"n": 0}
+
+    def _cap(_u):
+        calls_cap["n"] += 1
+        # After clicking the tab (attempt 1 clicks tab after 1 drag), return dark popup frame
+        return popup_frame if calls_cap["n"] >= 2 else frame
+
+    monkeypatch.setattr(pvs, "_capture_raw", _cap)
+    monkeypatch.setattr(pvs, "ocr_roi", _fake_ocr)
+    res = pvs._read_latest_ussr_gamelog("http://fake", None, frame, turn=2, ar=6)
+    assert res is not None and any("Fidel" in ln for ln in res)
+
+
+
 
 
 

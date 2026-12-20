@@ -409,7 +409,25 @@ def _sync_live_hud_scalars(engine_url: str, hud: dict[str, Any], shadow: dict[st
         _PENDING_VP_JUMP_COUNT = 0
 
     cur_defcon = int(shadow.get("defcon", 5))
-    if live_defcon is not None and 2 <= int(live_defcon) <= 5 and int(live_defcon) != cur_defcon:
+    # Skip DEFCON sync during End-of-Turn -> Headline transition (Steam still displays Turn N-1's DEFCON=2
+    # while shadow already auto-advanced Turn N Headline to DEFCON=3, causing noisy 3->2->3 bounces),
+    # and while shadow holds a phantom US event substep (e.g. #22 Independent Reds) while Steam already
+    # moved on to USSR's AR (prevents dropping DEFCON 4->3 BEFORE replaying USSR's Asia Coup!).
+    skip_defcon_sync = (
+        (
+            shadow.get("phase") == "HEADLINE"
+            and (bool(hud.get("is_end_of_turn")) or int(hud.get("ar") or 0) >= 6)
+        )
+        or (
+            shadow.get("decision_player") == "US"
+            and int(shadow.get("resolving_card_id") or 0) != 0
+            and (
+                str(hud.get("active_side") or "").upper() == "USSR"
+                or (shadow.get("phase") == "HEADLINE" and int(hud.get("ar") or 0) >= 1)
+            )
+        )
+    )
+    if (not skip_defcon_sync) and live_defcon is not None and 2 <= int(live_defcon) <= 5 and int(live_defcon) != cur_defcon:
         ld = int(live_defcon)
         # Filter single-frame animation flickers (e.g. DEFCON 2 -> 5 -> 2): require 2 consecutive agreeing frames for >=2 jumps
         if abs(ld - cur_defcon) >= 2 and _PENDING_DEFCON_JUMP != ld:
@@ -1518,14 +1536,20 @@ def _read_latest_ussr_gamelog(
                     target_xy = cxy
                     target_hdr = text
                     break
-            # Pass 2: ONLY after scrolling to the far right (attempt >= 2 or bar stopped moving),
-            # allow garbled-digit fallback for the rightmost 'Turn{turn} USSR AR' header.
+            # Pass 2: ONLY after scrolling to the far right (attempt >= 1 with unchanged signature or bar stopped moving),
+            # allow garbled-digit fallback for the rightmost 'Turn{turn} USSR AR' header (e.g. 'Turn2,SSRAR').
             bar_tabs_x = sorted(
                 ((float(c[0]), t) for t, _, c in log_tabs if float(c[0]) < 0.955),
                 key=lambda item: item[0],
             )
-            cur_rightmost = "|".join(t for _, t in bar_tabs_x[-2:]) if bar_tabs_x else ""
-            at_far_right = attempt >= 2 and (last_rightmost_sig is not None and cur_rightmost == last_rightmost_sig)
+            left_x_tag_p2 = f"{bar_tabs_x[0][0]:.2f}" if bar_tabs_x else ""
+            cur_rightmost = (
+                left_x_tag_p2 + "|" + "|".join(t for _, t in bar_tabs_x[-2:]) if bar_tabs_x else ""
+            )
+            at_far_right = (
+                (attempt >= 1 and last_rightmost_sig is not None and cur_rightmost == last_rightmost_sig)
+                or unchanged_drags >= 1
+            )
             if target_xy is None and (attempt == max_attempts - 1 or at_far_right):
                 for text, _sc, cxy in reversed(log_tabs):
                     if float(cxy[1]) >= 0.975:
@@ -3021,18 +3045,84 @@ def _parse_trap_escape_outcome(trap_lines: list[str], pip_die: int | None) -> in
 
     Explicit Playdek banner text overrides OpenCV pip counts (since the trap banner layout differs
     from Coup's die ROI and false pip counts like 5 on an 'Escaped' banner leave stale QUAGMIRE_ACTIVE).
+    Strips instructional rule lines ('Roll 1-4 to escape', 'DEFCON status will remain') and ignores
+    bare map digits so a stray map '5' can never falsely mark an escaped US player as still trapped!
     """
-    trap_flat = re.sub(r"[^a-z]", "", " ".join(trap_lines).lower())
-    has_escaped = any(k in trap_flat for k in ("escape", "cancel", "broken", "success", "ended", "nolongerinplay", "cleared"))
-    has_trapped = any(k in trap_flat for k in ("remain", "stilltrapped", "failed", "failure", "unsuccessful", "continues"))
+    outcome_lines: list[str] = []
+    for ln in trap_lines:
+        ln_low = ln.lower()
+        ln_flat = re.sub(r"[^a-z0-9]", "", ln_low)
+        if any(
+            noise in ln_flat
+            for noise in ("defcon", "willremain", "roll14", "14toescape", "56", "discarda", "operationsvalue")
+        ):
+            continue
+        outcome_lines.append(ln)
+    trap_flat = re.sub(r"[^a-z]", "", " ".join(outcome_lines).lower())
+    has_escaped = any(
+        k in trap_flat
+        for k in ("escaped", "escape", "cancel", "broken", "success", "ended", "nolongerinplay", "cleared", "removed", "lifted")
+    )
+    has_trapped = any(
+        k in trap_flat
+        for k in (
+            "stilltrapped",
+            "failed",
+            "failure",
+            "unsuccessful",
+            "continues",
+            "quagmireremains",
+            "beartrapremains",
+            "remainsinplay",
+            "stillinplay",
+        )
+    )
     if has_escaped and not has_trapped:
         return 2
     if has_trapped and not has_escaped:
         return 5
-    parsed = parse_die_rolls_from_text(trap_lines, needs_two_dice=False)
-    if parsed.roller_die is not None:
-        return int(parsed.roller_die)
+    # Only accept explicit prefixed roll/die text (e.g. 'Roll: 3', 'Success: 2'), NEVER bare map digits!
+    joined_out = " | ".join(outcome_lines).lower()
+    m_pref = re.search(
+        r"(?:success|fail(?:ed|ure)?|roll(?:s|ed)?|die|result)\s*[:=]?\s*(?:a\s*)?([1-6])(?!\s*[-–]\s*\d)\b",
+        joined_out,
+    )
+    if m_pref:
+        return int(m_pref.group(1))
     return int(pip_die) if pip_die is not None else None
+
+
+def _is_phantom_us_event_during_ussr_modal(
+    shadow: dict[str, Any], hud: dict[str, Any], modal_kind: str | None
+) -> bool:
+    """Return True when shadow is stuck on a phantom US event substep (e.g. #22 Independent Reds
+    skipped by Playdek when no Eastern European country has USSR > US) while Steam has already
+    advanced to USSR's turn and popped a USSR action modal ('coup_result', 'war_result', etc.)."""
+    if modal_kind not in (
+        "coup_result",
+        "war_result",
+        "realign_result",
+        "space_result",
+        "scoring_result",
+        "olympic_result",
+        "summit_result",
+        "trap_result",
+    ):
+        return False
+    if shadow.get("decision_player") != "US":
+        return False
+    rcid = int(shadow.get("resolving_card_id") or 0)
+    if rcid == 0:
+        return False
+    sh_phase = str(shadow.get("phase") or "")
+    sh_ar = int(shadow.get("ar") or 0)
+    hud_ar = int(hud.get("ar") or 0)
+    hud_side = str(hud.get("active_side") or "").upper()
+    if sh_phase == "HEADLINE" and hud_ar >= 1:
+        return True
+    if rcid == 22 and (hud_side == "USSR" or hud_ar > sh_ar):
+        return True
+    return hud_side == "USSR" and hud_ar > sh_ar
 
 
 def _align_live_board_in_place(
@@ -3414,13 +3504,20 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 w_cont = shadow.get("waiting_for_die")
                 if w_cont and w_cont.get("roll_type") == "TRAP_ESCAPE" and w_cont.get("actor") == "US":
                     # Trap escape (Quagmire / Bear Trap) is purely binary (1-4 escaped, 5-6 still trapped):
-                    # check Playdek's explicit result banner text FIRST so a false Coup-ROI pip count (e.g. 5 on
-                    # a banner announcing 'Quagmire Cancelled' / 'Escaped') can NEVER leave stale QUAGMIRE_ACTIVE!
-                    trap_lines = [t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.14, 0.20, 0.86, 0.74])]
-                    trap_pip = _parse_trap_escape_outcome(trap_lines, count_playdek_die_pips(frame))
+                    # check Playdek's explicit result banner text FIRST so a false pip count or bare map digit
+                    # can NEVER leave stale QUAGMIRE_ACTIVE!
+                    trap_lines = [t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.18, 0.24, 0.88, 0.66])]
+                    trap_pip_raw = count_playdek_die_pips(frame)
+                    if trap_pip_raw is None:
+                        trap_pip_raw = count_playdek_die_pips(frame, roi=(0.18, 0.24, 0.88, 0.66))
+                    trap_pip = _parse_trap_escape_outcome(trap_lines, trap_pip_raw)
                     if trap_pip is not None:
                         rec_tr = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(trap_pip), "opp_die": 0})["record"]
-                        print(f"[vs_ai] US Trap Escape Banner die={trap_pip} -> {rec_tr['action_name']} (VP={rec_tr['vp']}, DEFCON={rec_tr['defcon']})", flush=True)
+                        print(
+                            f"[vs_ai] US Trap Escape Banner die={trap_pip} (pip={trap_pip_raw}, lines={trap_lines[:8]}) -> "
+                            f"{rec_tr['action_name']} (VP={rec_tr['vp']}, DEFCON={rec_tr['defcon']})",
+                            flush=True,
+                        )
                 if has_center_card_preview(frame):
                     print("[vs_ai] Closing zoomed card preview before Banner Continue -> (0.500, 0.450)", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Banner Continue"})
@@ -3824,6 +3921,20 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                                 {"side": "USSR", "card_ids": rev_ids, "mark_known": True, "preserve_min_size": True},
                             )
                             print(f"[vs_ai] Remembered USSR revealed hand ({len(rev_ids)} cards, mark_known=True): {[c['name'] for c in rev_cards if int(c['card_id']) in rev_ids]}", flush=True)
+                if _is_phantom_us_event_during_ussr_modal(shadow, hud, m_kind):
+                    # Shadow is stuck on a phantom US event substep (e.g. #22 Independent Reds skipped by Playdek)
+                    # while Steam already moved to USSR's turn and opened USSR's action modal! Drain the phantom
+                    # step WITHOUT dismissing the modal so the next loop replays USSR's modal cleanly at true DEFCON!
+                    prop_ph = _req(f"{engine_url}/propose_action")["proposal"]
+                    if prop_ph is not None and prop_ph.get("side") == "US":
+                        print(
+                            f"[vs_ai] Draining phantom US event rcid={shadow.get('resolving_card_id')} "
+                            f"({prop_ph['action_name']}) BEFORE USSR '{m_kind}' modal (preserving modal & DEFCON)",
+                            flush=True,
+                        )
+                        _req(f"{engine_url}/commit_action", {"flat_action_id": prop_ph["flat_action_id"]})
+                        waits = 0
+                        continue
                 if m_kind in ("view_hand", "defcon_change", "turn_summary", "generic_summary", "scoring_result", "coup_result", "war_result", "realign_result", "space_result", "olympic_result", "summit_result", "trap_result"):
                     modal_dismiss_streak += 1
                     _need_uncover = (
@@ -4075,23 +4186,31 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             # War/Event modals often place their red/blue die outside the Coup ROI; our strict
                             # red/blue HSV + rounded-square geometry makes scanning the wider modal strip safe!
                             modal_die = count_playdek_die_pips(frame, roi=(0.48, 0.32, 0.88, 0.64))
+                        if modal_die is None and modal_kind == "war_result":
+                            modal_die = count_playdek_die_pips(frame, roi=(0.14, 0.24, 0.88, 0.66))
                         if modal_kind == "war_result":
                             # Playdek explicitly displays 'VICTORY' or 'DEFEAT' on War Event modals (#11 Korean War,
                             # #13 Arab-Israeli War, #24 Indo-Pakistani War, #36 Brush War, #102 Iran-Iraq War).
                             # War outcomes are binary (win vs lose) — override any miscounted pip so e.g. a failed
                             # Korean War showing 'DEFEAT' can NEVER commit die=6 and flip South Korea / VP backwards!
-                            has_vic = any(k in modal_low for k in ("victory", "success", "succeeded"))
-                            has_def = any(k in modal_low for k in ("defeat", "failed", "failure", "unsuccessful", "no change", "no effect"))
+                            has_vic = any(k in modal_low for k in ("victory", "success", "succeeded", "wins", "won", "conquered"))
+                            has_def = any(k in modal_low for k in ("defeat", "failed", "failure", "unsuccessful", "no change", "no effect", "repelled", "stalemate"))
                             if has_def and not has_vic:
                                 modal_die = 1
                             elif has_vic and not has_def:
                                 modal_die = 6
-                            elif modal_die is None and w_die is not None and w_die.get("roll_type") == "WAR_EVENT":
-                                m_wd = re.search(r"(?:victory|defeat|roll|die)\s*[:=]?\s*([1-6])", modal_low)
+                            elif modal_die is None:
+                                m_wd = re.search(r"(?:victory|defeat|roll|die|result)\s*[:=]?\s*([1-6])", modal_low)
                                 if m_wd:
                                     modal_die = int(m_wd.group(1))
                                 else:
-                                    # Never dismiss a war_result modal while leaving shadow deadlocked on WAR_EVENT!
+                                    # Never dismiss a war_result modal with die=None (even when USSR starts directly
+                                    # from SELECT_CARD so w_die is still None): commit fallback die=2 and schedule
+                                    # an immediate post-USSR board sync to align the true war outcome!
+                                    print(
+                                        f"[vs_ai] USSR war_result die unreadable (lines={modal_lines[:12]}) -> fallback die=2 + board sync",
+                                        flush=True,
+                                    )
                                     modal_die = 2
                                     needs_post_ussr_board_sync = True
 
@@ -4184,12 +4303,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         for rec in (shadow.get("history") or [])[-3:]
                     )
                 )
+                modal_already_dismissed = False
                 if is_lingering_hl or is_dup_modal_card:
                     print(
                         f"[vs_ai] Skipping duplicate/lingering USSR modal '{modal_kind}' card=#{modal_card_id} (hl={is_lingering_hl}, dup={is_dup_modal_card}) -> dismissing only",
                         flush=True,
                     )
                 else:
+                    live_defcon_modal = detect_defcon_from_top_bar(frame)
                     # Do NOT feed an AR >= 1 Coup/War/Realign/Space modal into shadow's HEADLINE phase!
                     if (
                         shadow.get("phase") == "HEADLINE"
@@ -4199,11 +4320,32 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         sh_t = int(shadow["turn"])
                         hud_t = int(hud["turn"]) if hud.get("turn") else sh_t
                         live_t = hud_t if abs(hud_t - sh_t) <= 1 else sh_t
-                        print(f"[vs_ai] Shadow still in HEADLINE while Steam is AR{hud.get('ar')} -> reading real T{live_t} Headline Game Log first", flush=True)
-                        hl_lines = _read_latest_ussr_gamelog(hud_url, perceptor, frame, live_t, 0, retries=2)
+                        # We already extracted all AR1 modal fields above -> dismiss the dark AR1 modal FIRST
+                        # so the bottom Game Log bar is bright & unobstructed (eliminates 'stayed dark' loops!).
+                        if (
+                            has_zoomed_scoring_card_overlay(frame)
+                            if modal_kind == "scoring_result"
+                            else has_center_card_preview(frame)
+                        ):
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": f"Uncover AR1 {modal_kind}"})
+                            time.sleep(0.55)
+                        mx_pre, my_pre = find_modal_confirm_xy(frame)
+                        print(
+                            f"[vs_ai] Shadow still in HEADLINE while Steam is AR{hud.get('ar')} -> "
+                            f"dismissing AR1 '{modal_kind}' modal ({mx_pre:.3f}, {my_pre:.3f}) before reading T{live_t} Headline Game Log",
+                            flush=True,
+                        )
+                        _req(
+                            f"{hud_url}/api/click_norm",
+                            {"nx": mx_pre, "ny": my_pre, "label": f"Dismiss AR1 {modal_kind} Before Headline Log"},
+                        )
+                        modal_already_dismissed = True
+                        time.sleep(0.85)
+                        f_hl_bright = _capture_raw(hud_url) or frame
+                        hl_lines = _read_latest_ussr_gamelog(hud_url, perceptor, f_hl_bright, live_t, 0, retries=2)
                         if hl_lines:
                             _sync_ussr_from_gamelog_lines(
-                                engine_url, hl_lines, shadow, live_defcon=detect_defcon_from_top_bar(frame)
+                                engine_url, hl_lines, shadow, live_defcon=live_defcon_modal
                             )
                         _finish_current_ussr_card_substeps(engine_url)
                         shadow = _req(f"{engine_url}/summary")
@@ -4240,35 +4382,36 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         modal_country_id=modal_country_id,
                         modal_die=modal_die,
                         modal_opp_die=modal_opp_die,
-                        live_defcon=detect_defcon_from_top_bar(frame),
+                        live_defcon=live_defcon_modal,
                     )
-                mx, my = find_modal_confirm_xy(frame)
-                _ussr_need_uncover = (
-                    has_zoomed_scoring_card_overlay(frame)
-                    if modal_kind == "scoring_result"
-                    else has_center_card_preview(frame)
-                )
-                if _ussr_need_uncover:
-                    # Wait 0.65s after tapping center preview so Playdek finishes dismissing the zoomed scoring card
-                    # before clicking the right-side checkmark circle (0.964, 0.420)!
-                    if is_lingering_hl or is_dup_modal_card:
-                        _req(f"{hud_url}/api/click_norm", {"nx": 0.742, "ny": 0.750, "label": f"Toggle Preview {modal_kind}"})
-                        time.sleep(0.40)
-                    _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": f"Uncover USSR {modal_kind}"})
-                    time.sleep(0.65)
-                    f_unc_u = _capture_raw(hud_url)
-                    if f_unc_u is not None and (
-                        has_zoomed_scoring_card_overlay(f_unc_u)
+                if not modal_already_dismissed:
+                    mx, my = find_modal_confirm_xy(frame)
+                    _ussr_need_uncover = (
+                        has_zoomed_scoring_card_overlay(frame)
                         if modal_kind == "scoring_result"
-                        else has_center_card_preview(f_unc_u)
-                    ):
-                        _req(f"{hud_url}/api/click_norm", {"nx": 0.742, "ny": 0.750, "label": f"Toggle Preview2 {modal_kind}"})
-                        time.sleep(0.40)
-                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": f"Uncover2 USSR {modal_kind}"})
-                        time.sleep(0.55)
-                _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss USSR {modal_kind}"})
+                        else has_center_card_preview(frame)
+                    )
+                    if _ussr_need_uncover:
+                        # Wait 0.65s after tapping center preview so Playdek finishes dismissing the zoomed scoring card
+                        # before clicking the right-side checkmark circle (0.964, 0.420)!
+                        if is_lingering_hl or is_dup_modal_card:
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.742, "ny": 0.750, "label": f"Toggle Preview {modal_kind}"})
+                            time.sleep(0.40)
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": f"Uncover USSR {modal_kind}"})
+                        time.sleep(0.65)
+                        f_unc_u = _capture_raw(hud_url)
+                        if f_unc_u is not None and (
+                            has_zoomed_scoring_card_overlay(f_unc_u)
+                            if modal_kind == "scoring_result"
+                            else has_center_card_preview(f_unc_u)
+                        ):
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.742, "ny": 0.750, "label": f"Toggle Preview2 {modal_kind}"})
+                            time.sleep(0.40)
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": f"Uncover2 USSR {modal_kind}"})
+                            time.sleep(0.55)
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss USSR {modal_kind}"})
+                    time.sleep(0.9)
                 waits = 0
-                time.sleep(0.9)
                 continue
 
             # Check if an event interrupted USSR turn for a US decision (Marshall Plan, East European Unrest, Independent Reds, Blockade, Olympic Games, Wargames, Summit)!
@@ -5898,7 +6041,21 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             continue
 
         if intent == "confirm_done":
-            done_kws = ("donotdiscard", "donot", "return", "done", "decline", "skip", "pass", "cancel", "continue", "finish")
+            done_kws = (
+                "donotdiscard",
+                "donot",
+                "endrealign",
+                "return",
+                "done",
+                "decline",
+                "skip",
+                "pass",
+                "cancel",
+                "continue",
+                "finish",
+                "stop",
+                "end",
+            )
             if rcid == 108:
                 done_kws = ("donotdiscard", "discard", "donot", "return", "done", "confirm", "continue", "finish")
             elif rcid == 67:
@@ -5930,7 +6087,20 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         ),
                         None,
                     )
-            tx, ty = done_hit if done_hit is not None else (0.960, 0.420)
+            has_right_confirm = has_modal_confirm_circle(frame) or _has_glowing_right_circle(frame)
+            has_bottom_btn = _has_colored_continue_btn(frame)
+            if done_hit is None and not has_right_confirm and not has_bottom_btn and waits < 3:
+                # Wait briefly for post-modal 'Continue' / 'End Realignment' button to slide in instead of
+                # blindly clicking empty right edge (0.960, 0.420) and stranding remaining Realignment Ops!
+                waits += 1
+                time.sleep(0.45)
+                continue
+            if done_hit is not None:
+                tx, ty = done_hit
+            elif has_bottom_btn and not has_right_confirm:
+                tx, ty = (0.936, 0.727)
+            else:
+                tx, ty = (0.960, 0.420)
             print(f"[vs_ai] [US T{turn} AR{prop['ar']}] Confirm Done -> ({tx:.3f},{ty:.3f}) | US win {float(prop.get('us_win_prob', 0.5))*100:.1f}%", flush=True)
             _req(f"{hud_url}/api/click_norm", {"nx": tx, "ny": ty, "label": "Confirm Done"})
             _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
