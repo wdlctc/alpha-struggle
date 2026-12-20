@@ -3498,6 +3498,77 @@ def test_align_live_board_in_place_updates_and_rejects_mass_diff(monkeypatch):
     assert f_out2 is None
 
 
+def test_find_open_gamelog_popup_spans_detects_scrolled_dense_text_popup():
+    """A scrolled CIA Created* / Camp David Game Log popup with ~42% white text strokes in the
+    bottom strip (y=0.945..0.990) must still be detected by find_open_gamelog_popup_spans, while
+    a dark-navy hand tray (B - R >> 6) must still be rejected."""
+    from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popup_spans
+
+    # Bright ocean background
+    frame = np.full((1280, 2048, 3), (170, 150, 120), dtype=np.uint8)
+    # Dark-navy hand tray on left-center (must NOT be detected!)
+    frame[int(0.75 * 1280) : 1280, int(0.25 * 2048) : int(0.45 * 2048)] = (95, 55, 40)
+    # Charcoal Game Log popup at x=[0.70..0.89], y=[0.70..0.995]
+    x0, x1 = int(0.70 * 2048), int(0.89 * 2048)
+    frame[int(0.70 * 1280) : int(0.995 * 1280), x0:x1] = (45, 45, 45)
+    # Pack ~42% bright beige/white text rows across y=0.945..0.990 (dropping m_bot to ~0.58)
+    for row in range(int(0.945 * 1280), int(0.990 * 1280)):
+        if row % 5 in (0, 1):
+            frame[row, x0 + 10 : x1 - 10] = (210, 215, 220)
+
+    spans = find_open_gamelog_popup_spans(frame)
+    assert len(spans) == 1
+    assert 0.68 <= spans[0][0] <= 0.71
+    assert 0.88 <= spans[0][1] <= 0.90
+
+
+def test_gamelog_stayed_dark_fallback_clicks_top_header_before_bottom_tab(monkeypatch):
+    """When a scrolled Game Log popup stays dark after _ensure_gamelog_popups_closed, the brightness
+    fallback must click the TOP close header bar (y=0.712, safely right of the floating card dock)
+    instead of clicking the bottom tab (y=0.972, which sits inside the scrolled body)."""
+    import scripts.play_vs_steam_ai as pvs
+
+    clicks: list[tuple[float, float, str]] = []
+    bright_f = np.full((1280, 2048, 3), (150, 145, 140), dtype=np.uint8)
+    dark_f = np.full((1280, 2048, 3), (45, 45, 45), dtype=np.uint8)
+    state = {"closed": False}
+
+    def _fake_capture(_url):
+        return bright_f if state["closed"] else dark_f
+
+    def _fake_req(url, body=None, method="POST"):
+        if isinstance(body, dict) and "nx" in body:
+            nx, ny, lbl = float(body["nx"]), float(body["ny"]), str(body.get("label", ""))
+            clicks.append((nx, ny, lbl))
+            if abs(ny - 0.712) < 0.01:
+                state["closed"] = True
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_capture_raw", _fake_capture)
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    monkeypatch.setattr(pvs, "_drag_norm", lambda *a, **kw: False)
+    monkeypatch.setattr(pvs, "_ensure_gamelog_popups_closed", lambda *_a, **kw: kw.get("initial_frame"))
+    monkeypatch.setattr(pvs, "_find_opened_gamelog_popup_xspan", lambda _f, _tx: (0.70, 0.89))
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    def _fake_ocr(_p, _f, roi):
+        if roi[1] >= 0.90:
+            return [("Turn3,Headline", 0.95, (0.792, 0.956))]
+        return [
+            ("USSRHeadlinesFormosan", 0.95, (0.79, 0.74)),
+            ("USHeadlinesCIACreated*", 0.95, (0.79, 0.78)),
+        ]
+
+    monkeypatch.setattr(pvs, "ocr_roi", _fake_ocr)
+    lines = pvs._read_latest_ussr_gamelog("http://fake", None, bright_f, turn=3, ar=0)
+    assert lines is not None
+    close_clicks = [c for c in clicks if "Close" in c[2] or "Toggle" in c[2]]
+    assert len(close_clicks) == 1
+    assert abs(close_clicks[0][1] - 0.712) < 0.005  # Clicked TOP header bar, NOT y=0.972!
+    assert close_clicks[0][0] >= 0.795  # Avoided floating card dock [0.70..0.785]!
+
+
+
 
 
 

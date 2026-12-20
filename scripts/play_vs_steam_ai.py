@@ -1666,12 +1666,37 @@ def _read_latest_ussr_gamelog(
         if pre_tab_luma is not None and post_img is not None:
             post_luma = _tab_above_luma(post_img, float(target_xy[0]))
             if post_luma is not None and (pre_tab_luma - post_luma >= 12.0):
-                print(
-                    f"[vs_ai] Game Log popup above tab x={target_xy[0]:.3f} stayed dark ({pre_tab_luma:.0f}->{post_luma:.0f}) -> toggling tab closed",
-                    flush=True,
-                )
-                _req(f"{hud_url}/api/click_norm", {"nx": target_xy[0], "ny": 0.972, "label": "Toggle Close USSR Game Log"})
-                time.sleep(0.35)
+                # Playdek's open/scrolled Game Log popups ONLY close when clicking their TOP HEADER BAR (y=0.712) —
+                # clicking the bottom tab (y=0.972) lands inside the scrolled body and leaves the popup open over the
+                # floating card dock! Try the safe top header bar first (using exact_span if known), verify brightness
+                # recovery, and only fall back to center header / bottom tab if still dark.
+                if exact_span is not None:
+                    ex_cx = min(0.95, max(0.08, 0.5 * (exact_span[0] + exact_span[1])))
+                    safe_hx = _safe_gamelog_header_click_x(exact_span[0], exact_span[1], ex_cx)
+                    close_attempts = [
+                        (safe_hx, 0.712, "Close Scrolled Game Log Header"),
+                        (round(ex_cx, 4), 0.712, "Close Scrolled Game Log Center Header"),
+                        (float(target_xy[0]), 0.972, "Toggle Close USSR Game Log"),
+                    ]
+                else:
+                    tx_clamped = round(min(0.95, max(0.06, float(target_xy[0]))), 4)
+                    close_attempts = [
+                        (tx_clamped, 0.712, "Close USSR Game Log Header"),
+                        (tx_clamped, 0.972, "Toggle Close USSR Game Log"),
+                    ]
+                for cx_c, cy_c, lbl_c in close_attempts:
+                    print(
+                        f"[vs_ai] Game Log popup above tab x={target_xy[0]:.3f} stayed dark ({pre_tab_luma:.0f}->{post_luma:.0f}) -> clicking ({cx_c:.3f}, {cy_c:.3f})",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": cx_c, "ny": cy_c, "label": lbl_c})
+                    time.sleep(0.35)
+                    f_after_c = _capture_raw(hud_url)
+                    if f_after_c is not None:
+                        luma_after_c = _tab_above_luma(f_after_c, float(target_xy[0]))
+                        if luma_after_c is None or (pre_tab_luma - luma_after_c < 12.0):
+                            break
+                        post_luma = luma_after_c
     if len(lines) < 2 and subtitle_lines:
         lines = [target_hdr] + subtitle_lines
     return lines if len(lines) >= 2 else None
@@ -2995,13 +3020,18 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             if scr_kind not in ("game_over", "offline_game_list", "main_menu") and (
                 abs(int(shadow.get("vp", 0))) >= 20 or live_vp_20
             ):
-                for _t_try in range(2):
-                    if _has_colored_continue_btn(frame):
+                # Playdek's walk-off Headline / Scoring / Space Race 20 VP animation (card preview + VP tally +
+                # Continue banner -> "GAME RESULTS") can take 3-5s; allow up to 6 steps and dismiss center card
+                # previews so a real 20 VP win is never misclassified as a phantom terminal!
+                for _t_try in range(6):
+                    if has_center_card_preview(frame):
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Final Card Preview"})
+                    elif _has_colored_continue_btn(frame):
                         _req(f"{hud_url}/api/click_norm", {"nx": 0.936, "ny": 0.7266, "label": "Advance Final Victory Banner"})
                     elif _has_glowing_right_circle(frame) or has_modal_confirm_circle(frame):
                         mx, my = find_modal_confirm_xy(frame)
                         _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Final Result Modal"})
-                    time.sleep(1.1)
+                    time.sleep(1.0)
                     f_term = _capture_raw(hud_url)
                     if f_term is None:
                         break
@@ -3574,6 +3604,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         f_fc_gl = _ensure_gamelog_popups_closed(hud_url, frame, reason="before_floating_card")
                         if f_fc_gl is not None:
                             frame = f_fc_gl
+                    elif waits >= 2 and waits % 3 == 2:
+                        # If a scrolled Game Log popup over the floating dock missed span detection, its body
+                        # right of the card (x=[0.76..0.88], y=[0.74..0.90]) stays dark -> click its safe header!
+                        hh_fc, ww_fc = frame.shape[:2]
+                        r_patch = frame[int(0.74 * hh_fc) : int(0.90 * hh_fc), int(0.76 * ww_fc) : int(0.88 * ww_fc)]
+                        if r_patch.size > 0 and float(cv2.cvtColor(r_patch, cv2.COLOR_BGR2GRAY).mean()) < 90.0:
+                            print("[vs_ai] Dark lingering Game Log popup over floating dock -> clicking header (0.845, 0.712)", flush=True)
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.845, "ny": 0.712, "label": "Close Lingering Popup Over Floating Card"})
+                            time.sleep(0.35)
+                        else:
+                            print("[vs_ai] Clearing possible Game Log tooltip covering floating card -> (0.120, 0.700)", flush=True)
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": "Clear Tooltip"})
+                            time.sleep(0.35)
                     elif waits == 1 or (waits > 1 and waits % 4 == 0):
                         print("[vs_ai] Clearing possible Game Log tooltip covering floating card -> (0.120, 0.700)", flush=True)
                         _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": "Clear Tooltip"})
@@ -3751,6 +3794,31 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         continue
                     modal_mode = "event"
                 elif modal_kind == "space_result":
+                    # Own US Headline auto-space event (e.g. #18 Captured Nazi Scientist*, #80 One Small Step) pops
+                    # 'AUTO SUCCESS!' while shadow still awaits USSR's Headline card -> dismiss without syncing as USSR!
+                    sp_flat = re.sub(r"[^a-z]", "", " ".join(modal_lines).lower())
+                    us_hl_sp_id = None
+                    if shadow.get("phase") == "HEADLINE":
+                        for rec in reversed(shadow.get("history", [])[-4:]):
+                            m_hl = re.search(r"SelectCard #(\d+)", str(rec.get("action_name", "")))
+                            if m_hl and rec.get("side") == "US":
+                                us_hl_sp_id = int(m_hl.group(1))
+                                break
+                    if (
+                        shadow.get("phase") == "HEADLINE"
+                        and us_hl_sp_id in (18, 80)
+                        and (
+                            "autosuccess" in sp_flat
+                            or (us_hl_sp_id == 18 and "capturednazi" in sp_flat)
+                            or (us_hl_sp_id == 80 and "onesmallstep" in sp_flat)
+                        )
+                    ):
+                        print(f"[vs_ai] Space AUTO SUCCESS modal belongs to US Headline #{us_hl_sp_id} -> dismissing only", flush=True)
+                        mx_sp, my_sp = find_modal_confirm_xy(frame)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx_sp, "ny": my_sp, "label": "Dismiss Own Headline Space Modal"})
+                        waits = 0
+                        time.sleep(0.9)
+                        continue
                     era_excl = _era_excluded_card_ids(int(shadow.get("turn", 10)))
                     us_hand_ids_sp = {int(c["id"]) for c in (shadow.get("us_hand") or [])}
                     eff_s = {str(e).upper() for e in (shadow.get("active_effects") or [])}
@@ -3849,14 +3917,21 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     else:
                         modal_mode = "event"
                         modal_die = count_playdek_die_pips(frame)
-                        if modal_die is None and modal_kind == "war_result" and w_die is not None and w_die.get("roll_type") == "WAR_EVENT":
-                            m_wd = re.search(r"(?:victory|defeat|roll|die)\s*[:=]?\s*([1-6])", modal_low)
-                            if m_wd:
-                                modal_die = int(m_wd.group(1))
-                            elif any(k in modal_low for k in ("victory", "success")):
-                                modal_die = 6
-                            elif any(k in modal_low for k in ("defeat", "failed", "failure")):
+                        if modal_kind == "war_result":
+                            # Playdek explicitly displays 'VICTORY' or 'DEFEAT' on War Event modals (#11 Korean War,
+                            # #13 Arab-Israeli War, #24 Indo-Pakistani War, #36 Brush War, #102 Iran-Iraq War).
+                            # War outcomes are binary (win vs lose) — override any miscounted pip so e.g. a failed
+                            # Korean War showing 'DEFEAT' can NEVER commit die=6 and flip South Korea / VP backwards!
+                            has_vic = any(k in modal_low for k in ("victory", "success"))
+                            has_def = any(k in modal_low for k in ("defeat", "failed", "failure"))
+                            if has_def and not has_vic:
                                 modal_die = 1
+                            elif has_vic and not has_def:
+                                modal_die = 6
+                            elif modal_die is None and w_die is not None and w_die.get("roll_type") == "WAR_EVENT":
+                                m_wd = re.search(r"(?:victory|defeat|roll|die)\s*[:=]?\s*([1-6])", modal_low)
+                                if m_wd:
+                                    modal_die = int(m_wd.group(1))
 
                     if modal_country_id is None:
                         mid_boxes = ocr_roi(perceptor, frame, [0.35, 0.20, 0.72, 0.42])
