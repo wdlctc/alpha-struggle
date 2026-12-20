@@ -3885,6 +3885,58 @@ def test_read_single_country_tile_detects_occupied_vs_empty(monkeypatch):
     assert iss.read_single_country_tile(None, frame, 0.225, 0.729, 82) == (0, 2)
 
 
+def test_subtitle_only_ussr_gamelog_defaults_to_safe_influence_not_event(monkeypatch):
+    """When _read_latest_ussr_gamelog falls back to a 2-line bottom tab subtitle (e.g. ['Turn7,USSRAR3', 'ArmsRace'])
+    with no Event:/Ops body, non-scoring cards must default to OPS_INFLUENCE rather than triggering a phantom Event."""
+    import scripts.play_vs_steam_ai as pvs
+
+    chosen_modes: list[str] = []
+    stage = {"dt": "SELECT_CARD"}
+
+    def _fake_req(url, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return {
+                "phase": "ACTION_ROUND",
+                "turn": 7,
+                "ar": 3,
+                "decision_player": "USSR" if stage["dt"] != "DONE" else "US",
+                "decision_type": stage["dt"],
+                "resolving_card_id": 0,
+                "pending_op_card_id": 39 if stage["dt"] != "SELECT_CARD" else 0,
+                "us_hand": [],
+                "active_effects": [],
+                "defcon": 2,
+                "vp": 14,
+                "waiting_for_die": None,
+                "is_terminal": False,
+            }
+        if url.endswith("/ensure_card_in_hand"):
+            return {"ok": True}
+        if url.endswith("/legal_actions"):
+            if stage["dt"] == "SELECT_CARD":
+                return {"actions": [{"flat_action_id": 1, "target_card_id": 39, "action_name": "SelectCard #39"}]}
+            return {
+                "actions": [
+                    {"flat_action_id": 10, "semantic_button": "play_mode_event", "action_name": "EVENT"},
+                    {"flat_action_id": 11, "semantic_button": "play_mode_ops_influence", "action_name": "OPS_INFLUENCE"},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            fid = int(body["flat_action_id"])
+            if fid == 1:
+                stage["dt"] = "SELECT_PLAY_MODE"
+                return {"record": {"action_name": "SelectCard #39", "vp": 14, "defcon": 2}}
+            chosen_modes.append("EVENT" if fid == 10 else "OPS_INFLUENCE")
+            stage["dt"] = "DONE"
+            return {"record": {"action_name": chosen_modes[-1], "vp": 14, "defcon": 2}}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    pvs._sync_ussr_from_gamelog_lines("http://fake", ["Turn7,USSRAR3", "ArmsRace"], _fake_req("/summary"))
+    assert chosen_modes == ["OPS_INFLUENCE"]
+
+
+
 
 
 

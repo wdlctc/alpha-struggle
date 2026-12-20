@@ -946,6 +946,10 @@ def _sync_ussr_from_gamelog_lines(
             mode = "event"
         elif "ussr+" in low_ns:
             mode = "influence"
+        elif len(lines) <= 2 and int(summary.get("pending_op_card_id", 0)) not in SCORING_CARD_IDS:
+            # Body-less 2-line bottom tab subtitle fallback (e.g. ['Turn7,USSRAR3', 'ArmsRace'] when the popup
+            # body failed to open): default to safe OPS_INFLUENCE rather than risking a phantom permanent USSR Event!
+            mode = "influence"
         else:
             mode = "event"
 
@@ -3094,6 +3098,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
     last_read_log_key: tuple[int, int] | None = None
     last_board_sync_key: tuple[int, int] | None = None
     needs_post_ussr_board_sync: bool = False
+    needs_us_hand_resync: bool = False
     gamelog_exact_countries: dict[int, tuple[int, int]] = {}
     gamelog_exact_turn: int = 0
     last_tehran_sync_key: tuple[int, int] | None = None
@@ -4612,7 +4617,17 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     if d1 is None or d2 is None:
                         d1, d2 = (d1 or 4), (d2 or 3)
                 else:
-                    d1 = count_playdek_die_pips(frame)
+                    if str(w_die.get("roll_type", "")).upper() == "WAR_EVENT":
+                        # War outcomes (#36 Brush War, #24 Indo-Pakistani War) are binary: Playdek's explicit
+                        # 'VICTORY' / 'DEFEAT' banner text overrides any miscounted die pip!
+                        has_vic_u = any(k in die_joined for k in ("victory", "success"))
+                        has_def_u = any(k in die_joined for k in ("defeat", "failed", "failure"))
+                        if has_def_u and not has_vic_u:
+                            d1 = 1
+                        elif has_vic_u and not has_def_u:
+                            d1 = 6
+                    if d1 is None:
+                        d1 = count_playdek_die_pips(frame)
                     if d1 is None:
                         parsed = parse_die_rolls_from_text(die_texts, needs_two_dice=False)
                         d1 = parsed.roller_die or (5 if "success" in die_joined or "victory" in die_joined else 2)
@@ -4684,6 +4699,29 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 needs_post_ussr_board_sync = False
                 if f_sync is not None:
                     frame = f_sync
+
+        # After #77 "Ask Not What Your Country Can Do For You..." draws random replacement cards on Steam,
+        # immediately sync US's REAL newly-drawn hand before the very next AlphaStruggle decision!
+        if (
+            needs_us_hand_resync
+            and shadow.get("decision_type") == "SELECT_CARD"
+            and int(shadow.get("resolving_card_id", 0)) == 0
+            and not has_center_card_preview(frame)
+            and not has_modal_confirm_circle(frame)
+            and not _has_colored_continue_btn(frame)
+        ):
+            raw_an = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
+            clean_an = _dedup_cards(raw_an)
+            live_an_ids = [int(c["card_id"]) for c in clean_an if int(c["card_id"]) != 6]
+            expected_an = len([c for c in (shadow.get("us_hand") or []) if int(c["id"]) != 6])
+            if live_an_ids and len(live_an_ids) >= max(1, expected_an - 1):
+                _req(f"{engine_url}/sync_observed_hand", {"side": "US", "card_ids": live_an_ids})
+                print(
+                    f"[vs_ai] Post-Ask-Not US hand resynced ({len(live_an_ids)} cards): {[c['name'] for c in clean_an if int(c['card_id']) != 6]}",
+                    flush=True,
+                )
+                shadow = _req(f"{engine_url}/summary")
+                needs_us_hand_resync = False
 
         # Grain Sales to Soviets (#67): sync Steam's REAL randomly drawn USSR hand card into shadow's
         # `pending_op_card` BEFORE querying AlphaStruggle so the model evaluates the REAL stolen card and
@@ -5838,6 +5876,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             print(f"[vs_ai] [US T{turn} AR{prop['ar']}] Confirm Done -> ({tx:.3f},{ty:.3f}) | US win {float(prop.get('us_win_prob', 0.5))*100:.1f}%", flush=True)
             _req(f"{hud_url}/api/click_norm", {"nx": tx, "ny": ty, "label": "Confirm Done"})
             _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+            if rcid == 77:
+                needs_us_hand_resync = True
             steps += 1
             waits = 0
             time.sleep(0.55 if rcid == 67 else 0.35)
