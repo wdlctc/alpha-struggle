@@ -1,0 +1,98 @@
+# AlphaStruggle v7 (7x H100 80GB | Scaled 37M Side-Split + Public Bayesian Card-Counting + Anti-Plateau Schedule):
+#   Designed directly to break ALL 4 empirical bottlenecks diagnosed from v6 (1,825.9 Elo):
+#     1. Model Capacity Scale-Up (2.4x v6):
+#          d_model=384, n_layers=8, n_heads=6 (64/head), ff_mult=4 (1536), max_attended_cards=40
+#          -> ~18.5M/tower x 2 (US + USSR side_split) = ~37.0M total params, breaking v6's vf_loss=0.0271 wall!
+#     2. Reshuffle- & Era-Aware Public Card Counting + Upgraded Per-Card Opponent-Hand Head:
+#          - use_card_belief=true: 4-dim strictly-public Bayesian tracker (p_opp_bayes, unseen_turns_norm,
+#            is_fresh_reshuffle, is_new_era_arrival), aligned with DeepStruggle C++ reveal_both_hands()
+#            on reshuffles & exact held-card Bayesian updating across Turn 4/8 era additions & multi-turn survival
+#          - use_per_card_opp_hand_head=true: predicts each card's opponent-hand logit from [card_repr[c], glob_repr]
+#            instead of squeezing all 110 cards from a single global vector
+#          - Saved-State Practice snapshots & restores exact public belief states alongside GameState!
+#     3. Late-Stage LR + Entropy Annealing (fixes v6's locked KL=0.0055 & ent=0.511):
+#          - 4th LR halving at u=26,000 (lr_halve_updates: [4000, 8000, 14000, 26000] -> final 1.25e-5 / 1.875e-5)
+#          - Smooth linear entropy annealing u=20,000..38,000 down to 0.4x (macro 0.025->0.010, micro 0.008->0.0032)
+#     4. 4x Wider PFSP Historical Pool (fixes v6's 1,920-step near-kin cycling):
+#          - pool_add_every=120, pool_max_size=64 -> 7,680-update (~1B decisions) historical opponent span
+#     5. Keeps ALL proven v6 wins + zero-loss MLSys speedups:
+#          - Pure standard Turn-1 full games + Saved-State Practice (25%), NO Turn-8 scenario skew
+#          - 4-dim Core DEFCON + 4-dim Card Event Status + torch.compile(_forward_single) + Fused AdamW + GPU batch
+seed: 2031
+device: cuda
+
+model:
+  d_model: 384
+  n_layers: 8
+  n_heads: 6
+  ff_mult: 4
+  max_attended_cards: 40
+  separate_macro_micro: true
+  use_consequences: true
+  use_entity_identities: true
+  use_privileged_critic: true
+  priv_dropout: 0.1
+  use_hl_gauss: true
+  hl_bins: 128
+  hl_min: -1.5
+  hl_max: 1.5
+  hl_detach_trunk: false
+  use_opp_hand_aux: true
+  recycle: false
+  side_split: true
+  use_card_defcon_features: true
+  use_card_event_status: true
+  use_card_belief: true
+  use_per_card_opp_hand_head: true
+
+ppo:
+  clip_eps: 0.2
+  ppo_epochs: 2
+  minibatch_size: 2048
+  grad_accum_steps: 1
+  target_kl: 0.03
+  value_loss_coef: 0.5
+  hl_value_loss_coef: 0.25
+  opp_hand_aux_coef: 0.25
+  ent_coef_macro: 0.025
+  ent_coef_micro: 0.008
+  ent_anneal_start_update: 20000
+  ent_anneal_end_update: 38000
+  ent_min_scale: 0.40
+  max_grad_norm: 1.0
+  separate_adv_norm: true
+  adam_lr: 2.0e-4
+  muon_lr: 3.0e-4
+  use_muon: true
+  ema_decay: 0.999
+  ema_warmup_steps: 100
+  use_bf16: true
+  compile_model: true
+
+train:
+  total_updates: 40000
+  decisions_per_update: 65536
+  num_envs_per_rank: 512
+  self_play_ratio: 0.70
+  pfsp_uniform_mix: 0.05
+  obs_features: 4
+  gamma: 1.0
+  gae_lambda: 0.95
+  # Phase 2: AlphaDefect Two-Timescale SMDP GAE
+  two_timescale_gae: true
+  macro_lambda: 0.95
+  cut_micro_at_macro: true
+  # Phase 2: Saved-State Mid/Late-War & DEFCON-2 Practice (25% of self-play envs, with belief snapshots)
+  practice_ratio: 0.25
+  practice_capacity: 512
+  late_war_scenario_ratio: 0.0
+  # 4x wider historical PFSP span (64 x 120 = 7,680 updates ~= 1B decisions)
+  pool_add_every: 120
+  pool_max_size: 64
+  eval_every: 200
+  eval_seed_pairs: 25
+  eval_batch_envs: 50
+  eval_opponents: ["e8_300m", "e8_1b", "e8_13b_1539", "e81_b6_1573", "e9_20b_1636"]
+  save_every: 200
+  lr_halve_updates: [4000, 8000, 14000, 26000]
+  max_decisions_per_update: 131072

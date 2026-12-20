@@ -47,6 +47,7 @@ from .features import (
     ACT_ROLL_DIE,
     BASE_ACTION_SIZE,
     BOARD_FEAT_DIM,
+    CARD_BELIEF_DIM,
     CARD_DEFCON_FEAT_DIM,
     CARD_EVENT_STATUS_DIM,
     CARD_FEAT_DIM,
@@ -146,6 +147,10 @@ class ModelConfig:
     use_card_defcon_features: bool = False
     # Exact 4-dim card event prerequisite / cancellation / safe-for-Ops status features (v5)
     use_card_event_status: bool = False
+    # Exact 4-dim public Bayesian reshuffle / era / held-card belief features (v7)
+    use_card_belief: bool = False
+    # Upgraded per-card factored opponent-hand prediction head reading [card_repr[c], glob_repr] (v7)
+    use_per_card_opp_hand_head: bool = False
 
 
 class _CandidateScorer(nn.Module):
@@ -214,6 +219,20 @@ class _CandidateScorer(nn.Module):
         return self.out(h).squeeze(-1)  # (B, 220)
 
 
+class _PerCardOppHandHead(nn.Module):
+    """Per-card opponent-hand predictor combining each card's encoded token with global context."""
+
+    def __init__(self, d: int):
+        super().__init__()
+        self.proj_card = nn.Linear(d, d, bias=False)
+        self.proj_glob = nn.Linear(d, d, bias=True)
+        self.out = nn.Linear(d, 1)
+
+    def forward(self, card_repr: torch.Tensor, glob_repr: torch.Tensor) -> torch.Tensor:
+        h = F.gelu(self.proj_card(card_repr) + self.proj_glob(glob_repr).unsqueeze(1))
+        return self.out(h).squeeze(-1)  # (B, 110)
+
+
 class AlphaStruggleNet(nn.Module):
     """AlphaDefect-style Entity-Record Transformer for Twilight Struggle."""
 
@@ -273,6 +292,9 @@ class AlphaStruggleNet(nn.Module):
         if self.cfg.use_card_event_status:
             self.card_event_status_proj = nn.Linear(CARD_EVENT_STATUS_DIM, d, bias=False)
             nn.init.zeros_(self.card_event_status_proj.weight)
+        if self.cfg.use_card_belief:
+            self.card_belief_proj = nn.Linear(CARD_BELIEF_DIM, d, bias=False)
+            nn.init.zeros_(self.card_belief_proj.weight)
 
         # AlphaDefect-style identity-binding MLP before card-zone pooling (residual, zero-init out)
         self.bind_pool_in = nn.Linear(d, 2 * d)
@@ -327,6 +349,9 @@ class AlphaStruggleNet(nn.Module):
             if self.cfg.use_card_event_status:
                 self.priv_event_status_proj = nn.Linear(CARD_EVENT_STATUS_DIM, d, bias=False)
                 nn.init.zeros_(self.priv_event_status_proj.weight)
+            if self.cfg.use_card_belief:
+                self.priv_belief_proj = nn.Linear(CARD_BELIEF_DIM, d, bias=False)
+                nn.init.zeros_(self.priv_belief_proj.weight)
             self.priv_scalar_proj = nn.Linear(14, d)
             self.priv_fuse = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, d))
             nn.init.zeros_(self.priv_fuse[2].weight)
@@ -354,7 +379,10 @@ class AlphaStruggleNet(nn.Module):
 
         # Auxiliary Opponent-Hand Prediction head (from PUBLIC representations only)
         if self.cfg.use_opp_hand_aux:
-            self.opp_hand_head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, NUM_CARDS))
+            if self.cfg.use_per_card_opp_hand_head:
+                self.opp_hand_head: nn.Module = _PerCardOppHandHead(d)
+            else:
+                self.opp_hand_head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, NUM_CARDS))
 
         # Optional dedicated USSR twin tower (`self` handles US rows, `self.ussr_net` handles USSR rows)
         if self.cfg.side_split:
@@ -387,6 +415,8 @@ class AlphaStruggleNet(nn.Module):
             suffixes.extend(("card_defcon_proj.weight", "priv_defcon_proj.weight"))
         if self.cfg.use_card_event_status:
             suffixes.extend(("card_event_status_proj.weight", "priv_event_status_proj.weight"))
+        if self.cfg.use_card_belief:
+            suffixes.extend(("card_belief_proj.weight", "priv_belief_proj.weight"))
         if not suffixes:
             return False
         return any(key == s or key.endswith("." + s) for s in suffixes)
@@ -429,6 +459,7 @@ class AlphaStruggleNet(nn.Module):
         obs: torch.Tensor,
         action_mask: torch.Tensor | None,
         recycle_delta: dict[str, torch.Tensor] | None = None,
+        card_belief: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         B = obs.shape[0]
         device = obs.device
@@ -473,6 +504,13 @@ class AlphaStruggleNet(nn.Module):
                 board, cards, glob, self.card_side, self.card_is_scoring
             )
             card_e = card_e + self.card_event_status_proj(card_event_status)
+        card_belief_t: torch.Tensor | None = None
+        if self.cfg.use_card_belief:
+            if card_belief is not None:
+                card_belief_t = card_belief.to(device=device, dtype=dtype)
+            else:
+                card_belief_t = torch.zeros(B, NUM_CARDS, CARD_BELIEF_DIM, device=device, dtype=dtype)
+            card_e = card_e + self.card_belief_proj(card_belief_t)
 
         # 4. Five pooled card-zone slots with AlphaDefect identity-binding residual MLP
         card_bound = card_e + self.bind_pool_out(F.gelu(self.bind_pool_in(card_e)))  # (B, 110, d)
@@ -505,7 +543,9 @@ class AlphaStruggleNet(nn.Module):
             card_e = card_e + recycle_delta["card"]
 
         # 6. Select up to max_attended_cards salient cards to enter Transformer attention
-        sal_idx, sal_valid = select_attended_cards(cards, action_mask, self.cfg.max_attended_cards)
+        sal_idx, sal_valid = select_attended_cards(
+            cards, action_mask, self.cfg.max_attended_cards, card_belief=card_belief_t
+        )
         d_model = card_e.shape[-1]
         sal_card_e = torch.gather(card_e, 1, sal_idx.unsqueeze(-1).expand(-1, -1, d_model))  # (B, M, d)
 
@@ -547,6 +587,7 @@ class AlphaStruggleNet(nn.Module):
             "raw_glob": glob,
             "card_defcon": card_defcon,
             "card_event_status": card_event_status,
+            "card_belief": card_belief_t,
         }
 
     def _score_candidates(self, enc: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -584,6 +625,7 @@ class AlphaStruggleNet(nn.Module):
         dtype: torch.dtype,
         card_defcon: torch.Tensor | None = None,
         card_event_status: torch.Tensor | None = None,
+        card_belief: torch.Tensor | None = None,
     ) -> torch.Tensor:
         d = self.cfg.d_model
         if not self.cfg.use_privileged_critic or opp_true_hand is None:
@@ -592,8 +634,10 @@ class AlphaStruggleNet(nn.Module):
         h = opp_true_hand.to(device=device, dtype=dtype)  # (B, 110)
         card_vecs = self.priv_card_emb.weight + self.priv_content_proj(self.card_content.to(dtype))  # (110, d)
         cnt = h.sum(dim=-1, keepdim=True).clamp(min=1.0)
-        use_dyn = (self.cfg.use_card_defcon_features and card_defcon is not None) or (
-            self.cfg.use_card_event_status and card_event_status is not None
+        use_dyn = (
+            (self.cfg.use_card_defcon_features and card_defcon is not None)
+            or (self.cfg.use_card_event_status and card_event_status is not None)
+            or (self.cfg.use_card_belief and card_belief is not None)
         )
         if use_dyn:
             dyn_vecs = card_vecs.unsqueeze(0).expand(batch_size, -1, -1)  # (B, 110, d)
@@ -601,6 +645,8 @@ class AlphaStruggleNet(nn.Module):
                 dyn_vecs = dyn_vecs + self.priv_defcon_proj(card_defcon)
             if self.cfg.use_card_event_status and card_event_status is not None:
                 dyn_vecs = dyn_vecs + self.priv_event_status_proj(card_event_status)
+            if self.cfg.use_card_belief and card_belief is not None:
+                dyn_vecs = dyn_vecs + self.priv_belief_proj(card_belief)
             hand_pool = torch.bmm(h.unsqueeze(1), dyn_vecs).squeeze(1) / cnt  # (B, d)
         else:
             hand_pool = torch.matmul(h, card_vecs) / cnt  # (B, d)
@@ -628,10 +674,11 @@ class AlphaStruggleNet(nn.Module):
         obs: torch.Tensor,
         action_mask: torch.Tensor | None = None,
         opp_true_hand: torch.Tensor | None = None,
+        card_belief: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Single-tower forward pass (used directly when `side_split=False` or on a single side's rows)."""
         base_mask = action_mask[:, :BASE_ACTION_SIZE] if action_mask is not None else None
-        enc = self._encode_public(obs, base_mask)
+        enc = self._encode_public(obs, base_mask, card_belief=card_belief)
         logits = self._score_candidates(enc)
 
         # Optional AlphaDefect-style recycling pass (no grad through pass 1, policy-only feedback)
@@ -653,7 +700,7 @@ class AlphaStruggleNet(nn.Module):
                 "card": self.rcy_card_proj(card_stat),
                 "country": self.rcy_country_proj(country_stat),
             }
-            enc = self._encode_public(obs, base_mask, recycle_delta=rec)
+            enc = self._encode_public(obs, base_mask, recycle_delta=rec, card_belief=card_belief)
             logits = self._score_candidates(enc)
 
         if base_mask is not None:
@@ -670,6 +717,7 @@ class AlphaStruggleNet(nn.Module):
                 g.dtype,
                 card_defcon=enc["card_defcon"],
                 card_event_status=enc["card_event_status"],
+                card_belief=enc["card_belief"],
             )
             val_in = torch.cat([g, priv], dim=-1)
         else:
@@ -705,7 +753,10 @@ class AlphaStruggleNet(nn.Module):
             out["value"] = 0.5 * (v_scalar + v_hl)
 
         if self.cfg.use_opp_hand_aux:
-            out["opp_hand_logits"] = self.opp_hand_head(g)
+            if self.cfg.use_per_card_opp_hand_head:
+                out["opp_hand_logits"] = self.opp_hand_head(enc["card"], g)
+            else:
+                out["opp_hand_logits"] = self.opp_hand_head(g)
 
         return out
 
@@ -715,16 +766,22 @@ class AlphaStruggleNet(nn.Module):
         obs: torch.Tensor,
         action_mask: torch.Tensor | None,
         opp_true_hand: torch.Tensor | None,
+        card_belief: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         if tower.training and tower._compiled_forward_single is not None:
-            return tower._compiled_forward_single(obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
-        return tower._forward_single(obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
+            return tower._compiled_forward_single(
+                obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
+            )
+        return tower._forward_single(
+            obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
+        )
 
     def forward(
         self,
         obs: torch.Tensor,
         action_mask: torch.Tensor | None = None,
         opp_true_hand: torch.Tensor | None = None,
+        card_belief: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Forward pass.
 
@@ -732,21 +789,27 @@ class AlphaStruggleNet(nn.Module):
         and USSR rows (`obs[:, 3785] <= 0.5`) through `self.ussr_net` at 1.0x FLOPs per decision.
         """
         if self.ussr_net is None:
-            return self._run_tower(self, obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
+            return self._run_tower(
+                self, obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
+            )
 
         is_us = obs[:, GLOBAL_SLICE.start + 61] > 0.5
         i_us = torch.nonzero(is_us, as_tuple=False).squeeze(-1)
         i_ussr = torch.nonzero(~is_us, as_tuple=False).squeeze(-1)
 
         if i_ussr.numel() == 0:
-            out = self._run_tower(self, obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
+            out = self._run_tower(
+                self, obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
+            )
             if self.training:
                 zero_touch = sum(p.sum() for p in self.ussr_net.parameters()) * 0.0
                 out["value_scalar"] = out["value_scalar"] + zero_touch
             return out
 
         if i_us.numel() == 0:
-            out = self._run_tower(self.ussr_net, obs, action_mask=action_mask, opp_true_hand=opp_true_hand)
+            out = self._run_tower(
+                self.ussr_net, obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
+            )
             if self.training:
                 zero_touch = sum(
                     p.sum() for n, p in self.named_parameters() if not n.startswith("ussr_net.")
@@ -758,9 +821,15 @@ class AlphaStruggleNet(nn.Module):
         m_ussr = action_mask.index_select(0, i_ussr) if action_mask is not None else None
         p_us = opp_true_hand.index_select(0, i_us) if opp_true_hand is not None else None
         p_ussr = opp_true_hand.index_select(0, i_ussr) if opp_true_hand is not None else None
+        b_us = card_belief.index_select(0, i_us) if card_belief is not None else None
+        b_ussr = card_belief.index_select(0, i_ussr) if card_belief is not None else None
 
-        out_us = self._run_tower(self, obs.index_select(0, i_us), action_mask=m_us, opp_true_hand=p_us)
-        out_ussr = self._run_tower(self.ussr_net, obs.index_select(0, i_ussr), action_mask=m_ussr, opp_true_hand=p_ussr)
+        out_us = self._run_tower(
+            self, obs.index_select(0, i_us), action_mask=m_us, opp_true_hand=p_us, card_belief=b_us
+        )
+        out_ussr = self._run_tower(
+            self.ussr_net, obs.index_select(0, i_ussr), action_mask=m_ussr, opp_true_hand=p_ussr, card_belief=b_ussr
+        )
 
         order = torch.argsort(torch.cat([i_us, i_ussr], dim=0))
         return {
@@ -775,9 +844,10 @@ class AlphaStruggleNet(nn.Module):
         action_mask: torch.Tensor,
         greedy: bool = False,
         temperature: float = 1.0,
+        card_belief: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Fast inference helper (strictly public observation, zero privileged info)."""
-        out = self.forward(obs, action_mask=action_mask, opp_true_hand=None)
+        out = self.forward(obs, action_mask=action_mask, opp_true_hand=None, card_belief=card_belief)
         logits = out["logits"]
         if greedy:
             actions = logits.argmax(dim=-1)

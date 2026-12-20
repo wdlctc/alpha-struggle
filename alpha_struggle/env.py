@@ -10,6 +10,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .card_tracker import PublicCardBeliefTracker
 from .engine_loader import load_ts_engine
 from .features import BASE_ACTION_SIZE, BASE_OBS_SIZE
 from .model import AlphaStruggleNet
@@ -28,6 +29,7 @@ class _OpenTrajectory:
     obs: list[np.ndarray] = field(default_factory=list)
     masks: list[np.ndarray] = field(default_factory=list)
     opp_hands: list[np.ndarray] = field(default_factory=list)
+    card_belief: list[np.ndarray] = field(default_factory=list)
     actions: list[int] = field(default_factory=list)
     logps: list[float] = field(default_factory=list)
     values: list[float] = field(default_factory=list)
@@ -42,10 +44,13 @@ class _OpenTrajectory:
         logp: float,
         value: float,
         is_macro: bool,
+        card_belief: np.ndarray | None = None,
     ) -> None:
         self.obs.append(obs)
         self.masks.append(mask)
         self.opp_hands.append(opp_hand)
+        if card_belief is not None:
+            self.card_belief.append(card_belief)
         self.actions.append(action)
         self.logps.append(logp)
         self.values.append(value)
@@ -58,6 +63,7 @@ class _OpenTrajectory:
         self.obs.clear()
         self.masks.clear()
         self.opp_hands.clear()
+        self.card_belief.clear()
         self.actions.clear()
         self.logps.clear()
         self.values.clear()
@@ -78,6 +84,7 @@ class RolloutBatch:
     returns: torch.Tensor        # (M,) float32
     is_macro: torch.Tensor       # (M,) bool
     stats: dict[str, Any]
+    card_belief: torch.Tensor | None = None  # Optional (M, 110, 4) float16 public card belief
 
 
 def _compute_gae(
@@ -175,6 +182,7 @@ class VectorizedSelfPlayCollector:
         late_war_scenario_ratio: float = 0.0,
         late_war_scenario_jitter: float = 0.5,
         use_privileged_critic: bool = True,
+        use_card_belief: bool = False,
         device: torch.device | str = "cpu",
         amp_dtype: torch.dtype | None = None,
     ):
@@ -191,6 +199,10 @@ class VectorizedSelfPlayCollector:
         self.late_war_scenario_ratio = float(late_war_scenario_ratio)
         self.late_war_scenario_jitter = float(late_war_scenario_jitter)
         self.use_privileged_critic = bool(use_privileged_critic)
+        self.use_card_belief = bool(use_card_belief)
+        self.card_tracker: PublicCardBeliefTracker | None = (
+            PublicCardBeliefTracker(self.num_envs) if self.use_card_belief else None
+        )
         self.device = torch.device(device)
         self.amp_dtype = amp_dtype
         self.rng = np.random.default_rng(base_seed)
@@ -276,6 +288,7 @@ class VectorizedSelfPlayCollector:
         mask_np: np.ndarray,
         opp_hand_np: np.ndarray | None,
         temperature: float = 1.0,
+        belief_np: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         o_arr = obs_np if (obs_np.shape[1] == BASE_OBS_SIZE and obs_np.flags.c_contiguous) else np.ascontiguousarray(obs_np[:, :BASE_OBS_SIZE])
         m_arr = mask_np if (mask_np.shape[1] == BASE_ACTION_SIZE and mask_np.flags.c_contiguous) else np.ascontiguousarray(mask_np[:, :BASE_ACTION_SIZE])
@@ -286,9 +299,14 @@ class VectorizedSelfPlayCollector:
             if (self.use_privileged_critic and opp_hand_np is not None)
             else None
         )
+        belief_t = (
+            torch.from_numpy(belief_np if belief_np.flags.c_contiguous else np.ascontiguousarray(belief_np)).to(self.device, dtype=torch.float32, non_blocking=True)
+            if belief_np is not None
+            else None
+        )
         use_amp = self.amp_dtype is not None and self.device.type == "cuda"
         with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=use_amp):
-            out = learner(obs_t, action_mask=mask_t, opp_true_hand=priv_t)
+            out = learner(obs_t, action_mask=mask_t, opp_true_hand=priv_t, card_belief=belief_t)
         logits = out["logits"].float() / max(temperature, 1e-6)
         dist = torch.distributions.Categorical(logits=logits)
         acts = dist.sample()
@@ -309,14 +327,20 @@ class VectorizedSelfPlayCollector:
         obs_np: np.ndarray,
         mask_np: np.ndarray,
         temperature: float = 1.0,
+        belief_np: np.ndarray | None = None,
     ) -> np.ndarray:
         o_arr = obs_np if (obs_np.shape[1] == BASE_OBS_SIZE and obs_np.flags.c_contiguous) else np.ascontiguousarray(obs_np[:, :BASE_OBS_SIZE])
         m_arr = mask_np if (mask_np.shape[1] == BASE_ACTION_SIZE and mask_np.flags.c_contiguous) else np.ascontiguousarray(mask_np[:, :BASE_ACTION_SIZE])
         obs_t = torch.from_numpy(o_arr).to(self.device, non_blocking=True)
         mask_t = torch.from_numpy(m_arr).to(self.device, non_blocking=True)
+        belief_t = (
+            torch.from_numpy(belief_np if belief_np.flags.c_contiguous else np.ascontiguousarray(belief_np)).to(self.device, dtype=torch.float32, non_blocking=True)
+            if belief_np is not None
+            else None
+        )
         use_amp = self.amp_dtype is not None and self.device.type == "cuda"
         with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=use_amp):
-            out = opp_net(obs_t, action_mask=mask_t, opp_true_hand=None)
+            out = opp_net(obs_t, action_mask=mask_t, opp_true_hand=None, card_belief=belief_t)
         logits = out["logits"].float() / max(temperature, 1e-6)
         dist = torch.distributions.Categorical(logits=logits)
         return dist.sample().cpu().numpy()
@@ -339,6 +363,7 @@ class VectorizedSelfPlayCollector:
         fin_obs: list[np.ndarray] = []
         fin_masks: list[np.ndarray] = []
         fin_opp_hands: list[np.ndarray] = []
+        fin_beliefs: list[np.ndarray] = []
         fin_actions: list[np.ndarray] = []
         fin_logps: list[np.ndarray] = []
         fin_values: list[np.ndarray] = []
@@ -373,6 +398,8 @@ class VectorizedSelfPlayCollector:
             fin_obs.append(np.stack(traj.obs, axis=0))
             fin_masks.append(np.stack(traj.masks, axis=0))
             fin_opp_hands.append(np.stack(traj.opp_hands, axis=0))
+            if self.card_tracker is not None and traj.card_belief:
+                fin_beliefs.append(np.stack(traj.card_belief, axis=0))
             fin_actions.append(np.asarray(traj.actions, dtype=np.int64))
             fin_logps.append(np.asarray(traj.logps, dtype=np.float32))
             fin_values.append(np.asarray(traj.values, dtype=np.float32))
@@ -389,6 +416,7 @@ class VectorizedSelfPlayCollector:
             masks = self.runner.get_action_masks()     # (N, 304) view
             players, _turns, _vps, _terms, _utils = self.runner.get_env_scalars()
             self.runner.get_opponent_targets_into(self._choices_buf, self._opp_hands_buf)
+            belief_all = self.card_tracker.update_and_get(obs) if self.card_tracker is not None else None
 
             # Partition envs into learner-decided vs PFSP-opponent-decided
             if has_opp:
@@ -406,13 +434,16 @@ class VectorizedSelfPlayCollector:
                     l_obs = np.array(obs[:, :BASE_OBS_SIZE], copy=True, order="C")
                     l_masks = np.array(masks[:, :BASE_ACTION_SIZE], copy=True, order="C")
                     l_opp_h = self._opp_hands_buf.copy()
+                    l_belief = belief_all if belief_all is not None else None
                 else:
                     l_obs = obs[learner_idx, :BASE_OBS_SIZE].copy()
                     l_masks = masks[learner_idx, :BASE_ACTION_SIZE].copy()
                     l_opp_h = self._opp_hands_buf[learner_idx].copy()
+                    l_belief = belief_all[learner_idx] if belief_all is not None else None
+                l_belief_fp16 = l_belief.astype(np.float16) if l_belief is not None else None
 
                 l_acts, l_logps, l_vals, l_macro = self._infer_learner(
-                    learner, l_obs, l_masks, l_opp_h, temperature=temperature
+                    learner, l_obs, l_masks, l_opp_h, temperature=temperature, belief_np=l_belief
                 )
                 actions_all[learner_idx] = l_acts
 
@@ -437,6 +468,11 @@ class VectorizedSelfPlayCollector:
                             is_macro=True,
                             turn=int(_turns[ei]),
                             vp=int(_vps[ei]),
+                            belief_snap_fn=(
+                                (lambda _ei=ei: self.card_tracker.clone_env(_ei))
+                                if self.card_tracker is not None
+                                else None
+                            ),
                         )
                     self._trajs[(ei, side)].append(
                         obs=l_obs[k],
@@ -446,6 +482,7 @@ class VectorizedSelfPlayCollector:
                         logp=float(l_logps[k]),
                         value=v_est,
                         is_macro=is_m,
+                        card_belief=l_belief_fp16[k] if l_belief_fp16 is not None else None,
                     )
                     collected += 1
 
@@ -455,6 +492,7 @@ class VectorizedSelfPlayCollector:
                     obs[opp_idx, :BASE_OBS_SIZE],
                     masks[opp_idx, :BASE_ACTION_SIZE],
                     temperature=temperature,
+                    belief_np=belief_all[opp_idx] if belief_all is not None else None,
                 )
                 actions_all[opp_idx] = o_acts
 
@@ -495,21 +533,32 @@ class VectorizedSelfPlayCollector:
 
                 if self.is_late_war_scenario_env[ei]:
                     self._reset_late_war_scenario(ei)
+                    if self.card_tracker is not None:
+                        self.card_tracker.reset_env(ei)
                     late_war_scenario_resets += 1
                 elif (
                     self.is_practice_env[ei]
                     and self.practice_pool is not None
                     and self.practice_pool.is_ready()
                 ):
-                    sampled = self.practice_pool.sample(self.ts, reshuffle_opp_hand=False)
+                    sampled = self.practice_pool.sample_with_belief(self.ts, reshuffle_opp_hand=False)
                     if sampled is not None:
-                        fresh_state, _cat = sampled
+                        fresh_state, _cat, b_snap = sampled
                         self.runner.set_state(ei, fresh_state)
+                        if self.card_tracker is not None:
+                            if b_snap is not None:
+                                self.card_tracker.restore_env(ei, b_snap)
+                            else:
+                                self.card_tracker.reset_env(ei)
                         practice_resets += 1
                     else:
                         self.runner.reset_game(ei, int(self.rng.integers(1, 2**31 - 1)))
+                        if self.card_tracker is not None:
+                            self.card_tracker.reset_env(ei)
                 else:
                     self.runner.reset_game(ei, int(self.rng.integers(1, 2**31 - 1)))
+                    if self.card_tracker is not None:
+                        self.card_tracker.reset_env(ei)
 
         # Bootstrap any remaining in-flight trajectories (AlphaDefect segment streaming)
         open_envs = [
@@ -522,12 +571,19 @@ class VectorizedSelfPlayCollector:
             players, _turns, _vps, _terms, _utils = self.runner.get_env_scalars()
             self.runner.get_opponent_targets_into(self._choices_buf, self._opp_hands_buf)
             idx_arr = np.asarray(open_envs, dtype=np.int64)
+            # Peek belief without mutating tracker state (next collect() step will observe this same state)
+            boot_belief = None
+            if self.card_tracker is not None:
+                # Clone open env states? Simpler: update_and_get is idempotent on identical state,
+                # so updating here is completely exact and avoids extra cloning.
+                boot_belief = self.card_tracker.update_and_get(obs[idx_arr], env_indices=idx_arr)
             _a, _lp, boot_vals, _m = self._infer_learner(
                 learner,
                 obs[idx_arr, :BASE_OBS_SIZE].copy(),
                 masks[idx_arr, :BASE_ACTION_SIZE].copy(),
                 self._opp_hands_buf[idx_arr].copy(),
                 temperature=1.0,
+                belief_np=boot_belief,
             )
             for k, ei in enumerate(open_envs):
                 cur_p = int(players[ei])
@@ -566,4 +622,9 @@ class VectorizedSelfPlayCollector:
             returns=torch.from_numpy(np.concatenate(fin_rets, axis=0)),
             is_macro=torch.from_numpy(np.concatenate(fin_macro, axis=0)),
             stats=stats,
+            card_belief=(
+                torch.from_numpy(np.concatenate(fin_beliefs, axis=0))
+                if fin_beliefs
+                else None
+            ),
         )

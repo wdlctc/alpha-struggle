@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from .card_tracker import PublicCardBeliefTracker
 from .engine_loader import PROJECT_ROOT, ensure_deepstruggle_on_path, load_ts_engine
 from .eval import EvalResult, evaluate_against_opponent, wilson_ci
 from .features import BASE_ACTION_SIZE, BASE_OBS_SIZE
@@ -245,6 +246,7 @@ def evaluate_vs_ladder_opponent_batched(
     slot_active = np.zeros(n_envs, dtype=bool)
     slot_model_is_us = np.zeros(n_envs, dtype=bool)
     slot_steps = np.zeros(n_envs, dtype=np.int32)
+    tracker = PublicCardBeliefTracker(n_envs) if getattr(model.cfg, "use_card_belief", False) else None
     next_job = 0
 
     def assign_slot(slot: int) -> None:
@@ -264,6 +266,8 @@ def evaluate_vs_ladder_opponent_batched(
         runner.set_obs_features_env(slot, us_feat, ussr_feat)
         runner.set_action_views_env(slot, us_view, ussr_view)
         runner.reset_game(slot, int(seed))
+        if tracker is not None:
+            tracker.reset_env(slot)
 
     for i in range(n_envs):
         assign_slot(i)
@@ -290,7 +294,11 @@ def evaluate_vs_ladder_opponent_batched(
         if m_idx.size > 0:
             obs_t = torch.from_numpy(np.ascontiguousarray(obs[m_idx, :BASE_OBS_SIZE])).to(dev)
             mask_t = torch.from_numpy(np.ascontiguousarray(masks[m_idx, :BASE_ACTION_SIZE])).to(dev)
-            acts_t, _lp, _v = model.act(obs_t, mask_t, greedy=greedy, temperature=temperature)
+            belief_t = None
+            if tracker is not None:
+                b_np = tracker.update_and_get(obs[m_idx], env_indices=m_idx)
+                belief_t = torch.from_numpy(b_np).to(dev)
+            acts_t, _lp, _v = model.act(obs_t, mask_t, greedy=greedy, temperature=temperature, card_belief=belief_t)
             actions_all[m_idx] = acts_t.cpu().numpy()
 
         o_idx = np.flatnonzero(is_opp_turn)

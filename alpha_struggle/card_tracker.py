@@ -1,0 +1,295 @@
+"""Exact public-information Bayesian card-counting & era/reshuffle belief tracker for Twilight Struggle.
+
+Important engine rule (verified in `external/DeepStruggle/engine/src/state_machine.cpp`):
+  - Whenever the draw deck empties and triggers `reshuffle_discard_into_draw`, the engine
+    ALREADY calls `reveal_both_hands(state)` before reshuffling — promoting all pre-reshuffle
+    hand cards into `SLOT_KNOWN_OPPONENT_HAND` (`KNOWN_OPPONENT_HAND = 1`).
+  - Therefore, immediately after a reshuffle, every remaining card in `SLOT_DECK_OR_HIDDEN`
+    is drawn uniformly from the freshly reshuffled discard pile (`unseen_turns = 0`,
+    `fresh_reshuffle = 1`, uniform `p_opp = n_opp_unk / n_hidden`).
+  - Conversely, across NON-reshuffle turn transitions — especially Turn 4 (Mid War added) and
+    Turn 8 (Late War added), as well as Turns 2, 5, 6, 9, 10 — the engine does NOT reveal hands.
+    Cards already in `DECK_OR_HIDDEN` from the prior turn have strictly higher Bayesian posterior
+    probability of being held by the opponent than newly added era cards, and cards surviving
+    multiple turns in `DECK_OR_HIDDEN` accumulate held-card suspicion.
+
+Computes a strictly public `(B, 110, 4)` belief tensor per decision from each side's own
+sequence of public `obs` vectors (ZERO cross-side or hidden leakage):
+  Ch 0 — `p_opp_bayes` in [0, 1]: exact public Bayesian posterior P(card in opp hand)
+  Ch 1 — `unseen_turns_norm` in [0, 1]: min(consecutive unseen turns, 5) / 5.0
+  Ch 2 — `is_fresh_reshuffle` in {0, 1}: 1.0 iff hidden card was reshuffled from DISCARD in the latest reshuffle
+  Ch 3 — `is_new_era_arrival` in {0, 1}: 1.0 iff hidden card entered the deck in the most recent era addition (Turn 4/8)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .features import (
+    BASE_OBS_SIZE,
+    CARD_FEAT_DIM,
+    CARD_SLICE,
+    GLOBAL_SLICE,
+    SLOT_DECK_OR_HIDDEN,
+    SLOT_DISCARD,
+    SLOT_KNOWN_OPP_HAND,
+    SLOT_MY_HAND,
+    SLOT_NOT_IN_GAME,
+)
+
+NUM_CARDS = 110
+CARD_BELIEF_DIM = 4
+CHINA_CARD_IDX = 5  # Card ID 6 (0-indexed = 5); tracked separately from opp_hand_cnt in engine
+
+
+@dataclass
+class SideBeliefSnapshot:
+    """Serializable per-env snapshot of BOTH sides' public belief states (for Saved-State Practice)."""
+
+    initialized: np.ndarray        # (2,) bool
+    prev_turn: np.ndarray          # (2,) int16
+    prev_hidden: np.ndarray        # (2, 110) bool
+    prev_discard: np.ndarray       # (2, 110) bool
+    prev_not_in_game: np.ndarray   # (2, 110) bool
+    prev_opp_unk: np.ndarray       # (2,) int16
+    p_opp: np.ndarray              # (2, 110) float32
+    fresh_reshuffle: np.ndarray    # (2, 110) bool
+    new_era_arrival: np.ndarray    # (2, 110) bool
+    unseen_turns: np.ndarray       # (2, 110) int16
+
+
+class PublicCardBeliefTracker:
+    """Vectorized per-(env, side) public Bayesian card-counting & reshuffle belief tracker."""
+
+    def __init__(self, num_envs: int):
+        self.num_envs = int(num_envs)
+        n = self.num_envs
+        self.initialized = np.zeros((n, 2), dtype=bool)
+        self.prev_turn = np.zeros((n, 2), dtype=np.int16)
+        self.prev_hidden = np.zeros((n, 2, NUM_CARDS), dtype=bool)
+        self.prev_discard = np.zeros((n, 2, NUM_CARDS), dtype=bool)
+        self.prev_not_in_game = np.zeros((n, 2, NUM_CARDS), dtype=bool)
+        self.prev_opp_unk = np.zeros((n, 2), dtype=np.int16)
+        self.p_opp = np.zeros((n, 2, NUM_CARDS), dtype=np.float32)
+        self.fresh_reshuffle = np.zeros((n, 2, NUM_CARDS), dtype=bool)
+        self.new_era_arrival = np.zeros((n, 2, NUM_CARDS), dtype=bool)
+        self.unseen_turns = np.zeros((n, 2, NUM_CARDS), dtype=np.int16)
+
+    def reset_env(self, env_idx: int) -> None:
+        i = int(env_idx)
+        self.initialized[i, :] = False
+        self.prev_turn[i, :] = 0
+        self.prev_hidden[i, :, :] = False
+        self.prev_discard[i, :, :] = False
+        self.prev_not_in_game[i, :, :] = False
+        self.prev_opp_unk[i, :] = 0
+        self.p_opp[i, :, :] = 0.0
+        self.fresh_reshuffle[i, :, :] = False
+        self.new_era_arrival[i, :, :] = False
+        self.unseen_turns[i, :, :] = 0
+
+    def reset_all(self) -> None:
+        self.initialized.fill(False)
+        self.prev_turn.fill(0)
+        self.prev_hidden.fill(False)
+        self.prev_discard.fill(False)
+        self.prev_not_in_game.fill(False)
+        self.prev_opp_unk.fill(0)
+        self.p_opp.fill(0.0)
+        self.fresh_reshuffle.fill(False)
+        self.new_era_arrival.fill(False)
+        self.unseen_turns.fill(0)
+
+    def clone_env(self, env_idx: int) -> SideBeliefSnapshot:
+        i = int(env_idx)
+        return SideBeliefSnapshot(
+            initialized=self.initialized[i].copy(),
+            prev_turn=self.prev_turn[i].copy(),
+            prev_hidden=self.prev_hidden[i].copy(),
+            prev_discard=self.prev_discard[i].copy(),
+            prev_not_in_game=self.prev_not_in_game[i].copy(),
+            prev_opp_unk=self.prev_opp_unk[i].copy(),
+            p_opp=self.p_opp[i].copy(),
+            fresh_reshuffle=self.fresh_reshuffle[i].copy(),
+            new_era_arrival=self.new_era_arrival[i].copy(),
+            unseen_turns=self.unseen_turns[i].copy(),
+        )
+
+    def restore_env(self, env_idx: int, snap: SideBeliefSnapshot) -> None:
+        i = int(env_idx)
+        self.initialized[i] = snap.initialized
+        self.prev_turn[i] = snap.prev_turn
+        self.prev_hidden[i] = snap.prev_hidden
+        self.prev_discard[i] = snap.prev_discard
+        self.prev_not_in_game[i] = snap.prev_not_in_game
+        self.prev_opp_unk[i] = snap.prev_opp_unk
+        self.p_opp[i] = snap.p_opp
+        self.fresh_reshuffle[i] = snap.fresh_reshuffle
+        self.new_era_arrival[i] = snap.new_era_arrival
+        self.unseen_turns[i] = snap.unseen_turns
+
+    def update_and_get(
+        self,
+        obs_batch: np.ndarray,
+        env_indices: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Update public belief state for each row in `obs_batch` and return `(B, 110, 4)` float32."""
+        B = obs_batch.shape[0]
+        if B == 0:
+            return np.zeros((0, NUM_CARDS, CARD_BELIEF_DIM), dtype=np.float32)
+
+        if env_indices is None:
+            env_idx_arr = np.arange(B, dtype=np.int64)
+        else:
+            env_idx_arr = np.asarray(env_indices, dtype=np.int64)
+
+        base = obs_batch[:, :BASE_OBS_SIZE]
+        cards = base[:, CARD_SLICE].reshape(B, NUM_CARDS, CARD_FEAT_DIM)
+        glob = base[:, GLOBAL_SLICE]
+
+        is_us = glob[:, 61] > 0.5
+        turns = np.rint(glob[:, 6] * 10.0).astype(np.int16)
+        opp_hand_total = np.rint(glob[:, 70] * 10.0).astype(np.int16)
+
+        hidden_all = cards[:, :, SLOT_DECK_OR_HIDDEN] > 0.5
+        my_hand_all = cards[:, :, SLOT_MY_HAND] > 0.5
+        known_opp_all = cards[:, :, SLOT_KNOWN_OPP_HAND] > 0.5
+        discard_all = cards[:, :, SLOT_DISCARD] > 0.5
+        not_in_game_all = cards[:, :, SLOT_NOT_IN_GAME] > 0.5
+
+        known_opp_non_china = known_opp_all.sum(axis=1).astype(np.int16) - known_opp_all[:, CHINA_CARD_IDX].astype(np.int16)
+        n_opp_unk_all = np.maximum(0, opp_hand_total - known_opp_non_china)
+
+        out = np.zeros((B, NUM_CARDS, CARD_BELIEF_DIM), dtype=np.float32)
+
+        for k in range(B):
+            ei = int(env_idx_arr[k])
+            s = 0 if bool(is_us[k]) else 1
+
+            cur_h = hidden_all[k]
+            cur_my = my_hand_all[k]
+            cur_kn = known_opp_all[k]
+            cur_d = discard_all[k]
+            cur_nig = not_in_game_all[k]
+            turn = int(turns[k])
+            n_unk = int(n_opp_unk_all[k])
+            n_h = int(cur_h.sum())
+
+            if not self.initialized[ei, s] or turn < int(self.prev_turn[ei, s]):
+                self.initialized[ei, s] = True
+                self.fresh_reshuffle[ei, s, :] = False
+                self.new_era_arrival[ei, s, :] = False
+                self.unseen_turns[ei, s, :] = 0
+                p = np.zeros(NUM_CARDS, dtype=np.float32)
+                if n_h > 0 and n_unk > 0:
+                    p[cur_h] = min(1.0, float(n_unk) / float(n_h))
+                self.p_opp[ei, s] = p
+            else:
+                prev_h = self.prev_hidden[ei, s]
+                prev_d = self.prev_discard[ei, s]
+                prev_nig = self.prev_not_in_game[ei, s]
+                prev_turn = int(self.prev_turn[ei, s])
+                prev_unk = int(self.prev_opp_unk[ei, s])
+
+                not_h = ~cur_h
+                self.fresh_reshuffle[ei, s, not_h] = False
+                self.new_era_arrival[ei, s, not_h] = False
+                self.unseen_turns[ei, s, not_h] = 0
+                p = self.p_opp[ei, s].copy()
+                p[not_h] = 0.0
+
+                # Detect public reshuffle (discard pile flushed back into draw deck).
+                # Note: C++ engine ALREADY calls reveal_both_hands() right before reshuffle,
+                # so all pre-reshuffle opponent cards are now in KNOWN_OPPONENT_HAND and every
+                # remaining card in cur_h is a clean uniform draw from the newly reshuffled deck!
+                moved_from_discard = prev_d & (~cur_d) & (cur_h | cur_my)
+                n_moved_d = int(moved_from_discard.sum())
+                prev_d_cnt = int(prev_d.sum())
+                cur_d_cnt = int(cur_d.sum())
+                reshuffled = (n_moved_d >= 3) and (cur_d_cnt <= prev_d_cnt - 3)
+
+                if reshuffled:
+                    self.fresh_reshuffle[ei, s, :] = False
+                    self.fresh_reshuffle[ei, s, cur_h] = True
+                    self.new_era_arrival[ei, s, :] = False
+                    self.unseen_turns[ei, s, cur_h] = 0
+                    p.fill(0.0)
+                    if n_h > 0 and n_unk > 0:
+                        p[cur_h] = min(1.0, float(n_unk) / float(n_h))
+                else:
+                    # Detect Turn 4 (Mid War) / Turn 8 (Late War) new era card arrivals
+                    arrived_era = prev_nig & cur_h
+                    if arrived_era.any():
+                        self.new_era_arrival[ei, s, :] = False
+                        self.new_era_arrival[ei, s, arrived_era] = True
+                        self.unseen_turns[ei, s, arrived_era] = 0
+
+                    if turn > prev_turn:
+                        survived_h = prev_h & cur_h
+                        self.unseen_turns[ei, s, survived_h] += 1
+                        # Clear stale fresh_reshuffle flag after 1 full turn has passed
+                        if not arrived_era.any():
+                            self.new_era_arrival[ei, s, :] = False
+
+                    if n_h == 0 or n_unk == 0:
+                        p.fill(0.0)
+                    elif turn > prev_turn or n_unk > prev_unk:
+                        # Non-reshuffle deal (e.g. Turn 2, Turn 4 Mid War, Turn 5, Turn 6, Turn 8 Late War, Turn 9, Turn 10):
+                        # Cards already in prev_hidden carry held-card probability from the prior turn,
+                        # whereas brand-new era cards (not in prev_hidden) have 0 held probability and
+                        # only receive probability from newly dealt cards!
+                        survived = prev_h & cur_h
+                        new_in_h = cur_h & (~prev_h)
+                        p[new_in_h] = 0.0
+
+                        # Opponent's held unknown cards entering the deal <= min(prev_unk, n_unk)
+                        # (If opponent acted between our last view and turn end, prev_unk might be 1 higher
+                        #  than actual held count, so cap gracefully via existing mass.)
+                        held_target = float(min(prev_unk, n_unk))
+                        s_sum = float(p[survived].sum()) if survived.any() else 0.0
+                        if s_sum > held_target and s_sum > 1e-6:
+                            p[survived] *= held_target / s_sum
+                        # Now distribute newly dealt unknown cards over draw-deck mass (1 - p_held)
+                        cur_mass = float(p[cur_h].sum())
+                        delta_draw = float(n_unk) - cur_mass
+                        if delta_draw > 1e-6:
+                            deck_w = np.maximum(0.0, 1.0 - p[cur_h])
+                            w_sum = float(deck_w.sum())
+                            if w_sum > 1e-6:
+                                p[cur_h] = np.clip(p[cur_h] + deck_w * (delta_draw / w_sum), 0.0, 1.0)
+                        elif delta_draw < -1e-6 and cur_mass > 1e-6:
+                            p[cur_h] = np.clip(p[cur_h] * (float(n_unk) / cur_mass), 0.0, 1.0)
+                    else:
+                        # Within-turn step: renormalize surviving hidden probabilities to sum to exact n_unk
+                        cur_sum = float(p[cur_h].sum())
+                        if cur_sum > 1e-6:
+                            p[cur_h] = np.clip(p[cur_h] * (float(n_unk) / cur_sum), 0.0, 1.0)
+                        else:
+                            p[cur_h] = min(1.0, float(n_unk) / float(n_h))
+                        # Repair any tiny residual from clipping at 1.0
+                        cur_sum = float(p[cur_h].sum())
+                        diff = float(n_unk) - cur_sum
+                        if diff > 1e-3:
+                            slack = np.maximum(0.0, 1.0 - p[cur_h])
+                            ss = float(slack.sum())
+                            if ss > 1e-6:
+                                p[cur_h] = np.clip(p[cur_h] + slack * (diff / ss), 0.0, 1.0)
+
+                self.p_opp[ei, s] = p
+
+            self.prev_turn[ei, s] = turn
+            self.prev_hidden[ei, s] = cur_h
+            self.prev_discard[ei, s] = cur_d
+            self.prev_not_in_game[ei, s] = cur_nig
+            self.prev_opp_unk[ei, s] = n_unk
+
+            # 4 strictly public card-counting belief channels:
+            out[k, :, 0] = self.p_opp[ei, s]
+            out[k, cur_kn, 0] = 1.0
+            out[k, :, 1] = np.minimum(self.unseen_turns[ei, s].astype(np.float32), 5.0) / 5.0
+            out[k, :, 2] = self.fresh_reshuffle[ei, s].astype(np.float32)
+            out[k, :, 3] = self.new_era_arrival[ei, s].astype(np.float32)
+
+        return out

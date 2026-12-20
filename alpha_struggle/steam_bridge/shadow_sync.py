@@ -296,6 +296,10 @@ class ShadowEngineBridge:
                 self.model_label = Path(self.checkpoint_path).name
 
         self._searcher: Any | None = None
+        self._card_tracker: Any | None = None
+        if self.model is not None and getattr(self.model.cfg, "use_card_belief", False):
+            from alpha_struggle.card_tracker import PublicCardBeliefTracker
+            self._card_tracker = PublicCardBeliefTracker(1)
         self.state = ts.GameState()
         self.step_count = 0
         self.history: list[dict[str, Any]] = []
@@ -634,6 +638,8 @@ class ShadowEngineBridge:
         self._space_attempts_by_turn = {}
         self._pre_select_card_snapshot = None
         self._pre_select_card_id = None
+        if getattr(self, "_card_tracker", None) is not None:
+            self._card_tracker.reset_all()
         self._autosave()
 
     def advance_deterministic(self) -> None:
@@ -1109,7 +1115,11 @@ class ShadowEngineBridge:
                 )[:BASE_ACTION_SIZE]
                 obs_t = torch.from_numpy(obs_np).unsqueeze(0).to(self.device)
                 mask_t = torch.from_numpy(mask_np).unsqueeze(0).to(self.device)
-                out = self.model(obs_t, action_mask=mask_t, opp_true_hand=None)
+                belief_t = None
+                if getattr(self, "_card_tracker", None) is not None:
+                    b_np = self._card_tracker.update_and_get(obs_np[None, :])
+                    belief_t = torch.from_numpy(b_np).to(self.device)
+                out = self.model(obs_t, action_mask=mask_t, opp_true_hand=None, card_belief=belief_t)
                 probs = F.softmax(out["logits"].float(), dim=-1).squeeze(0).cpu().numpy()
                 val = float(out["value"].float().item())
 

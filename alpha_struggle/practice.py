@@ -28,6 +28,7 @@ class SavedPosition:
     defcon: int
     vp: int
     category: str            # "mid_war", "late_war", or "defcon2_crisis"
+    belief_snap: Any = None  # Optional SideBeliefSnapshot of public card tracker
 
 
 def resample_hidden_state(
@@ -120,11 +121,12 @@ class SavedStatePracticePool:
         value_est: float,
         is_macro: bool,
         capture_prob: float = 0.15,
+        belief_snap: Any = None,
     ) -> str | None:
         """Optionally snapshot `state` if it is a critical Mid/Late-War or DEFCON-2 macro position."""
         if not is_macro or self.rng.random() > capture_prob:
             return None
-        return self._capture_checked(state, value_est)
+        return self._capture_checked(state, value_est, belief_snap=belief_snap)
 
     def maybe_capture_lazy(
         self,
@@ -134,15 +136,17 @@ class SavedStatePracticePool:
         turn: int,
         vp: int,
         capture_prob: float = 0.15,
+        belief_snap_fn: Any = None,
     ) -> str | None:
         """Zero-copy fast path: checks probability, turn, and VP BEFORE invoking C++ `get_state()`."""
         if not is_macro or self.rng.random() > capture_prob:
             return None
         if abs(vp) >= 16 or turn < 2:
             return None
-        return self._capture_checked(state_fn(), value_est)
+        snap = belief_snap_fn() if belief_snap_fn is not None else None
+        return self._capture_checked(state_fn(), value_est, belief_snap=snap)
 
-    def _capture_checked(self, state: Any, value_est: float) -> str | None:
+    def _capture_checked(self, state: Any, value_est: float, belief_snap: Any = None) -> str | None:
         turn = int(state.turn)
         defcon = int(state.defcon)
         vp = int(state.victory_points)
@@ -169,12 +173,13 @@ class SavedStatePracticePool:
                 defcon=defcon,
                 vp=vp,
                 category=cat,
+                belief_snap=belief_snap,
             )
         )
         return cat
 
-    def sample(self, ts: Any, reshuffle_opp_hand: bool = False) -> tuple[Any, str] | None:
-        """Sample a saved state weighted by `[p*(1-p)]^3`, cloned and reseeded for fresh randomness."""
+    def sample_with_belief(self, ts: Any, reshuffle_opp_hand: bool = False) -> tuple[Any, str, Any] | None:
+        """Sample a saved state (and its optional public belief snapshot) weighted by `[p*(1-p)]^3`."""
         available = [i for i, c in enumerate(self.CATEGORIES) if len(self.pools[c]) > 0]
         if not available:
             return None
@@ -204,7 +209,14 @@ class SavedStatePracticePool:
             rng=self.rng,
             reshuffle_opp_hand=reshuffle_opp_hand,
         )
-        return fresh, cat
+        return fresh, cat, chosen.belief_snap
+
+    def sample(self, ts: Any, reshuffle_opp_hand: bool = False) -> tuple[Any, str] | None:
+        """Sample a saved state weighted by `[p*(1-p)]^3`, cloned and reseeded for fresh randomness."""
+        res = self.sample_with_belief(ts, reshuffle_opp_hand=reshuffle_opp_hand)
+        if res is None:
+            return None
+        return res[0], res[1]
 
     def summary(self) -> dict[str, int]:
         return {f"saved_{c}": len(self.pools[c]) for c in self.CATEGORIES}

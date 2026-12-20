@@ -76,6 +76,7 @@ CARD_DEFCON_STATIC_DIM = 2
 CARD_DEFCON_DYN_DIM = 2
 CARD_DEFCON_FEAT_DIM = CARD_DEFCON_STATIC_DIM + CARD_DEFCON_DYN_DIM  # 4
 CARD_EVENT_STATUS_DIM = 4
+CARD_BELIEF_DIM = 4
 
 
 def split_raw_obs(obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -255,6 +256,7 @@ def select_attended_cards(
     cards: torch.Tensor,
     action_mask: torch.Tensor | None,
     max_cards: int = MAX_ATTENDED_CARDS,
+    card_belief: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pick up to `max_cards` salient card indices per batch item to enter full attention.
 
@@ -262,6 +264,8 @@ def select_attended_cards(
       1. Currently legal card actions (`action_mask[:, :110] > 0`)
       2. Active/resolving cards (`cards[:, :, SLOT_ACTIVE_CARD] > 0`)
       3. Cards in `MY_HAND`, `PEEKED`, `KNOWN_OPP_HAND`, `ONGOING`
+      4. When `card_belief` is provided, unseen cards with high public Bayesian probability
+         of being held by the opponent fill remaining attention slots.
 
     Returns:
       card_idx: `(B, max_cards)` int64 card indices in `[0..109]`
@@ -287,6 +291,11 @@ def select_attended_cards(
     if action_mask is not None:
         legal_cards = (action_mask[:, :NUM_CARDS] > 0).to(score.dtype)
         score = score + legal_cards * 16.0
+    if card_belief is not None:
+        hidden = cards[..., SLOT_DECK_OR_HIDDEN]
+        # Give high-posterior unseen cards (e.g. surviving old-era held-card candidates)
+        # sub-1.0 priority so they never displace hand/known/ongoing cards, only fill spare slots.
+        score = score + hidden * card_belief[..., 0].to(score.dtype) * 0.5
 
     # Small deterministic tie-breaker by card index
     tie = torch.arange(NUM_CARDS, device=device, dtype=score.dtype).unsqueeze(0) * 1e-5

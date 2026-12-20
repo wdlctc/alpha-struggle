@@ -40,6 +40,10 @@ class PPOConfig:
     opp_hand_aux_coef: float = 0.25
     ent_coef_macro: float = 0.03
     ent_coef_micro: float = 0.01
+    # Optional late-stage linear entropy annealing (disabled when end <= start or ent_min_scale >= 1.0)
+    ent_anneal_start_update: int = 0
+    ent_anneal_end_update: int = 0
+    ent_min_scale: float = 1.0
     max_grad_norm: float = 1.0
     separate_adv_norm: bool = True
     adam_lr: float = 1.0e-4
@@ -165,6 +169,27 @@ class AsymmetricPPOLearner:
         b_adv = adv_norm.to(self.device, non_blocking=True)
         b_rets = batch.returns.to(self.device, non_blocking=True)
         b_is_macro = batch.is_macro.to(self.device, non_blocking=True)
+        b_belief = (
+            batch.card_belief.to(self.device, dtype=torch.float32, non_blocking=True)
+            if batch.card_belief is not None
+            else None
+        )
+
+        # Optional late-stage linear entropy coefficient annealing
+        ent_scale = 1.0
+        if (
+            self.cfg.ent_anneal_end_update > self.cfg.ent_anneal_start_update
+            and self.cfg.ent_min_scale < 1.0
+            and self.update_count >= self.cfg.ent_anneal_start_update
+        ):
+            frac = min(
+                1.0,
+                float(self.update_count - self.cfg.ent_anneal_start_update)
+                / float(self.cfg.ent_anneal_end_update - self.cfg.ent_anneal_start_update),
+            )
+            ent_scale = 1.0 - frac * (1.0 - float(self.cfg.ent_min_scale))
+        cur_ent_macro = self.cfg.ent_coef_macro * ent_scale
+        cur_ent_micro = self.cfg.ent_coef_micro * ent_scale
 
         # Accumulate scalar metrics on device to eliminate per-minibatch .item() CUDA sync stalls
         tot_pg = torch.zeros((), device=self.device, dtype=torch.float32)
@@ -197,6 +222,7 @@ class AsymmetricPPOLearner:
                 adv = b_adv.index_select(0, idx)
                 rets = b_rets.index_select(0, idx)
                 is_macro = b_is_macro.index_select(0, idx)
+                belief = b_belief.index_select(0, idx) if b_belief is not None else None
 
                 is_accum_boundary = ((step_idx + 1) % accum == 0) or (step_idx + 1 == n_chunks)
                 # Suppress DDP all-reduce on intermediate accumulation steps
@@ -212,6 +238,7 @@ class AsymmetricPPOLearner:
                             obs,
                             action_mask=masks,
                             opp_true_hand=opp_hands if self.raw_model.cfg.use_privileged_critic else None,
+                            card_belief=belief,
                         )
                         logits = out["logits"].float()
                         log_probs_all = F.log_softmax(logits, dim=-1)
@@ -223,8 +250,8 @@ class AsymmetricPPOLearner:
                         ent_per_step = -(probs_all * log_probs_all.clamp(min=-1e4) * legal_f).sum(dim=-1)
                         ent_weights = torch.where(
                             is_macro,
-                            torch.full_like(ent_per_step, self.cfg.ent_coef_macro),
-                            torch.full_like(ent_per_step, self.cfg.ent_coef_micro),
+                            torch.full_like(ent_per_step, cur_ent_macro),
+                            torch.full_like(ent_per_step, cur_ent_micro),
                         )
                         ent_bonus = (ent_weights * ent_per_step).mean()
 
