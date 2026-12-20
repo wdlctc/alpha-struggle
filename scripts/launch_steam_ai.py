@@ -160,7 +160,7 @@ def _ensure_daemons(
     return spawned, engine_url, hud_url
 
 
-def _ensure_game_ready(hud_url: str, allow_launch: bool = True, boot_timeout_s: float = 45.0) -> str:
+def _ensure_game_ready(hud_url: str, allow_launch: bool = True, boot_timeout_s: float = 120.0) -> str:
     """Ensure Twilight Struggle is open, past Playdek's splash/loading screen, and return classified screen name."""
     from alpha_struggle.steam_bridge.perception import ScreenPerceptor
     from alpha_struggle.steam_bridge.playdek_menu import _capture_raw, classify_playdek_screen
@@ -180,7 +180,9 @@ def _ensure_game_ready(hud_url: str, allow_launch: bool = True, boot_timeout_s: 
         freshly_launched = True
 
     focus_window(win)
-    time.sleep(1.5 if freshly_launched else 0.25)
+    # Give a freshly launched Playdek Unity/Metal window ~4s to finish initializing its GPU surface
+    # before the first CGWindowListCreateImage capture (prevents 25s macOS WindowServer stalls!).
+    time.sleep(4.0 if freshly_launched else 0.25)
 
     perceptor = ScreenPerceptor()
     deadline = time.time() + (float(boot_timeout_s) if freshly_launched else 6.0)
@@ -202,7 +204,7 @@ def _ensure_game_ready(hud_url: str, allow_launch: bool = True, boot_timeout_s: 
     return last_scr
 
 
-def _detect_auto_mode(hud_url: str, allow_launch: bool = True) -> str:
+def _detect_auto_mode(hud_url: str, allow_launch: bool = True, prefer_new: bool = False) -> str:
     """Inspect the live Steam screen (cold-launching Steam TS if closed) and pick the safest non-destructive mode.
 
     NEVER exits an already-open game:
@@ -222,6 +224,9 @@ def _detect_auto_mode(hud_url: str, allow_launch: bool = True) -> str:
     perceptor = ScreenPerceptor()
     frame = _capture_raw(hud_url)
     if frame is None:
+        if prefer_new:
+            print("[launch] Mode=startup could not capture live frame yet -> using mode=new (fresh game)", flush=True)
+            return "new"
         print("[launch] Mode=auto could not capture live frame -> falling back to mode=resume (non-destructive)", flush=True)
         return "resume"
     top_lines = [t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.22, 0.01, 0.78, 0.14])]
@@ -304,7 +309,11 @@ def _dismiss_ts_crash_dialog_macos() -> bool:
 def _sync_before_play(mode: str, py_exe: str, hud_url: str, engine_url: str, allow_launch: bool = True) -> None:
     _dismiss_ts_crash_dialog_macos()
     if mode in ("auto", "startup"):
-        mode = _detect_auto_mode(hud_url, allow_launch=True if mode == "startup" else allow_launch)
+        mode = _detect_auto_mode(
+            hud_url,
+            allow_launch=True if mode == "startup" else allow_launch,
+            prefer_new=(mode == "startup"),
+        )
     elif allow_launch:
         _ensure_game_ready(hud_url, allow_launch=True)
     if mode == "attach":
@@ -467,7 +476,21 @@ def main(argv: list[str] | None = None) -> int:
             force_startup_next = False
             if target_games > 1 or crash_recoveries > 0:
                 print(f"\n[launch] ========== Game {game_idx}/{target_games} (mode={cur_mode}) ==========", flush=True)
-            _sync_before_play(cur_mode, py_exe, hud_url, engine_url, allow_launch=not args.no_launch_game)
+            try:
+                _sync_before_play(cur_mode, py_exe, hud_url, engine_url, allow_launch=not args.no_launch_game)
+            except Exception as sync_exc:
+                if not args.no_launch_game and crash_recoveries < max(0, int(args.max_crash_recoveries)):
+                    crash_recoveries += 1
+                    print(
+                        f"[launch] Startup/menu sync failed ({sync_exc}, recovery {crash_recoveries}/{args.max_crash_recoveries}) -> "
+                        f"retrying Game {game_idx}/{target_games} in 6s...",
+                        flush=True,
+                    )
+                    time.sleep(6.0)
+                    _dismiss_ts_crash_dialog_macos()
+                    force_startup_next = True
+                    continue
+                raise
             rc = _run_driver(py_exe, hud_url, engine_url, args.max_steps, args.profile, log_path)
             print(f"[launch] Game {game_idx}/{target_games} finished (exit_code={rc}).", flush=True)
             if rc == 0:
