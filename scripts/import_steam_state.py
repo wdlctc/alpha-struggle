@@ -292,6 +292,31 @@ def _count_detected_tiles(frame: np.ndarray, countries: dict[str, list[float]], 
     return cnt
 
 
+def read_single_country_tile(
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+    nx: float,
+    ny_adj: float,
+    cid: int,
+) -> tuple[int, int]:
+    """Read live (us_influence, ussr_influence) for a single country tile at screen coords (nx, ny_adj)."""
+    h, w = frame.shape[:2]
+    sx = float(w) / 1024.0
+    sy = float(h) / 640.0
+    dy_top = max(2, int(round(3.0 * sy)))
+    dy_bot = max(8, int(round(15.0 * sy)))
+    dx_half = max(10, int(round(19.0 * sx)))
+    px, py = int(round(nx * w)), int(round(ny_adj * h))
+    us_patch = frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px - dx_half) : max(1, px)]
+    ussr_patch = frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px) : min(w, px + dx_half)]
+    stab = int(COUNTRIES_BY_ID.get(int(cid), {}).get("stability", 1))
+    u_pres, u_ctrl = _detect_influence_tile(us_patch, "US")
+    r_pres, r_ctrl = _detect_influence_tile(ussr_patch, "USSR")
+    u_val = (_ocr_tile_digit(perceptor, us_patch, "US", is_controlled=u_ctrl) or (stab if u_ctrl else 1)) if u_pres else 0
+    r_val = (_ocr_tile_digit(perceptor, ussr_patch, "USSR", is_controlled=r_ctrl) or (stab if r_ctrl else 1)) if r_pres else 0
+    return (int(u_val), int(r_val))
+
+
 def read_board_countries_from_frame(
     perceptor: ScreenPerceptor,
     frame: np.ndarray,
@@ -928,6 +953,13 @@ def import_live_steam_state(
             flush=True,
         )
         board = dict(existing_board)
+    elif existing_board:
+        # Preserve off-screen clipped edge countries (Nordics ny < 0.11, Argentina/Uruguay ny > 0.77)
+        # that are outside the centered viewport so a mid-game re-import NEVER wipes e.g. USSR's
+        # Argentina 0/2 or Uruguay 0/2 to 0/0 (which later tricks Puppet Governments into clicking them!).
+        for cid_ex, pair_ex in existing_board.items():
+            if cid_ex not in board:
+                board[cid_ex] = pair_ex
 
     # Guard 2: During HEADLINE, never import a 1-card mid-deal snapshot (which causes shadow to
     # think US ran out of cards after AR1 and hallucinate jumping ahead to the next Turn!).

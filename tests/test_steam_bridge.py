@@ -3809,6 +3809,83 @@ def test_ocr_tile_digit_rechecks_fast_path_ge10_on_tighter_crop(monkeypatch):
     assert iss._ocr_tile_digit(_FakePerceptor(), tile, "US", is_controlled=True) == 3
 
 
+def test_import_live_steam_state_preserves_offscreen_edge_countries(monkeypatch):
+    """Centered mid-game import_live_steam_state (full_scan=False) must preserve off-screen clipped
+    edge countries (e.g. Argentina #82 0/2, Uruguay #83 0/2, Nordics) from existing shadow state
+    instead of wiping them to 0/0 (which later tricks Puppet Governments into clicking them)."""
+    import scripts.import_steam_state as iss
+
+    dummy_frame = np.full((1280, 2048, 3), (80, 80, 80), dtype=np.uint8)
+    imported_payloads: list[dict] = []
+
+    def _fake_req(url, body=None, method="POST"):
+        if url.endswith("/api/state"):
+            return {"profile_path": None}
+        if url.endswith("/summary"):
+            return {
+                "turn": 6,
+                "ar": 0,
+                "vp": 12,
+                "defcon": 3,
+                "us_space": 1,
+                "ussr_space": 1,
+                "us_milops": 0,
+                "ussr_milops": 0,
+                "countries": {
+                    **{str(i): [2, 0] for i in range(1, 15)},
+                    "82": [0, 2],  # Argentina (off-screen ny=0.808)
+                    "83": [0, 2],  # Uruguay (off-screen ny=0.773)
+                },
+            }
+        if url.endswith("/import_board_state"):
+            imported_payloads.append(body)
+            return {"legal_count": 8}
+        return {"ok": True}
+
+    class _FakePerceptor:
+        def detect_hand_cards(self, _f, _roi):
+            return []
+
+        def ocr_roi(self, _f, _roi):
+            return []
+
+    monkeypatch.setattr(iss, "ScreenPerceptor", _FakePerceptor)
+    monkeypatch.setattr(iss.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(iss, "_req", _fake_req)
+    monkeypatch.setattr(iss, "_capture_raw", lambda _u: dummy_frame)
+    monkeypatch.setattr(iss, "detect_camera_dy", lambda _f: 0.0)
+    monkeypatch.setattr(iss, "read_top_hud", lambda _p, _f: {"vp": 12, "defcon": 3, "turn": 6, "ar": 0, "active_side": "US", "is_headline": True})
+    monkeypatch.setattr(iss, "ocr_roi", lambda _p, _f, _roi: [])
+    monkeypatch.setattr(iss, "read_china_card_and_hand_counts", lambda _p, _f: {"china_card_holder": "US", "china_card_playable": True, "ussr_hand_count": 8})
+    monkeypatch.setattr(iss, "read_space_and_milops", lambda _f: {"us_space": 1, "ussr_space": 1, "us_mil_ops": 0, "ussr_mil_ops": 0})
+    # Centered scan returns ONLY visible countries 1..14 (omitting off-screen 82 Argentina & 83 Uruguay!)
+    monkeypatch.setattr(iss, "read_board_countries_from_frame", lambda *a, **kw: {i: (2, 0) for i in range(1, 15)})
+
+    iss.import_live_steam_state("http://hud", "http://eng", full_scan=False)
+    assert imported_payloads
+    sent_countries = imported_payloads[-1]["countries"]
+    assert sent_countries["82"] == [0, 2]
+    assert sent_countries["83"] == [0, 2]
+
+
+def test_read_single_country_tile_detects_occupied_vs_empty(monkeypatch):
+    """read_single_country_tile detects occupied USSR tile (e.g. Argentina 0/2) vs empty (0/0)
+    so Puppet Governments' pre-click guard blocks illegal occupied targets."""
+    import scripts.import_steam_state as iss
+
+    frame = np.full((1280, 2048, 3), (120, 140, 90), dtype=np.uint8)
+    # Empty country -> (0, 0)
+    assert iss.read_single_country_tile(None, frame, 0.225, 0.729, 82) == (0, 0)
+
+    # Paint realistic red USSR controlled tile (red box + bright white '2' glyph) on right half
+    px, py = int(round(0.225 * 2048)), int(round(0.729 * 1280))
+    frame[py - 6 : py + 30, px : px + 38] = (25, 30, 210)
+    frame[py + 2 : py + 22, px + 11 : px + 26] = (245, 245, 245)
+    monkeypatch.setattr(iss, "_ocr_tile_digit", lambda _p, _patch, side, is_controlled=False: 2 if side == "USSR" else 0)
+    assert iss.read_single_country_tile(None, frame, 0.225, 0.729, 82) == (0, 2)
+
+
+
 
 
 

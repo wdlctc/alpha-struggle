@@ -59,6 +59,7 @@ from scripts.import_steam_state import (
     import_live_steam_state,
     read_board_countries_from_frame,
     read_china_card_and_hand_counts,
+    read_single_country_tile,
 )
 from scripts.auto_play_steam import (
     SCORING_CARD_IDS,
@@ -5018,6 +5019,22 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if p_dir is not None:
                     last_pan_dir = p_dir
                 ny_adj = max(0.09, min(0.768, ny + cam_dy))
+                # Pre-click legality guard for #66 Puppet Governments (requires US==0 && USSR==0):
+                # verify on the live (post-pan) Steam frame that the target country truly has NO influence chip!
+                # If Steam already has US or USSR influence there (e.g. off-screen Argentina 0/2), sync that
+                # country into shadow and let AlphaStruggle pick a legal empty country instead of clicking illegally!
+                if int(prop.get("resolving_card_id", 0)) == 66:
+                    f_pg = _capture_raw(hud_url) if p_dir is not None else frame
+                    if f_pg is not None:
+                        u_pg, r_pg = read_single_country_tile(perceptor, f_pg, nx, ny_adj, int(cid))
+                        if u_pg > 0 or r_pg > 0:
+                            print(
+                                f"[vs_ai] Puppet Governments target #{cid} ({prop['target_country_name']}) is NOT empty on Steam ({u_pg}/{r_pg}) -> syncing & re-querying model!",
+                                flush=True,
+                            )
+                            _req(f"{engine_url}/sync_board_countries", {"countries": {cid: [u_pg, r_pg]}})
+                            waits = 0
+                            break
                 n_clicks = max(1, int(prop.get("click_count", 1)))
                 print(
                     f"[vs_ai] [US T{turn} AR{prop['ar']}] {prop['action_name']} (x{n_clicks}, dy={cam_dy:+.3f}) -> ({nx:.3f},{ny_adj:.3f}) | US win {prop['us_win_prob']*100:.1f}%",
