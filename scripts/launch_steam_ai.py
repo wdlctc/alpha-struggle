@@ -265,7 +265,7 @@ def _dismiss_ts_crash_dialog_macos() -> bool:
         if target_bounds is None:
             return False
         bx, by, bw, bh = target_bounds
-        with mss.mss() as sct:
+        with mss.MSS() as sct:
             raw = np.array(sct.grab({"left": bx, "top": by, "width": bw, "height": bh}))[:, :, :3]
         ih, iw = raw.shape[:2]
         scale_x = float(bw) / max(1.0, float(iw))
