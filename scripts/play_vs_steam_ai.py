@@ -409,14 +409,21 @@ def _sync_live_hud_scalars(engine_url: str, hud: dict[str, Any], shadow: dict[st
         _PENDING_VP_JUMP_COUNT = 0
 
     cur_defcon = int(shadow.get("defcon", 5))
-    # Skip DEFCON sync during End-of-Turn -> Headline transition (Steam still displays Turn N-1's DEFCON=2
-    # while shadow already auto-advanced Turn N Headline to DEFCON=3, causing noisy 3->2->3 bounces),
+    # Skip DEFCON sync during End-of-Turn -> Headline transition (Steam still displays Turn N-1's End-of-Turn
+    # banner & DEFCON=2 while shadow already auto-advanced Turn N Headline to DEFCON=3, causing 3->2->3 bounces),
     # and while shadow holds a phantom US event substep (e.g. #22 Independent Reds) while Steam already
     # moved on to USSR's AR (prevents dropping DEFCON 4->3 BEFORE replaying USSR's Asia Coup!).
+    hud_turn_val = hud.get("turn")
+    sh_turn_val = int(shadow.get("turn") or 0)
     skip_defcon_sync = (
         (
             shadow.get("phase") == "HEADLINE"
-            and (bool(hud.get("is_end_of_turn")) or int(hud.get("ar") or 0) >= 6)
+            and (
+                not bool(hud.get("is_headline"))
+                or bool(hud.get("is_end_of_turn"))
+                or int(hud.get("ar") or 0) >= 6
+                or (hud_turn_val is not None and int(hud_turn_val) < sh_turn_val)
+            )
         )
         or (
             shadow.get("decision_player") == "US"
@@ -2052,7 +2059,9 @@ def _sync_active_effect_icons(
                         if has_center_card_preview(f_after):
                             _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close CMC Preview"})
                             time.sleep(0.35)
-                            f_after = _capture_raw(hud_url) or f_after
+                            f_after_cap = _capture_raw(hud_url)
+                            if f_after_cap is not None:
+                                f_after = f_after_cap
                         after_top = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_after, [0.22, 0.06, 0.78, 0.14])))
                         if not any(k in after_top for k in ("cuban", "missile", "remove", "cancel", "westgermany", "turkey")):
                             break
@@ -2420,7 +2429,9 @@ def _resolve_unexpected_floating_ops(
         if has_center_card_preview(f_init):
             _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Floating Ops"})
             time.sleep(0.45)
-            f_init = _capture_raw(hud_url) or f_init
+            f_init_cap = _capture_raw(hud_url)
+            if f_init_cap is not None:
+                f_init = f_init_cap
         pass_items = ocr_roi(perceptor, f_init, [0.80, 0.67, 0.99, 0.78])
         pass_hit = next(
             (
@@ -3331,7 +3342,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         elif hud.get("defcon") is not None:
             # Top-bar DEFCON strip (y=0.00..0.06) is NEVER occluded by a center card preview (y=0.14..0.72);
             # always sync DEFCON even when a card preview is open (prevents stale DEFCON=3 coups after Lone Gunman)!
-            _sync_live_hud_scalars(engine_url, {"defcon": hud["defcon"]}, shadow)
+            _sync_live_hud_scalars(engine_url, {k: v for k, v in hud.items() if k != "vp"}, shadow)
 
         # 0b. Ensure PLAYER HAND tab is selected — EXCEPT when Star Wars* (#85) or SALT Negotiations* (#43)
         # intentionally opened the DISCARD tab to select a card from the Discard Pile!
@@ -4341,7 +4352,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         )
                         modal_already_dismissed = True
                         time.sleep(0.85)
-                        f_hl_bright = _capture_raw(hud_url) or frame
+                        f_hl_cap = _capture_raw(hud_url)
+                        f_hl_bright = f_hl_cap if f_hl_cap is not None else frame
                         hl_lines = _read_latest_ussr_gamelog(hud_url, perceptor, f_hl_bright, live_t, 0, retries=2)
                         if hl_lines:
                             _sync_ussr_from_gamelog_lines(
