@@ -4128,6 +4128,117 @@ def test_detect_camera_dy_rejects_turn_banner_and_tracks_thin_europe_ribbon():
     assert detect_camera_dy(f_banner) == 0.0
 
 
+def test_detect_hand_cards_slot_first_resolves_nixon_vs_china_card(monkeypatch):
+    """A 2-line suffix ('THE CHINA CARD*') inside 3-line 'NIXON PLAYS THE CHINA CARD*' must NOT
+    overwrite the real 'THE CHINA CARD' in another slot or displace Nixon Plays the China Card."""
+    from alpha_struggle.steam_bridge.perception import OCRBox, ScreenPerceptor
+    from scripts.auto_play_steam import _dedup_cards
+
+    p = ScreenPerceptor()
+    fake_boxes = [
+        # Slot 1 (x=0.293): The China Card (slightly lower OCR confidence)
+        OCRBox(text="THE CHINA", score=0.9509, bbox_norm=[0.271, 0.827, 0.315, 0.841], center_norm=[0.293, 0.834]),
+        OCRBox(text="CARD", score=0.9944, bbox_norm=[0.282, 0.841, 0.306, 0.856], center_norm=[0.294, 0.848]),
+        # Slot 4 (x=0.500): Nixon Plays the China Card (higher OCR confidence on suffix!)
+        OCRBox(text="NIXONPLAYS", score=0.9916, bbox_norm=[0.476, 0.827, 0.525, 0.840], center_norm=[0.500, 0.833]),
+        OCRBox(text="THE CHINA", score=0.9661, bbox_norm=[0.479, 0.840, 0.520, 0.852], center_norm=[0.500, 0.846]),
+        OCRBox(text="CARD*", score=0.9903, bbox_norm=[0.488, 0.853, 0.513, 0.868], center_norm=[0.500, 0.861]),
+        # Slot 6 (x=0.638): Cultural Revolution (must not emit spurious Muslim Revolution)
+        OCRBox(text="CULTURAL", score=0.9955, bbox_norm=[0.616, 0.828, 0.659, 0.840], center_norm=[0.638, 0.834]),
+        OCRBox(text="REVOLUTION*", score=0.9915, bbox_norm=[0.609, 0.841, 0.666, 0.858], center_norm=[0.638, 0.849]),
+    ]
+    monkeypatch.setattr(p, "ocr_roi", lambda frame, roi: list(fake_boxes))
+    frame = np.zeros((100, 200, 3), dtype=np.uint8)
+    cards = p.detect_hand_cards(frame, [0.06, 0.81, 0.94, 0.95])
+    ids = [c.card_id for c in cards]
+    assert ids == [6, 71, 58], f"Expected [China Card=6, Nixon=71, Cultural Rev=58], got {[(c.card_id, c.name) for c in cards]}"
+    assert abs(cards[0].click_norm[0] - 0.293) < 0.01
+    assert abs(cards[1].click_norm[0] - 0.500) < 0.01
+
+    # Also verify _dedup_cards breaks ties in favor of longer OCR text
+    tied = [
+        {"card_id": 6, "name": "The China Card", "match_score": 0.9915, "ocr_text": "THE CHINA CARD*", "click_norm": [0.4997, 0.91]},
+        {"card_id": 71, "name": "Nixon Plays the China Card", "match_score": 0.9915, "ocr_text": "NIXONPLAYS THE CHINA CARD*", "click_norm": [0.5003, 0.91]},
+    ]
+    deduped = _dedup_cards(tied)
+    assert [c["card_id"] for c in deduped] == [71]
+
+
+def test_ussr_coup_gamelog_prefers_explicit_target_over_cmc_cuba_removal(monkeypatch):
+    """When USSR cancels Cuban Missile Crisis (`USSR -2 in Cuba`) right before couping Haiti
+    (`Target: Haiti`), `_sync_ussr_from_gamelog_lines` MUST commit Haiti (#72) — NEVER Cuba (#71)
+    which would cause a phantom DEFCON-1 game over at DEFCON 2!"""
+    import scripts.play_vs_steam_ai as pvs
+
+    committed: list[int] = []
+    stage = {"step": 0}
+
+    def fake_req(url: str, body=None, method: str = "POST"):
+        if url.endswith("/summary"):
+            if stage["step"] == 0:
+                return {"decision_player": "USSR", "decision_type": "SELECT_CARD", "phase": "ACTION_ROUND", "turn": 7, "ar": 2, "defcon": 2}
+            if stage["step"] == 1:
+                return {"decision_player": "USSR", "decision_type": "SELECT_PLAY_MODE", "phase": "ACTION_ROUND", "turn": 7, "ar": 2, "defcon": 2}
+            if stage["step"] == 2:
+                return {"decision_player": "USSR", "decision_type": "POINT_NODE", "phase": "ACTION_ROUND", "turn": 7, "ar": 2, "defcon": 2}
+            return {"decision_player": "NONE", "decision_type": "ROLL_DIE", "phase": "ACTION_ROUND", "turn": 7, "ar": 2, "defcon": 2, "waiting_for_die": {"roll_type": "COUP"}}
+        if url.endswith("/ensure_card_in_hand"):
+            return {"ok": True}
+        if url.endswith("/legal_actions"):
+            if stage["step"] == 0:
+                return {"actions": [{"flat_action_id": 48, "ui_intent": "select_card", "target_card_id": 49}]}
+            if stage["step"] == 1:
+                return {"actions": [{"flat_action_id": 113, "ui_intent": "play_mode", "semantic_button": "play_mode_ops_coup"}]}
+            return {
+                "actions": [
+                    {"flat_action_id": 187, "ui_intent": "country", "target_country_id": 71},
+                    {"flat_action_id": 188, "ui_intent": "country", "target_country_id": 72},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            committed.append(int(body["flat_action_id"]))
+            stage["step"] += 1
+            return {"record": {"action_name": f"act_{body['flat_action_id']}", "vp": 12, "defcon": 2}}
+        if url.endswith("/commit_die_roll"):
+            return {"record": {"action_name": "Roll COUP: 1", "vp": 12, "defcon": 2}}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    lines = [
+        "Turn7,USSRAR2",
+        "MissileEnvy",
+        "Coup(2Ops):",
+        "USSR-2inCuba[5][1]",
+        "CubanMissileCrisis*isno",
+        "longerinplay.",
+        "Target:Haiti",
+        "SUCCESS:1[+2-2x1=1]",
+        "US-1inHaiti[2][0]",
+        "USSRMilitaryOpsto2",
+    ]
+    pvs._sync_ussr_from_gamelog_lines("http://127.0.0.1:8771", lines, {"phase": "ACTION_ROUND", "turn": 7, "ar": 2, "defcon": 2}, live_defcon=2)
+    assert 188 in committed, f"Expected Haiti (188) to be committed, got {committed}"
+    assert 187 not in committed, f"Cuba (187) must NOT be couped from CMC removal line! got {committed}"
+
+
+def test_select_default_layout_profile_aspect_ratio(monkeypatch, tmp_path):
+    """Windows auto-selects 16:9 layout for widescreen windows (1600x900 / 1920x1080) and 4:3 layout for 1024x768."""
+    from alpha_struggle.steam_bridge import window_io
+
+    cfg = tmp_path / "configs"
+    cfg.mkdir()
+    (cfg / "steam_layout_win.json").write_text("{}", encoding="utf-8")
+    (cfg / "steam_layout_win_16_9.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(window_io.platform, "system", lambda: "Windows")
+
+    r_16_9 = window_io.WindowRect(x=0, y=0, width=1600, height=900)
+    r_4_3 = window_io.WindowRect(x=0, y=0, width=1024, height=768)
+    assert window_io.select_default_layout_profile(tmp_path, r_16_9).name == "steam_layout_win_16_9.json"
+    assert window_io.select_default_layout_profile(tmp_path, r_4_3).name == "steam_layout_win.json"
+
+
+
+
 
 
 

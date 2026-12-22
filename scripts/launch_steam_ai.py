@@ -50,7 +50,8 @@ _CANDIDATE_CHECKPOINTS = (
     ROOT / "runs" / "h100_v3" / "swa_wide_u19000_u22000.pt",
     ROOT / "runs" / "h100_v3" / "swa_u14600_u16000.pt",
 )
-DEFAULT_CHECKPOINT = next((p for p in _CANDIDATE_CHECKPOINTS if p.exists()), _CANDIDATE_CHECKPOINTS[0])
+DEFAULT_FALLBACK_HF_CHECKPOINT = "hf:e9_20b_1636"
+DEFAULT_CHECKPOINT: str | Path = next((p for p in _CANDIDATE_CHECKPOINTS if p.exists()), DEFAULT_FALLBACK_HF_CHECKPOINT)
 
 
 def _http_probe(url: str, method: str = "GET", timeout: float = 2.0) -> dict[str, Any] | None:
@@ -441,7 +442,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from alpha_struggle.steam_bridge.window_io import prevent_windows_sleep, select_default_layout_profile
+
     args = build_parser().parse_args(argv)
+    prevent_windows_sleep(True)
+    if args.profile is None:
+        auto_prof = select_default_layout_profile(ROOT)
+        if auto_prof.exists():
+            args.profile = str(auto_prof)
     py_exe = sys.executable
     if args.no_log:
         log_path = None

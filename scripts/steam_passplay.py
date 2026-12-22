@@ -55,12 +55,13 @@ from alpha_struggle.steam_bridge.window_io import (
     find_twilight_window,
     focus_window,
     get_primary_monitor_rect,
+    prevent_windows_sleep,
+    select_default_layout_profile,
 )
 
 
 def _default_profile_path() -> Path:
-    tag = "mac" if platform.system() == "Darwin" else ("win" if platform.system() == "Windows" else "linux")
-    return ROOT / "configs" / f"steam_layout_{tag}.json"
+    return select_default_layout_profile(ROOT)
 
 
 class PassPlayController:
@@ -1098,6 +1099,7 @@ def main() -> None:
     if not args.checkpoint and not args.engine_url:
         p.error("Provide either --checkpoint or --engine-url")
 
+    prevent_windows_sleep(True)
     ctrl = PassPlayController(
         checkpoint_path=args.checkpoint,
         profile_path=Path(args.profile),

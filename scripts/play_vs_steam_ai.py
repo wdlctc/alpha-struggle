@@ -96,9 +96,11 @@ def _req(url: str, body: dict[str, Any] | None = None, method: str = "POST") -> 
                     if res.get("error") == "pyautogui_failsafe":
                         raise _WindowUnfocusedError("PyAutoGUI fail-safe triggered (mouse moved to screen corner)")
                     aborted = (res.get("event") or {}).get("aborted")
-                    if aborted == "target_window_not_focused":
+                    if aborted in ("target_window_not_focused", "desktop_locked"):
                         _FOCUS_ABORT_STREAK += 1
                         if _FOCUS_ABORT_STREAK >= 3:
+                            if aborted == "desktop_locked":
+                                raise _WindowUnfocusedError("Windows desktop is locked — unlock screen to resume (desktop_locked)")
                             raise _WindowUnfocusedError("Twilight Struggle window not focused or closed (target_window_not_focused)")
                     else:
                         _FOCUS_ABORT_STREAK = 0
@@ -1093,7 +1095,13 @@ def _sync_ussr_from_gamelog_lines(
                 )
                 tail_on_header = [lines[pi_idx].split(":", 1)[1]] if ":" in lines[pi_idx] else []
                 ops_lines = tail_on_header + lines[pi_idx + 1 : end_idx]
+        explicit_targets: list[int] = []
         for ln in ops_lines:
+            m_tgt = re.search(r"target\s*:\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)", ln, re.IGNORECASE)
+            if m_tgt:
+                cid_t = match_country_name(m_tgt.group(1))
+                if cid_t is not None:
+                    explicit_targets.append(cid_t)
             m = re.search(r"(?:ussr|us)\s*([+\-])\s*(\d+)\s*in\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*\[|$)", ln, re.IGNORECASE)
             if m:
                 sign = m.group(1)
@@ -1111,6 +1119,11 @@ def _sync_ussr_from_gamelog_lines(
                     cid = match_country_name(m2.group(1))
                     if cid is not None:
                         country_ops.append(cid)
+        # For Coup / Realignment logs (e.g. Missile Envy after Cuban Missile Crisis cancellation:
+        # `USSR -2 in Cuba [5][1]` followed by `Target: Haiti`), explicit `Target:` MUST override
+        # any pre-coup influence removal lines so CMC cancellation in Cuba never causes DEFCON-1!
+        if mode in ("coup", "realign") and explicit_targets:
+            country_ops = explicit_targets
 
     # Special 2-stage handling for De-Stalinization* (#33): USSR may move fewer than 4 influence (e.g. 2 removals
     # + 2 placements) by clicking CONFIRM_DONE after Stage 0 removals to advance into Stage 1 placements!
@@ -2559,7 +2572,7 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> bool:
         print(f"[vs_ai] Restoring map camera back to default center (from {'Nordics' if pan_dir == 'down' else 'South'})", flush=True)
         prev_dy: float | None = None
         prev_mag: float | None = None
-        sens_est = 2.4  # Playdek macOS Unity drag moves camera ~2.4x the normalized drag distance
+        sens_est = 2.4  # Playdek Unity drag moves camera ~2.4x the normalized drag distance
         no_improve = 0
         for attempt in range(4):
             f_chk = _capture_raw(hud_url)
@@ -2569,29 +2582,36 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> bool:
             if abs(cur_dy) < 0.015:
                 print(f"[vs_ai] Map camera centered (dy={cur_dy:+.4f}) after {attempt} drag(s)", flush=True)
                 return True
+            boost_mag = False
             if prev_dy is not None and prev_mag is not None and prev_mag > 1e-4:
                 actual_delta = abs(cur_dy - prev_dy)
                 if actual_delta >= 0.005:
-                    sens_est = max(0.8, min(6.0, actual_delta / prev_mag))
+                    sens_est = max(0.4, min(6.0, actual_delta / prev_mag))
                 if abs(cur_dy) >= abs(prev_dy) - 0.004:
                     no_improve += 1
-                    if no_improve >= 2:
+                    if no_improve == 1 and actual_delta < 0.004:
+                        # Previous small drag did not cross Unity's drag deadzone -> escalate once
+                        boost_mag = True
+                    elif no_improve >= 2:
                         print(f"[vs_ai] Map camera restore stopped early (dy={cur_dy:+.4f}, no further improvement)", flush=True)
                         return abs(cur_dy) < 0.020
                 else:
                     no_improve = 0
             prev_dy = cur_dy
-            # Proportional step with tiny 0.006 floor (NO large 0.030 floor that causes -0.05 <-> +0.05 limit cycles!)
-            mag = max(0.006, min(0.060, (abs(cur_dy) / sens_est) * 0.85))
+            # Proportional step with tiny 0.006 floor (prevents oscillation); escalate only if deadzone ate prev drag
+            if boost_mag and prev_mag is not None:
+                mag = min(0.22, max(0.10, prev_mag * 2.2))
+            else:
+                mag = max(0.006, min(0.060, (abs(cur_dy) / sens_est) * 0.85))
             prev_mag = mag
             if cur_dy > 0:
                 # Currently panned down (+dy, Nordics visible) -> drag UP to decrease dy back to 0
-                y0 = 0.54
-                y1 = max(0.32, y0 - mag)
+                y0 = 0.56
+                y1 = max(0.28, y0 - mag)
             else:
                 # Currently panned up (-dy, South visible) -> drag DOWN to increase dy back to 0
-                y0 = 0.36
-                y1 = min(0.58, y0 + mag)
+                y0 = 0.34
+                y1 = min(0.62, y0 + mag)
             _drag_norm(hud_url, 0.30, y0, 0.30, y1, label=f"Restore Map Center #{attempt+1}", duration=0.38)
             time.sleep(0.36)
         f_end = _capture_raw(hud_url)
@@ -3043,8 +3063,10 @@ def _load_countries_profile(hud_url: str, profile_path: str | None = None) -> di
                 return json.load(f)["countries"]
     except Exception:
         pass
+    from alpha_struggle.steam_bridge.window_io import select_default_layout_profile
+
     tag = "mac" if sys.platform == "darwin" else "win"
-    for cand in (ROOT / "configs" / f"steam_layout_{tag}.json", ROOT / "configs" / "steam_layout_win.json"):
+    for cand in (select_default_layout_profile(ROOT), ROOT / "configs" / f"steam_layout_{tag}.json", ROOT / "configs" / "steam_layout_win.json"):
         if cand.exists():
             with cand.open("r", encoding="utf-8") as f:
                 return json.load(f)["countries"]
@@ -4325,7 +4347,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     # Do NOT feed an AR >= 1 Coup/War/Realign/Space modal into shadow's HEADLINE phase!
                     if (
                         shadow.get("phase") == "HEADLINE"
-                        and modal_kind in ("coup_result", "realign_result", "space_result", "scoring_result", "war_result")
+                        and modal_kind in ("coup_result", "realign_result", "space_result", "scoring_result", "war_result", "trap_result")
                         and (hud.get("ar") or 0) >= 1
                     ):
                         sh_t = int(shadow["turn"])
@@ -5250,9 +5272,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if f_rec is not None:
                     frame = f_rec
                     cam_dy = detect_camera_dy(frame)
-                if not restored_ok and abs(cam_dy - init_cam_dy) < 0.015:
-                    # Dragging the map did not budge the detected feature at all -> it's a static overlay/banner
-                    # artifact (NOT a real panned camera); reset cam_dy=0.0 so country clicks never miss by +130px!
+                if not restored_ok and abs(cam_dy - init_cam_dy) < 0.015 and cam_dy > 0.125:
+                    # Dragging the map did not budge a large positive feature (>+0.125) at all -> it's a static overlay/banner
+                    # artifact (NOT a real panned camera; real 16:9 Nordics pan reaches +0.107); reset cam_dy=0.0!
                     print(
                         f"[vs_ai] Static camera-dy overlay artifact (dy stayed {cam_dy:+.4f} vs {init_cam_dy:+.4f}) -> resetting cam_dy=0.0",
                         flush=True,

@@ -8,6 +8,7 @@ Designed strictly for local offline Steam Pass & Play (hotseat) mode:
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import os
 import platform
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -383,6 +385,74 @@ def _macos_frontmost_state() -> tuple[int | None, str | None]:
     return front_pid, None
 
 
+_SLEEP_GUARD_REGISTERED = False
+
+
+def is_windows_desktop_locked() -> bool:
+    """Return True on Windows when the interactive desktop is locked (screensaver / lock screen)."""
+    if platform.system() != "Windows":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hdesk = user32.OpenInputDesktop(0, False, 0x0100)
+        if not hdesk:
+            return True
+        user32.CloseDesktop(hdesk)
+        return False
+    except Exception:
+        return False
+
+
+def prevent_windows_sleep(enable: bool = True) -> bool:
+    """Use the documented Win32 SetThreadExecutionState API to keep display & system awake
+    during long automated Steam sessions so idle screen-lock does not interrupt unattended games."""
+    global _SLEEP_GUARD_REGISTERED
+    if platform.system() != "Windows":
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        ES_CONTINUOUS = 0x80000000
+        ES_SYSTEM_REQUIRED = 0x00000001
+        ES_DISPLAY_REQUIRED = 0x00000002
+        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if enable else ES_CONTINUOUS
+        res = kernel32.SetThreadExecutionState(flags)
+        if enable and not _SLEEP_GUARD_REGISTERED:
+            _SLEEP_GUARD_REGISTERED = True
+            atexit.register(prevent_windows_sleep, False)
+        return bool(res)
+    except Exception:
+        return False
+
+
+def select_default_layout_profile(root: Path, window_rect: WindowRect | None = None) -> Path:
+    """Choose the best calibrated `configs/steam_layout_*.json` for the host OS & window aspect ratio.
+
+    On Windows: uses `steam_layout_win_16_9.json` for widescreen 16:9 windows (`aspect >= 1.65`, e.g.
+    1600x900 / 1920x1080) and `steam_layout_win.json` for classic 4:3 windows (e.g. 1024x768).
+    """
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        return root / "configs" / "steam_layout_mac.json"
+    if sys_name == "Windows":
+        p_16_9 = root / "configs" / "steam_layout_win_16_9.json"
+        p_4_3 = root / "configs" / "steam_layout_win.json"
+        if p_16_9.exists():
+            rect = window_rect if window_rect is not None else find_twilight_window()
+            if rect is not None and rect.height > 0:
+                if (rect.width / float(rect.height)) >= 1.65:
+                    return p_16_9
+                return p_4_3 if p_4_3.exists() else p_16_9
+            # No visible game window yet: check primary monitor aspect ratio
+            try:
+                mon = get_primary_monitor_rect()
+                if mon.height > 0 and (mon.width / float(mon.height)) >= 1.65:
+                    return p_16_9
+            except Exception:
+                pass
+        return p_4_3
+    return root / "configs" / "steam_layout_linux.json"
+
+
 def focus_window(rect: WindowRect) -> bool:
     """Bring the target window to the foreground on macOS or Windows so clicks & fallback captures hit the game."""
     sys_name = platform.system()
@@ -412,20 +482,44 @@ def focus_window(rect: WindowRect) -> bool:
     if sys_name != "Windows" or not rect.hwnd:
         return False
     try:
+        if is_windows_desktop_locked():
+            return False
+        prevent_windows_sleep(True)
         user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
         hwnd = int(rect.hwnd)
+        if not user32.IsWindow(hwnd):
+            return False
         if user32.GetForegroundWindow() == hwnd and not user32.IsIconic(hwnd):
             return True
         SW_RESTORE = 9
+        SW_SHOW = 5
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
-        user32.BringWindowToTop(hwnd)
-        # Sending a harmless Alt press/release allows SetForegroundWindow from a background helper
-        user32.keybd_event(0x12, 0, 0, 0)
-        user32.keybd_event(0x12, 0, 2, 0)
-        ok = bool(user32.SetForegroundWindow(hwnd))
-        time.sleep(0.06)
-        return ok
+        else:
+            user32.ShowWindow(hwnd, SW_SHOW)
+        for attempt in range(2):
+            fg = user32.GetForegroundWindow()
+            fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+            cur_tid = kernel32.GetCurrentThreadId()
+            attached = False
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+            try:
+                user32.BringWindowToTop(hwnd)
+                # Sending a harmless Alt press/release allows SetForegroundWindow from a background helper
+                user32.keybd_event(0x12, 0, 0, 0)
+                user32.keybd_event(0x12, 0, 2, 0)
+                ok = bool(user32.SetForegroundWindow(hwnd))
+            finally:
+                if attached:
+                    user32.AttachThreadInput(fg_tid, cur_tid, False)
+            time.sleep(0.06)
+            if ok or user32.GetForegroundWindow() == hwnd:
+                return True
+            if attempt == 0:
+                time.sleep(0.10)
+        return user32.GetForegroundWindow() == hwnd
     except Exception:
         return False
 
@@ -692,7 +786,7 @@ class SafeActuator:
 
             if (platform.system() == "Darwin" and rect.pid) or (platform.system() == "Windows" and rect.hwnd):
                 if not focus_window(rect):
-                    event["aborted"] = "target_window_not_focused"
+                    event["aborted"] = "desktop_locked" if is_windows_desktop_locked() else "target_window_not_focused"
                     return event
             pyautogui.moveTo(sx, sy, duration=move_duration)
             if platform.system() == "Darwin":
@@ -739,11 +833,11 @@ class SafeActuator:
 
             if (platform.system() == "Darwin" and rect.pid) or (platform.system() == "Windows" and rect.hwnd):
                 if not focus_window(rect):
-                    event["aborted"] = "target_window_not_focused"
+                    event["aborted"] = "desktop_locked" if is_windows_desktop_locked() else "target_window_not_focused"
                     return event
             pyautogui.moveTo(sx0, sy0, duration=0.10)
-            if platform.system() == "Darwin":
-                # Unity/Playdek on macOS needs a brief mouseDown hold (~80ms) before dragging so
+            if platform.system() in ("Darwin", "Windows"):
+                # Unity/Playdek needs a brief mouseDown hold (~80ms) before dragging so
                 # IBeginDragHandler latches onto cards (Quagmire/Bear Trap) and ScrollRects, plus a
                 # brief hover before mouseUp so IDropHandler registers the drop target cleanly.
                 pyautogui.mouseDown(x=sx0, y=sy0, button="left", _pause=False)

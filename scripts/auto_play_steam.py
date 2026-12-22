@@ -170,13 +170,36 @@ SCORING_CARD_IDS = {1, 2, 3, 37, 38, 79, 81}  # Asia, Europe, ME, CA, SEA (#38),
 
 
 def _dedup_cards(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Collapse multi-line OCR duplicates sharing the same horizontal card slot (|dx| < 0.04)."""
-    best_by_slot: list[dict[str, Any]] = []
-    for c in sorted(cards, key=lambda item: float(item["match_score"]), reverse=True):
+    """Collapse multi-line OCR duplicates sharing the same horizontal card slot (|dx| < 0.04).
+
+    When two candidates share a slot within 0.03 match_score (e.g. "THE CHINA CARD*" vs
+    "NIXON PLAYS THE CHINA CARD*"), prefer the candidate covering more OCR text.
+    """
+    groups: list[list[dict[str, Any]]] = []
+    for c in sorted(cards, key=lambda item: float(item["click_norm"][0])):
         cx = float(c["click_norm"][0])
-        if any(abs(cx - float(kept["click_norm"][0])) < 0.04 for kept in best_by_slot):
-            continue
-        best_by_slot.append(c)
+        placed = False
+        for grp in groups:
+            grp_cx = sum(float(g["click_norm"][0]) for g in grp) / len(grp)
+            if abs(cx - grp_cx) < 0.04:
+                grp.append(c)
+                placed = True
+                break
+        if not placed:
+            groups.append([c])
+
+    best_by_slot: list[dict[str, Any]] = []
+    for grp in groups:
+        top_score = max(float(item["match_score"]) for item in grp)
+        near_top = [item for item in grp if float(item["match_score"]) >= top_score - 0.03]
+        winner = max(
+            near_top,
+            key=lambda item: (
+                len(re.sub(r"[^a-z0-9]", "", str(item.get("ocr_text") or item.get("name") or "").lower())),
+                float(item["match_score"]),
+            ),
+        )
+        best_by_slot.append(winner)
     best_by_slot.sort(key=lambda item: float(item["click_norm"][0]))
     return best_by_slot
 

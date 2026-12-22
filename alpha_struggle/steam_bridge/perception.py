@@ -358,7 +358,7 @@ class ScreenPerceptor:
                     ]
                     candidates.append((merged_text, min(a.score, b.score, c.score), merged_bbox))
 
-        best_by_cid: dict[int, DetectedCard] = {}
+        slot_candidates: list[tuple[int, DetectedCard]] = []
         for text, ocr_conf, bbox in candidates:
             m = match_card_title(text, min_score=self.min_card_score)
             if m is None:
@@ -377,8 +377,35 @@ class ScreenPerceptor:
                 click_norm=click_xy,
                 bbox_norm=bbox,
             )
-            if cid not in best_by_cid or det.match_score > best_by_cid[cid].match_score:
-                best_by_cid[cid] = det
+            clean_len = len(re.sub(r"[^a-z0-9]", "", text.lower()))
+            slot_candidates.append((clean_len, det))
+
+        # Resolve physical horizontal card slots FIRST (|dx| < 0.04) before deduplicating by card_id.
+        # Otherwise a 2-line suffix of a 3-line card (e.g. "THE CHINA CARD*" inside "NIXON PLAYS
+        # THE CHINA CARD*") can both tie/beat the full 3-line title at that slot AND overwrite the
+        # real "THE CHINA CARD" sitting in another slot with slightly lower OCR confidence!
+        # Within a slot, prefer candidates within 0.03 of the top score that cover more OCR text.
+        slots: list[list[tuple[int, DetectedCard]]] = []
+        for item in sorted(slot_candidates, key=lambda x: x[1].click_norm[0]):
+            cx = item[1].click_norm[0]
+            placed = False
+            for grp in slots:
+                grp_cx = sum(g[1].click_norm[0] for g in grp) / len(grp)
+                if abs(cx - grp_cx) < 0.04:
+                    grp.append(item)
+                    placed = True
+                    break
+            if not placed:
+                slots.append([item])
+
+        best_by_cid: dict[int, DetectedCard] = {}
+        for grp in slots:
+            top_score = max(d.match_score for _, d in grp)
+            near_top = [(clen, d) for clen, d in grp if d.match_score >= top_score - 0.03]
+            _, winner = max(near_top, key=lambda x: (x[0], x[1].match_score))
+            cid = winner.card_id
+            if cid not in best_by_cid or winner.match_score > best_by_cid[cid].match_score:
+                best_by_cid[cid] = winner
 
         return sorted(best_by_cid.values(), key=lambda c: c.click_norm[0])
 
