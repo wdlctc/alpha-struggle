@@ -265,7 +265,33 @@ def detect_camera_dy(frame: np.ndarray, reference_eu_flag_y: float | None = None
     sm = np.convolve(sat_row, kernel, mode="same")
     if float(sm.max()) < 0.30:
         return 0.0
-    best_y = (y0_px + int(np.argmax(sm))) / float(h)
+    # A solid Turn Banner / Modal / Coup-restriction overlay overlapping the lower portion of the strip
+    # (y=0.345..0.370) drives sat_row >> 0.45 all the way to the bottom edge — never confuse it with
+    # the thin isolated Europe flag ribbon (which sits at y<=0.323 with pale ocean below it!).
+    bot_tail_px = max(4, int(round(0.025 * h)))
+    if float(sat_row[-bot_tail_px:].mean()) > 0.45:
+        return 0.0
+    peak_idx = int(np.argmax(sm))
+    # Verify the peak is a thin isolated horizontal ribbon (contiguous width <= 0.065*h) rather than a
+    # tall banner/modal overlay, and drops back to low-saturation ocean on at least one adjacent flank.
+    peak_thr = max(0.28, float(sm[peak_idx]) * 0.55)
+    lo = peak_idx
+    while lo > 0 and sm[lo - 1] >= peak_thr:
+        lo -= 1
+    hi = peak_idx
+    while hi + 1 < len(sm) and sm[hi + 1] >= peak_thr:
+        hi += 1
+    if (hi - lo + 1) > int(round(0.065 * h)):
+        return 0.0
+    flank_off = max(k_len, int(round(0.042 * h)))
+    flank_vals: list[float] = []
+    if peak_idx - flank_off >= 0:
+        flank_vals.append(float(sm[peak_idx - flank_off]))
+    if peak_idx + flank_off < len(sm):
+        flank_vals.append(float(sm[peak_idx + flank_off]))
+    if flank_vals and min(flank_vals) > 0.25:
+        return 0.0
+    best_y = (y0_px + peak_idx) / float(h)
     dy = best_y - reference_eu_flag_y
     # Clamp to plausible Playdek camera scroll range [-0.12, +0.13] (covers full top Nordics +0.103 & bottom Argentina -0.083).
     # Keep deadband tight (0.005 ~ 3px) so a 6-10px residual offset after map pan is NEVER rounded to 0 and shifts 18px country tiles!

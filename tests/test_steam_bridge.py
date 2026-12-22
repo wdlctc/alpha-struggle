@@ -4103,6 +4103,32 @@ def test_read_latest_ussr_gamelog_pass2_matches_garbled_ssrar_at_far_right(monke
     assert res is not None and any("Fidel" in ln for ln in res)
 
 
+def test_detect_camera_dy_rejects_turn_banner_and_tracks_thin_europe_ribbon():
+    """detect_camera_dy must reject thick Turn Banner / Coup-restriction overlays filling the lower strip
+    (preventing bogus dy=+0.108/+0.114 shifts that miss Vietnam by 138px!) while tracking thin shifted ribbons."""
+    from alpha_struggle.steam_bridge.playdek_ui import detect_camera_dy
+
+    h, w = 1280, 2048
+    # Base pale ocean map
+    base = np.full((h, w, 3), (155, 142, 120), dtype=np.uint8)
+    # 1. Centered thin Europe flag ribbon (~24px tall around y=0.220)
+    f_center = base.copy()
+    f_center[int(0.211 * h) : int(0.229 * h), int(0.28 * w) : int(0.36 * w)] = (210, 80, 30)
+    assert detect_camera_dy(f_center) == 0.0
+
+    # 2. Genuinely panned Nordics (+0.085) and South (-0.075)
+    f_north = np.roll(f_center, int(0.085 * h), axis=0)
+    f_south = np.roll(f_center, int(-0.075 * h), axis=0)
+    assert abs(detect_camera_dy(f_north) - 0.085) < 0.01
+    assert abs(detect_camera_dy(f_south) + 0.075) < 0.01
+
+    # 3. Solid blue Turn Banner covering y=0.30..0.52 (exact stuck_now.png / Coup overlay failure mode) -> MUST return 0.0!
+    f_banner = f_center.copy()
+    f_banner[int(0.30 * h) : int(0.52 * h), :] = (180, 110, 45)
+    assert detect_camera_dy(f_banner) == 0.0
+
+
+
 
 
 

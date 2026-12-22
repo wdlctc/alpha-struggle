@@ -5244,11 +5244,20 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             if abs(cam_dy) >= 0.075:
                 # Re-center severely drifted Playdek auto-camera (e.g. shifted south hiding East Germany/Poland!) before clicking;
                 # moderate offsets (|dy| < 0.075) are already compensated cleanly by `ny_adj = ny + cam_dy` + `_pan_map_for_country`.
-                _restore_map_pan(hud_url, "down" if cam_dy > 0 else "up")
+                init_cam_dy = cam_dy
+                restored_ok = _restore_map_pan(hud_url, "down" if cam_dy > 0 else "up")
                 f_rec = _capture_raw(hud_url)
                 if f_rec is not None:
                     frame = f_rec
                     cam_dy = detect_camera_dy(frame)
+                if not restored_ok and abs(cam_dy - init_cam_dy) < 0.015:
+                    # Dragging the map did not budge the detected feature at all -> it's a static overlay/banner
+                    # artifact (NOT a real panned camera); reset cam_dy=0.0 so country clicks never miss by +130px!
+                    print(
+                        f"[vs_ai] Static camera-dy overlay artifact (dy stayed {cam_dy:+.4f} vs {init_cam_dy:+.4f}) -> resetting cam_dy=0.0",
+                        flush=True,
+                    )
+                    cam_dy = 0.0
             last_pan_dir: str | None = None
             last_clicked_cid: str | None = None
             prev_rem = int(shadow.get("remaining_steps", 0))
