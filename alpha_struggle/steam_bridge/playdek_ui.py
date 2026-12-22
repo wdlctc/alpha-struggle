@@ -526,7 +526,7 @@ def _count_pips_in_die_mask(die_mask: np.ndarray, scale: float) -> tuple[int, fl
 
 def count_playdek_die_pips(
     frame: np.ndarray,
-    roi: tuple[float, float, float, float] = (0.730, 0.428, 0.810, 0.530),
+    roi: tuple[float, float, float, float] = (0.710, 0.370, 0.815, 0.535),
 ) -> int | None:
     """Count dark pips (1..6) inside Playdek's red (USSR) or blue (US) die face using strict HSV hue +
     rounded-square geometry so yellow/green/brown map regions (e.g. India/Burma/Thailand behind a
@@ -622,8 +622,12 @@ def is_player_hand_tab_active(frame: np.ndarray) -> bool:
     hand_b = _blue_excess(0.05, 0.18)
     disc_b = _blue_excess(0.21, 0.34)
     rem_b = _blue_excess(0.37, 0.50)
-    # Active tab is highlighted bright blue (B-R ~ 55-65) vs dark navy inactive (~15-25)
+    # US theme: active tab is highlighted bright blue (B-R ~ 55-65) vs dark navy inactive (~15-25)
     if max(disc_b, rem_b) > hand_b + 12.0 and max(disc_b, rem_b) > 35.0:
+        return False
+    # USSR theme: active tab is highlighted bright crimson (R-B ~ 130-155) vs dark maroon inactive (~50-75)
+    hand_r, disc_r, rem_r = -hand_b, -disc_b, -rem_b
+    if max(disc_r, rem_r) > hand_r + 20.0 and max(disc_r, rem_r) > 85.0:
         return False
     return True
 
@@ -638,11 +642,13 @@ def _detect_modal_confirm_circle(frame: np.ndarray) -> tuple[tuple[float, float]
     # Checking this prevents US-controlled blue Asia tiles (Laos/Vietnam near x=0.796, y=0.420) from
     # false-triggering narrow modal detection on a bare map!
     ocean_margin = frame[int(0.28 * h) : int(0.52 * h), int(0.03 * w) : int(0.11 * w)]
-    backdrop_dimmed = (
-        float(cv2.cvtColor(ocean_margin, cv2.COLOR_BGR2GRAY).mean()) < 128.0
+    ocean_gray = (
+        float(cv2.cvtColor(ocean_margin, cv2.COLOR_BGR2GRAY).mean())
         if ocean_margin.size > 0
-        else True
+        else 0.0
     )
+    backdrop_dimmed = ocean_gray < 128.0
+    strong_backdrop_dimmed = ocean_gray < 95.0
     cands = [(0.964, 0.420), (round(narrow_x, 4), 0.420)]
     best_xy: tuple[float, float] | None = None
     best_score = 0.0
@@ -660,12 +666,51 @@ def _detect_modal_confirm_circle(frame: np.ndarray) -> tuple[tuple[float, float]
         hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
         blue_frac = float(((hsv[:, :, 0] >= 95) & (hsv[:, :, 0] <= 125) & (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 80)).mean())
         white_frac = float(((hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 195)).mean())
+        # USSR modals use a glowing crimson/gold circle (Roll Die / Commit / Checkmark) with zero blue pixels!
+        warm_frac = float((((hsv[:, :, 0] <= 26) | (hsv[:, :, 0] >= 165)) & (hsv[:, :, 1] >= 80) & (hsv[:, :, 2] >= 75)).mean())
+        gold_frac = float(((hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 34) & (hsv[:, :, 1] >= 60) & (hsv[:, :, 2] >= 170)).mean())
+        bright_warm_frac = float((((hsv[:, :, 0] <= 34) | (hsv[:, :, 0] >= 165)) & (hsv[:, :, 1] >= 45) & (hsv[:, :, 2] >= 165)).mean())
         min_blue = 0.16 if is_narrow else 0.12
         min_white = 0.05 if is_narrow else 0.03
-        score = blue_frac + (white_frac if blue_frac >= min_blue else 0.0)
-        if score > best_score and blue_frac >= min_blue and white_frac >= min_white:
-            best_score = score
-            best_xy = (cx, cy)
+        min_warm = 0.22 if is_narrow else 0.16
+        us_hit = blue_frac >= min_blue and white_frac >= min_white
+        # Only match USSR warm crimson/gold circle on the right edge (0.964, 0.420) — NEVER on narrow_x (~0.766)
+        # which overlaps red China on a bare 16:9 map! Also verify:
+        #   (a) bright gold checkmark/halo (`gold_frac >= 0.05`) — excludes flat crimson Play Mode menu bars (`0.008`)
+        #   (b) dark gap immediately to its left `[0.86..0.915, 0.37..0.47]` (`left_warm < 0.22`) — excludes both
+        #       right-aligned USSR Play Mode menu bars (`0.85`) and full-width Turn Round red banners (`1.00`)!
+        ussr_hit = False
+        if (not is_narrow) and warm_frac >= min_warm and (gold_frac >= 0.05 or white_frac >= 0.06):
+            lg = frame[int(0.37 * h) : int(0.47 * h), int(0.86 * w) : int(0.915 * w)]
+            if lg.size > 0:
+                lg_hsv = cv2.cvtColor(lg, cv2.COLOR_BGR2HSV)
+                lg_warm = float((((lg_hsv[:, :, 0] <= 26) | (lg_hsv[:, :, 0] >= 165)) & (lg_hsv[:, :, 1] >= 80) & (lg_hsv[:, :, 2] >= 75)).mean())
+                ussr_hit = lg_warm < 0.22
+            else:
+                ussr_hit = True
+        elif is_narrow and strong_backdrop_dimmed and warm_frac >= 0.25 and gold_frac >= 0.06:
+            # Narrow center USSR modals (Olympic Games, Summit) dim the ocean margin to ~63 (vs ~127 on bare 16:9 map)
+            # and place a crimson+gold checkmark at narrow_x (~0.766); also ensure right margin [0.84..0.96, 0.35..0.50]
+            # is dark dimmed map (`rwarm < 0.22`) so right-side USSR Play Mode menu bars (`0.73`) NEVER false-trigger!
+            rg = frame[int(0.35 * h) : int(0.50 * h), int(0.84 * w) : int(0.96 * w)]
+            if rg.size > 0:
+                rg_hsv = cv2.cvtColor(rg, cv2.COLOR_BGR2HSV)
+                rg_warm = float((((rg_hsv[:, :, 0] <= 26) | (rg_hsv[:, :, 0] >= 165)) & (rg_hsv[:, :, 1] >= 80) & (rg_hsv[:, :, 2] >= 75)).mean())
+                ussr_hit = rg_warm < 0.22
+            else:
+                ussr_hit = True
+        if us_hit:
+            score = blue_frac + white_frac
+            if score > best_score:
+                best_score = score
+                best_xy = (cx, cy)
+        elif ussr_hit:
+            # Prefer wide right-edge (0.964, 0.420) over narrow (0.766, 0.420) whenever wide already matched,
+            # since wide Coup/War Preview modals can have crimson/gold art behind narrow_x!
+            score = warm_frac + max(bright_warm_frac, white_frac) + (1.0 if not is_narrow else 0.0)
+            if score > best_score:
+                best_score = score
+                best_xy = (cx, cy)
     return best_xy, best_score
 
 
@@ -712,7 +757,7 @@ def count_two_playdek_dice(frame: np.ndarray, roller_side: str = "US") -> tuple[
         # Pass 1: exact Result Summary dice strip (zero overlap with Target Summary [3] tiles or +1/+2 modifiers!)
         # Pass 2: wider modal scan for Olympic Games / Summit center modals
         for rx0_n, ry0_n, rx1_n, ry1_n in (
-            (0.51, 0.42, 0.84, 0.60),
+            (0.51, 0.31, 0.84, 0.60),
             (0.34, 0.26, 0.90, 0.64),
         ):
             x0 = max(0, int(_scale_center_x(rx0_n, w, h) * w))
@@ -1073,10 +1118,12 @@ def find_open_gamelog_popup_spans(frame: np.ndarray) -> list[tuple[float, float,
     def _nonblue_dark(band: np.ndarray) -> np.ndarray:
         gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
         b = band[:, :, 0].astype(np.int16)
+        g = band[:, :, 1].astype(np.int16)
         r = band[:, :, 2].astype(np.int16)
-        # Real open Game Log popups have neutral charcoal (B-R ~ 0) or warm maroon/brown (B-R < 0);
-        # dimmed navy hand trays under zoomed-card modals still keep B-R >= +10 -> <= 6 separates cleanly!
-        return (gray < 95) & ((b - r) <= 6)
+        # Real open Game Log popups have neutral charcoal (B-R ~ 0) or warm maroon/brown (R-B ~ 15..24, R-G ~ 12);
+        # exclude BOTH US dark-navy hand tray (B-R >= +10) AND USSR pure-crimson empty hand tray (BGR ~(0,0,40): R-B ~ +40, R-G ~ +40).
+        is_ussr_crimson_tray = ((r - b) > 30) & ((r - g) > 25)
+        return (gray < 95) & ((b - r) <= 6) & (~is_ussr_crimson_tray)
 
     m_mid = _nonblue_dark(frame[int(0.76 * hh) : int(0.92 * hh), :, :]).mean(axis=0)
     m_bot = _nonblue_dark(frame[int(0.945 * hh) : int(0.990 * hh), :, :]).mean(axis=0)

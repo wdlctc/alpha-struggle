@@ -526,9 +526,11 @@ class ShadowEngineBridge:
         explicit_discard = data.get("discard_pile")
         explicit_removed = data.get("removed_pile")
         obs_us_set = {int(c) for c in (data.get("us_hand") or []) if int(c) != 6}
+        obs_ussr_set = {int(c) for c in (data.get("ussr_hand") or []) if int(c) != 6}
+        obs_any_hand = obs_us_set | obs_ussr_set
         if preserve_any and not explicit_discard and not explicit_removed:
             for cid in range(1, 111):
-                if cid == 6 or cid in obs_us_set:
+                if cid == 6 or cid in obs_any_hand:
                     continue
                 prev_loc = prev_st.get_card_location(cid)
                 if prev_loc == ts.CardLocation.REMOVED_FROM_GAME:
@@ -567,8 +569,43 @@ class ShadowEngineBridge:
             # discards US's last card, leaving only CONFIRM_DONE / PASS!). Only skip `[]` during HEADLINE (mid-deal).
             if us_hand_clean or phase_str != "HEADLINE":
                 self.sync_observed_hand("US", us_hand_clean)
-        if data.get("ussr_hand"):
-            self.sync_observed_hand("USSR", [int(c) for c in data["ussr_hand"] if int(c) != 6], mark_known=bool(data.get("ussr_hand_known", False)))
+        elif data.get("ussr_hand") is not None:
+            # Playing as USSR: synthesize realistic non-scoring hidden US hand
+            base_deal = 8 if turn <= 3 else 9
+            if phase_str == "HEADLINE":
+                inferred_n = base_deal
+            else:
+                played_ar = max(0, ar - 1) if player_str == "US" else max(0, ar - 1)
+                inferred_n = max(1, base_deal - played_ar)
+            raw_uscnt = data.get("us_hand_count")
+            want_us = max(1, min(9, int(raw_uscnt))) if (raw_uscnt is not None and int(raw_uscnt) > 0) else max(1, min(9, inferred_n))
+            _scoring_ids = {1, 2, 3, 37, 38, 79, 81}
+            cur_us = self.get_hand_ids("US")
+            for sc_id in list(cur_us):
+                if sc_id in _scoring_ids:
+                    st.set_card_location(sc_id, ts.CardLocation.DRAW_DECK)
+                    cur_us.remove(sc_id)
+            while len(cur_us) > want_us:
+                st.set_card_location(cur_us.pop(), ts.CardLocation.DRAW_DECK)
+            if len(cur_us) < want_us:
+                ordered_cids = [c for c in range(1, 111) if c != 6 and c not in _scoring_ids] + [
+                    c for c in (1, 2, 3, 37, 38, 79, 81)
+                ]
+                for src_loc in (ts.CardLocation.DRAW_DECK, ts.CardLocation.DISCARD_PILE):
+                    for c in ordered_cids:
+                        if c in obs_any_hand:
+                            continue
+                        if st.get_card_location(c) == src_loc:
+                            st.set_card_location(c, ts.CardLocation.HAND_US_UNKNOWN)
+                            cur_us.append(c)
+                            if len(cur_us) >= want_us:
+                                break
+                    if len(cur_us) >= want_us:
+                        break
+        if "ussr_hand" in data and data["ussr_hand"] is not None:
+            ussr_hand_clean = [int(c) for c in data["ussr_hand"] if int(c) != 6]
+            if ussr_hand_clean or phase_str != "HEADLINE":
+                self.sync_observed_hand("USSR", ussr_hand_clean, mark_known=bool(data.get("ussr_hand_known", False)))
         else:
             # Always guarantee USSR has a full, realistic hand after import (preserving prior discard/removed piles
             # above can otherwise wipe init_game()'s dealt Early War cards from HAND_USSR_UNKNOWN and leave USSR

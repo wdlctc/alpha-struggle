@@ -811,7 +811,9 @@ def import_live_steam_state(
     min_turn: int | None = None,
     allow_turn_regression: bool = False,
     full_scan: bool = False,
+    my_side: str = "US",
 ) -> dict[str, Any]:
+    my_side_u = str(my_side or "US").upper()
     perceptor = ScreenPerceptor()
     # Ensure :8770 actuator is armed for live clicks/drags before dismissing banners or scanning tabs!
     try:
@@ -871,8 +873,10 @@ def import_live_steam_state(
     except Exception:
         pass
     if countries_xy is None:
+        from alpha_struggle.steam_bridge.window_io import select_default_layout_profile
+
         tag = "mac" if sys.platform == "darwin" else "win"
-        for cand in (ROOT / "configs" / f"steam_layout_{tag}.json", ROOT / "configs" / "steam_layout_win.json"):
+        for cand in (select_default_layout_profile(ROOT), ROOT / "configs" / f"steam_layout_{tag}.json", ROOT / "configs" / "steam_layout_win.json"):
             if cand.exists():
                 with cand.open("r", encoding="utf-8") as f:
                     countries_xy = json.load(f)["countries"]
@@ -941,7 +945,7 @@ def import_live_steam_state(
     is_hl = bool(hud.get("is_headline", False))
     ar = int(override_ar) if override_ar is not None else (0 if is_hl else int(hud.get("ar") or 1))
     phase = override_phase or ("HEADLINE" if is_hl else "ACTION_ROUND")
-    player = override_player or (hud.get("active_side") or "US")
+    player = override_player or (hud.get("active_side") or my_side_u)
 
     # Guard 1: If a modal / Turn Summary / card preview covered the board during import,
     # NEVER wipe a healthy 20-50 country shadow board down to 0/1/12 countries!
@@ -1010,7 +1014,7 @@ def import_live_steam_state(
         f"[import_steam] Read T{turn} AR{ar} {phase} ({player}) | VP={hud.get('vp')} DEFCON={hud.get('defcon')} "
         f"| Space={sp_mil['us_space']}/{sp_mil['ussr_space']} MilOps={sp_mil['us_mil_ops']}/{sp_mil['ussr_mil_ops']} "
         f"| China={cc['china_card_holder']}({'UP' if cc['china_card_playable'] else 'DOWN'}) "
-        f"| US hand ({len(us_hand)}): {[c['name'] for c in clean_cards if c['card_id'] != 6]}",
+        f"| {my_side_u} hand ({len(us_hand)}): {[c['name'] for c in clean_cards if c['card_id'] != 6]}",
         flush=True,
     )
     print(f"[import_steam] Populated countries ({len(populated)}): {[(nm, f'{u}/{r}') for _, nm, u, r in populated]}", flush=True)
@@ -1029,11 +1033,15 @@ def import_live_steam_state(
         "china_card_holder": cc["china_card_holder"],
         "china_card_playable": cc["china_card_playable"],
         "countries": {str(cid): [uv, rv] for cid, (uv, rv) in board.items()},
-        "us_hand": us_hand,
-        "ussr_hand_count": cc.get("ussr_hand_count"),
         "flags": list(flags or []),
         "preserve_existing": not full_scan,
     }
+    if my_side_u == "USSR":
+        payload["ussr_hand"] = us_hand
+        payload["us_hand_count"] = cc.get("us_hand_count")
+    else:
+        payload["us_hand"] = us_hand
+        payload["ussr_hand_count"] = cc.get("ussr_hand_count")
     if discard_pile is not None:
         payload["discard_pile"] = discard_pile
     if removed_pile is not None:
@@ -1053,16 +1061,17 @@ def import_live_steam_state(
             pass
     # If Steam is mid-event waiting for US to respond to an opponent-played Event (e.g. USSR Truman Doctrine*
     # prompting "Remove Influence in 1 Countries"), advance shadow into US's exact in-event decision!
-    ev_restored = _restore_active_opponent_event_response(
-        engine_url,
-        pre_top_txt,
-        floating_card,
-        us_hand,
-        player,
-        phase,
-    )
-    if ev_restored is not None:
-        res = ev_restored
+    if my_side_u == "US":
+        ev_restored = _restore_active_opponent_event_response(
+            engine_url,
+            pre_top_txt,
+            floating_card,
+            us_hand,
+            player,
+            phase,
+        )
+        if ev_restored is not None:
+            res = ev_restored
     print(f"[import_steam] Imported into shadow engine! legal_count={res.get('legal_count')}", flush=True)
     return res
 
@@ -1076,6 +1085,7 @@ def main() -> None:
     p.add_argument("--player", default=None)
     p.add_argument("--ar", type=int, default=None)
     p.add_argument("--fast", action="store_true", help="Skip panning edge countries & scanning DISCARD/REMOVED/effect tabs.")
+    p.add_argument("--side", default="US", choices=("US", "USSR", "us", "ussr"), help="Local player side (default: US).")
     args = p.parse_args()
     flag_list = [x.strip() for x in args.flags.split(",") if x.strip()]
     import_live_steam_state(
@@ -1087,6 +1097,7 @@ def main() -> None:
         override_ar=args.ar,
         allow_turn_regression=True,
         full_scan=not args.fast,
+        my_side=args.side.upper(),
     )
 
 

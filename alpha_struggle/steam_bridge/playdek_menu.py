@@ -33,6 +33,21 @@ from alpha_struggle.steam_bridge.shadow_sync import COUNTRIES_BY_ID
 EE_SETUP_IDS: tuple[int, ...] = (5, 13, 14, 15, 16, 17, 18, 19, 20)
 USSR_EE_BASELINE: dict[int, int] = {14: 3}  # East Germany starts at 3 USSR
 
+# Canonical Western Europe Setup country IDs & US starting baseline before Setup
+WE_SETUP_IDS: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+US_START_BASELINE: dict[int, int] = {
+    0: 2,   # Canada
+    1: 5,   # United Kingdom
+    23: 1,  # Israel
+    25: 1,  # Iran
+    40: 1,  # Philippines
+    41: 4,  # Australia
+    44: 1,  # South Korea
+    45: 1,  # Japan
+    63: 1,  # South Africa
+    70: 1,  # Panama
+}
+
 
 def _http_json(url: str, body: dict[str, Any] | None = None, method: str = "POST") -> Any:
     data = json.dumps(body).encode("utf-8") if body is not None else (b"" if method == "POST" else None)
@@ -287,8 +302,13 @@ def create_new_offline_game(
     wait_for_us_setup: bool = True,
     max_steps: int = 28,
     log_fn: Any = print,
+    side: str = "US",
 ) -> bool:
-    """Navigate from main_menu / offline_game_list / create_game into a newly dealt Offline game."""
+    """Navigate from main_menu / offline_game_list / create_game into a newly dealt Offline game.
+
+    `side`: `"US"` (default: human=US, AI=USSR) or `"USSR"` (human=USSR, AI=US).
+    """
+    side_u = str(side or "US").upper()
     _http_json(f"{hud_url}/api/dry_run", {"dry_run": False})
     started = False
     for step in range(max_steps):
@@ -318,6 +338,38 @@ def create_new_offline_game(
             continue
 
         if screen == "create_game":
+            # Close Choose Sides dropdown if accidentally open (covers middle area)
+            if any("random sides" in t.lower() for t, _, _ in items):
+                _click(hud_url, 0.616, 0.556, "Close Choose Sides Dropdown")
+                time.sleep(0.45)
+                continue
+            # Ensure left (US) / right (USSR) Player vs AI badges match requested `side`!
+            # Playdek forbids 2x AI Player simultaneously, so ALWAYS toggle the side becoming
+            # Human (`Player`) FIRST (temporarily 2x Player), THEN toggle the other side to `AI Player`!
+            left_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.06, 0.56, 0.28, 0.63]))
+            right_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.72, 0.56, 0.95, 0.63]))
+            left_is_ai = "ai" in left_txt
+            right_is_ai = "ai" in right_txt
+            want_left_ai = side_u == "USSR"
+            want_right_ai = side_u == "US"
+            if left_is_ai != want_left_ai or right_is_ai != want_right_ai:
+                if not want_left_ai and left_is_ai:
+                    log_fn(f"[menu:create] Setting US -> Player (left='{left_txt}')")
+                    _click(hud_url, 0.163, 0.525, "Create Game -> US Human")
+                    time.sleep(0.55)
+                elif not want_right_ai and right_is_ai:
+                    log_fn(f"[menu:create] Setting USSR -> Player (right='{right_txt}')")
+                    _click(hud_url, 0.836, 0.525, "Create Game -> USSR Human")
+                    time.sleep(0.55)
+                elif want_left_ai and not left_is_ai:
+                    log_fn(f"[menu:create] Setting US -> AI Player (left='{left_txt}')")
+                    _click(hud_url, 0.163, 0.525, "Create Game -> US AI")
+                    time.sleep(0.55)
+                elif want_right_ai and not right_is_ai:
+                    log_fn(f"[menu:create] Setting USSR -> AI Player (right='{right_txt}')")
+                    _click(hud_url, 0.836, 0.525, "Create Game -> USSR AI")
+                    time.sleep(0.55)
+                continue
             xy = _find_text_xy(items, ("start game",)) or (0.820, 0.930)
             _click(hud_url, xy[0], xy[1], "Create Game -> START GAME")
             started = True
@@ -407,14 +459,91 @@ def read_ussr_setup_from_frame(
     return [14, 15, 15, 15, 15, 18]
 
 
+def _ocr_single_us_slot(perceptor: ScreenPerceptor, frame: np.ndarray, nx: float, ny: float) -> int:
+    """Read US (left-half) influence digit inside a calibrated country box."""
+    h, w = frame.shape[:2]
+    x0 = max(0, int((nx - 0.024) * w))
+    x1 = min(w, int((nx + 0.002) * w))
+    y0 = max(0, int((ny - 0.020) * h))
+    y1 = min(h, int((ny + 0.024) * h))
+    crop = frame[y0:y1, x0:x1]
+    if crop.size == 0:
+        return 0
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    blue_px = float(((hsv[:, :, 0] >= 95) & (hsv[:, :, 0] <= 135) & (hsv[:, :, 1] > 90) & (hsv[:, :, 2] > 80)).mean())
+    if blue_px < 0.04:
+        return 0
+    up = cv2.resize(crop, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+    boxes = perceptor.ocr_roi(up, [0.0, 0.0, 1.0, 1.0])
+    for b in boxes:
+        m = re.search(r"(\d)", b.text.strip())
+        if m:
+            val = int(m.group(1))
+            if 1 <= val <= 9:
+                return val
+    return 1
+
+
+def read_us_setup_from_frame(
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+    countries_xy: dict[str, list[float]],
+) -> tuple[list[int], list[int]]:
+    """Read US AI's 7 Western Europe + 2 Extra Influence Setup placements after USSR Setup completes.
+
+    Returns `(we_placements_7, extra_placements_2)`. Falls back cleanly to standard 4 WG / 3 IT (+2 Iran)
+    if OCR sums differ.
+    """
+    we_added: list[int] = []
+    extra_candidates: list[int] = []
+    scan_ids = sorted(set(WE_SETUP_IDS) | set(US_START_BASELINE.keys()))
+    for cid in scan_ids:
+        xy = countries_xy.get(str(cid))
+        if not xy:
+            continue
+        val = _ocr_single_us_slot(perceptor, frame, float(xy[0]), float(xy[1]))
+        base = US_START_BASELINE.get(cid, 0)
+        added = max(0, val - base)
+        if added <= 0:
+            continue
+        if cid in WE_SETUP_IDS:
+            we_added.extend([cid] * added)
+        else:
+            extra_candidates.extend([cid] * added)
+    # In Deluxe +2 US Setup, US places 7 in Western Europe and 2 extra anywhere US already has influence
+    # (which may ALSO be in Western Europe, making len(we_added) == 8 or 9!).
+    if len(we_added) + len(extra_candidates) == 9 and len(we_added) >= 7:
+        extra_from_we = we_added[7:]
+        return we_added[:7], (extra_from_we + extra_candidates)[:2]
+    if len(we_added) == 7 and len(extra_candidates) == 0:
+        return we_added, [25, 25]
+    # Standard Playdek US AI fallback (+4 West Germany, +3 Italy, +2 Iran)
+    return [7, 7, 7, 7, 10, 10, 10], [25, 25]
+
+
 def sync_fresh_setup_to_shadow(
     hud_url: str,
     engine_url: str,
     perceptor: ScreenPerceptor,
     seed: int = 2026,
     log_fn: Any = print,
+    side: str = "US",
 ) -> dict[str, Any]:
-    """Reset `:8771` shadow engine and commit USSR AI's observed 6 Setup placements so shadow is at SETUP US rem=7."""
+    """Reset `:8771` shadow engine for a fresh game.
+
+    - `side="US"`: reads & commits USSR AI's 6 Setup placements so shadow is at SETUP US rem=7.
+    - `side="USSR"`: resets shadow cleanly to SETUP USSR rem=6 (USSR places first!).
+    """
+    side_u = str(side or "US").upper()
+    if side_u == "USSR":
+        _http_json(f"{engine_url}/reset", {"seed": int(seed)})
+        summary = _http_json(f"{engine_url}/summary")
+        log_fn(
+            f"[menu:sync] Reset shadow for USSR -> "
+            f"{summary['phase']} {summary['decision_player']} (rem={summary['remaining_steps']})"
+        )
+        return summary
+
     frame = _capture_raw(hud_url)
     st = _http_json(f"{hud_url}/api/state", method="GET")
     prof_p = st.get("profile_path")
@@ -465,6 +594,7 @@ def restart_fresh_game(
     forfeit: bool = True,
     seed: int = 2026,
     log_fn: Any = print,
+    side: str = "US",
 ) -> dict[str, Any]:
     """Full one-shot cycle: Ensure running -> Exit/Forfeit -> Create & Start new Offline game -> Sync Shadow Setup."""
     perc = perceptor or ScreenPerceptor()
@@ -475,11 +605,11 @@ def restart_fresh_game(
         ok_exit = exit_current_game(hud_url, perc, forfeit=forfeit, log_fn=log_fn)
     if not ok_exit:
         raise RuntimeError("Failed to exit current game to Offline Game List")
-    ok_create = create_new_offline_game(hud_url, perc, wait_for_us_setup=True, log_fn=log_fn)
+    ok_create = create_new_offline_game(hud_url, perc, wait_for_us_setup=True, log_fn=log_fn, side=side)
     if not ok_create:
         # Unity occasionally crashes on START GAME after repeated forfeits -> relaunch & create cleanly
         ensure_twilight_running(hud_url, log_fn=log_fn)
-        ok_create = create_new_offline_game(hud_url, perc, wait_for_us_setup=True, log_fn=log_fn)
+        ok_create = create_new_offline_game(hud_url, perc, wait_for_us_setup=True, log_fn=log_fn, side=side)
     if not ok_create:
         raise RuntimeError("Failed to create and enter new Offline game")
-    return sync_fresh_setup_to_shadow(hud_url, engine_url, perc, seed=seed, log_fn=log_fn)
+    return sync_fresh_setup_to_shadow(hud_url, engine_url, perc, seed=seed, log_fn=log_fn, side=side)

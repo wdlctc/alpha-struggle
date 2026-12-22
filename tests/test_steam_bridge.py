@@ -4237,6 +4237,82 @@ def test_select_default_layout_profile_aspect_ratio(monkeypatch, tmp_path):
     assert window_io.select_default_layout_profile(tmp_path, r_4_3).name == "steam_layout_win.json"
 
 
+def test_ussr_driver_us_gamelog_tab_matching_and_us_setup_reader():
+    """Verify USSR driver strictly matches blue `US AR` tabs (never `USSR AR`) and parses US Headline."""
+    from scripts.play_ussr_vs_steam_ai import _extract_us_headline_card, _match_us_gamelog_tab
+
+    assert _match_us_gamelog_tab("Turn 1, US AR1", 1, 1)
+    assert _match_us_gamelog_tab("Turn 4, US AR3", 4, 3)
+    assert not _match_us_gamelog_tab("Turn 1, USSR AR1", 1, 1)
+    assert not _match_us_gamelog_tab("Turn 1, SSR AR1", 1, 1)
+    assert not _match_us_gamelog_tab("Turn 2, US AR1", 1, 1)
+    assert _match_us_gamelog_tab("Turn 3, Headline Phase", 3, 0)
+
+    hl_lines = [
+        "VietnamRevolts*&MarshallPlan*",
+        "USSRHeadlinesVietnam",
+        "Revolts*",
+        "USHeadlinesMarshallPlan*",
+        "Event:MarshallPlan*",
+    ]
+    assert _extract_us_headline_card(hl_lines, excluded_ids={9}) == 23
+
+
+def test_ussr_ui_crimson_modal_tray_tabs_and_war_die():
+    """Verify USSR crimson UI detection: right-edge gold/red circle, crimson hand tray rejection, red tabs, War die."""
+    import cv2
+    from alpha_struggle.steam_bridge.playdek_ui import (
+        count_playdek_die_pips,
+        find_open_gamelog_popup_spans,
+        has_modal_confirm_circle,
+        is_player_hand_tab_active,
+    )
+
+    # 1. Bare 16:9 map with dimmed ocean + red China patch near narrow_x=0.766 MUST NOT trigger modal confirm circle
+    bare = np.full((900, 1600, 3), (80, 80, 80), dtype=np.uint8)
+    bare[int(0.36 * 900) : int(0.48 * 900), int(0.73 * 1600) : int(0.80 * 1600)] = (20, 30, 180)
+    assert has_modal_confirm_circle(bare) is False
+
+    # 2. Glowing crimson/gold USSR confirm circle on the right edge (0.964, 0.420) MUST trigger,
+    #    while horizontal red Play Mode menu bars spanning [0.78..1.00, 0.30..0.54] MUST NOT trigger!
+    modal = bare.copy()
+    cv2.circle(modal, (int(0.964 * 1600), int(0.420 * 900)), 34, (30, 50, 210), -1)
+    cv2.circle(modal, (int(0.964 * 1600), int(0.420 * 900)), 18, (80, 210, 250), -1)
+    assert has_modal_confirm_circle(modal) is True
+
+    red_menu = bare.copy()
+    red_menu[int(0.30 * 900) : int(0.54 * 900), int(0.78 * 1600) : 1600] = (25, 35, 165)
+    assert has_modal_confirm_circle(red_menu) is False
+
+    # 3. USSR pure-crimson empty hand tray BGR=(0,0,40) MUST NOT false-trigger open Game Log popup spans
+    ussr_tray = np.full((900, 1600, 3), (120, 115, 110), dtype=np.uint8)
+    ussr_tray[int(0.76 * 900) : int(0.93 * 900), :] = (0, 0, 40)
+    ussr_tray[int(0.94 * 900) : int(0.995 * 900), :] = (45, 45, 45)
+    assert find_open_gamelog_popup_spans(ussr_tray) == []
+
+    # 4. USSR active red hand tabs: bright crimson on PLAYER HAND -> True; bright crimson on DISCARD -> False
+    tab_ok = ussr_tray.copy()
+    tab_ok[int(0.782 * 900) : int(0.812 * 900), int(0.05 * 1600) : int(0.18 * 1600)] = (12, 37, 157)
+    tab_ok[int(0.782 * 900) : int(0.812 * 900), int(0.21 * 1600) : int(0.34 * 1600)] = (8, 22, 76)
+    tab_ok[int(0.782 * 900) : int(0.812 * 900), int(0.37 * 1600) : int(0.50 * 1600)] = (25, 38, 78)
+    assert is_player_hand_tab_active(tab_ok) is True
+
+    tab_disc = tab_ok.copy()
+    tab_disc[int(0.782 * 900) : int(0.812 * 900), int(0.05 * 1600) : int(0.18 * 1600)] = (8, 22, 76)
+    tab_disc[int(0.782 * 900) : int(0.812 * 900), int(0.21 * 1600) : int(0.34 * 1600)] = (12, 37, 157)
+    assert is_player_hand_tab_active(tab_disc) is False
+
+    # 5. Red War modal die at y=0.39..0.46 (x=0.682..0.722 in 16:9) reads exact pip count (3) with default ROI
+    die_frame = np.full((900, 1600, 3), (70, 70, 70), dtype=np.uint8)
+    x0, y0, x1, y1 = int(0.682 * 1600), int(0.390 * 900), int(0.722 * 1600), int(0.462 * 900)
+    die_frame[y0:y1, x0:x1] = (15, 15, 220)
+    for px, py in ((x0 + 16, y0 + 16), ((x0 + x1) // 2, (y0 + y1) // 2), (x1 - 16, y1 - 16)):
+        cv2.circle(die_frame, (px, py), 6, (10, 10, 10), -1)
+    assert count_playdek_die_pips(die_frame) == 3
+
+
+
+
 
 
 

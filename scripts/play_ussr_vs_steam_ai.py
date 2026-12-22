@@ -1,0 +1,1872 @@
+#!/usr/bin/env python3
+"""Autonomous AlphaStruggle (USSR) vs Steam Twilight Struggle Built-in AI (US) driver.
+
+Mirrors `scripts/play_vs_steam_ai.py` for playing the **USSR** side against Playdek's built-in
+**US** AI, reusing all calibrated 16:9 / 4:3 vision, OCR, die-roll, camera-pan, board-alignment,
+and Game Log popup primitives:
+  - Setup: USSR places 6 Eastern Europe influence FIRST -> Commit -> waits for US AI Setup ->
+    reads US's 7 WE + 2 Extra Setup placements via `read_us_setup_from_frame` and commits them.
+  - Headline & Action Rounds (AR1-AR7): USSR acts first each AR; observes US AI modals & blue
+    `Turn X, US AR Y` Game Log tabs to keep the `:8771` C++20 shadow engine synchronized.
+  - Self-healing: DEFCON-1 suicide guard, Nordics/South camera pan, active effect icon sync,
+    top-HUD scalar sync, phantom-terminal live board re-import (`my_side="USSR"`), and clean
+    game-over detection.
+
+Usage:
+    .venv/Scripts/python.exe scripts/play_ussr_vs_steam_ai.py \
+        --hud-url http://127.0.0.1:8770 --engine-url http://127.0.0.1:8771
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from alpha_struggle.steam_bridge.perception import ScreenPerceptor
+from alpha_struggle.steam_bridge.playdek_menu import classify_playdek_screen, read_us_setup_from_frame
+from alpha_struggle.steam_bridge.playdek_ui import (
+    classify_playdek_modal,
+    count_playdek_die_pips,
+    count_two_playdek_dice,
+    detect_camera_dy,
+    detect_defcon_from_top_bar,
+    find_floating_event_card_xy,
+    find_modal_confirm_xy,
+    find_open_gamelog_popups,
+    has_center_card_preview,
+    has_modal_confirm_circle,
+    has_olympic_choice_buttons,
+    has_zoomed_scoring_card_overlay,
+    is_map_influence_prompt,
+    is_player_hand_tab_active,
+    match_event_choice_button,
+    ocr_roi,
+    read_top_hud,
+)
+from alpha_struggle.steam_bridge.shadow_sync import CARDS_BY_ID, COUNTRIES_BY_ID
+from scripts.auto_play_steam import _dedup_cards, _has_colored_continue_btn, _match_right_button
+from scripts.import_steam_state import import_live_steam_state
+from scripts.play_vs_steam_ai import (
+    SCORING_CARD_IDS,
+    _ClientCrashedError,
+    _WindowUnfocusedError,
+    _align_live_board_in_place,
+    _capture_raw,
+    _commit_legal,
+    _drag_norm,
+    _ensure_gamelog_popups_closed,
+    _era_excluded_card_ids,
+    _extract_gamelog_exact_countries,
+    _find_gamelog_popup_top_y,
+    _find_glowing_with_dy,
+    _find_opened_gamelog_popup_xspan,
+    _gamelog_popup_matches_target,
+    _is_coup_realign_war_prompt,
+    _load_countries_profile,
+    _merge_scrolled_gamelog_pages,
+    _normalize_gamelog_digits,
+    _pan_map_for_country,
+    _parse_trap_escape_outcome,
+    _pick_legal,
+    _req,
+    _restore_map_pan,
+    _right_menu_ocr_ready,
+    _safe_gamelog_header_click_x,
+    _safe_match_card,
+    _sync_active_effect_icons,
+    _sync_live_hud_scalars,
+    match_country_name,
+)
+
+
+def _match_card_id(text: str, excluded_ids: set[int] | None = None, min_score: float = 0.78) -> int | None:
+    """Wrapper around `_safe_match_card` returning just the matched `int` card_id (or None)."""
+    res = _safe_match_card(text, min_score=min_score, excluded_ids=excluded_ids)
+    if res is None:
+        return None
+    return int(res[0]) if isinstance(res, tuple) else int(res)
+
+
+def _find_continue_banner_xy(perceptor: ScreenPerceptor, frame: np.ndarray) -> list[float] | None:
+    """Detect Playdek's bottom-right colored 'Continue' banner button and return its `[nx, ny]`."""
+    if not _has_colored_continue_btn(frame):
+        return None
+    items = ocr_roi(perceptor, frame, [0.80, 0.67, 0.99, 0.78])
+    for t, _, cxy in items:
+        if "continue" in t.lower():
+            return [round(float(cxy[0]), 4), round(float(cxy[1]), 4)]
+    return [0.9425, 0.7272]
+
+
+def _inspect_modal(
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+    turn: int,
+    roller_side: str = "US",
+) -> tuple[str | None, list[str], int | None, int | None, int | None, int | None]:
+    """Read and classify an open Playdek modal: `(kind, lines, card_id, country_id, die1, die2)`."""
+    items = ocr_roi(perceptor, frame, [0.18, 0.14, 0.96, 0.76])
+    lines = [t for t, _, _ in items]
+    kind = classify_playdek_modal(lines)
+    if kind is None:
+        return None, lines, None, None, None, None
+    excl = _era_excluded_card_ids(turn)
+    cid: int | None = None
+    country_id: int | None = None
+    for idx, ln in enumerate(lines):
+        if cid is None:
+            c_hit = _match_card_id(ln, excluded_ids=excl, min_score=0.78)
+            if c_hit is not None:
+                cid = c_hit
+            elif idx + 1 < len(lines):
+                c_hit2 = _match_card_id(f"{ln} {lines[idx+1]}", excluded_ids=excl, min_score=0.80)
+                if c_hit2 is not None:
+                    cid = c_hit2
+        if country_id is None:
+            m_t = re.search(r"(?:target|coup|realignment|war|in)\s*[:\s]*([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)", ln, re.IGNORECASE)
+            if m_t:
+                cm = match_country_name(m_t.group(1))
+                if cm is not None:
+                    country_id = cm
+            if country_id is None and 3 <= len(ln.strip()) <= 26:
+                clean_ln = re.sub(r"\s*\d+\s*$", "", ln.strip())
+                if clean_ln and not any(
+                    k in clean_ln.lower()
+                    for k in ("summary", "result", "target", "coup", "operations", "military", "victory", "influence", "failure", "success", "roll")
+                ):
+                    cm2 = match_country_name(clean_ln)
+                    if cm2 is not None:
+                        country_id = cm2
+    die1: int | None = None
+    die2: int | None = None
+    if kind in ("realign_result", "olympic_result", "summit_result"):
+        d_pair = count_two_playdek_dice(frame, roller_side=roller_side)
+        if d_pair is not None:
+            die1, die2 = d_pair
+    elif kind in ("coup_result", "war_result", "space_result", "trap_result"):
+        if kind == "space_result":
+            die1 = count_playdek_die_pips(frame, roi=(0.838, 0.585, 0.892, 0.656))
+        else:
+            die1 = count_playdek_die_pips(frame)
+    return kind, lines, cid, country_id, die1, die2
+
+
+def _detect_revealed_headline_pair(
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+    turn: int,
+) -> tuple[int | None, int | None]:
+    """Read revealed US (top-left) and USSR (bottom-right) Headline cards during Playdek Headline resolution."""
+    excl = _era_excluded_card_ids(turn)
+    us_items = ocr_roi(perceptor, frame, [0.095, 0.04, 0.19, 0.17])
+    us_txt = " ".join(t for t, _, _ in us_items if "maynotbeheld" not in re.sub(r"[^a-z]", "", t.lower()))
+    us_cid = _match_card_id(us_txt, excluded_ids=excl, min_score=0.72) if us_txt else None
+
+    ussr_items = ocr_roi(perceptor, frame, [0.67, 0.68, 0.77, 0.81])
+    ussr_txt = " ".join(t for t, _, _ in ussr_items if "maynotbeheld" not in re.sub(r"[^a-z]", "", t.lower()))
+    ussr_cid = _match_card_id(ussr_txt, excluded_ids=excl, min_score=0.72) if ussr_txt else None
+
+    # Fallback: parse bottom 'Turn X, Headline Phase: CardA & CardB' tab if either thumbnail was occluded
+    if us_cid is None or ussr_cid is None:
+        bot_items = ocr_roi(perceptor, frame, [0.25, 0.94, 0.95, 0.995])
+        for txt, _, _ in bot_items:
+            if "&" in txt:
+                parts = [p.strip() for p in txt.split("&", 1)]
+                cids = [_match_card_id(p, excluded_ids=excl, min_score=0.70) for p in parts]
+                cids_clean = [c for c in cids if c is not None]
+                if len(cids_clean) == 2:
+                    if ussr_cid is not None and us_cid is None:
+                        other = [c for c in cids_clean if c != ussr_cid]
+                        if other:
+                            us_cid = other[0]
+                    elif us_cid is not None and ussr_cid is None:
+                        other = [c for c in cids_clean if c != us_cid]
+                        if other:
+                            ussr_cid = other[0]
+    return us_cid, ussr_cid
+
+
+def _match_us_gamelog_tab(text: str, turn: int, ar: int) -> bool:
+    """Return True if a bottom Game Log tab label corresponds to `Turn <turn>, US AR <ar>` (or Headline)."""
+    flat = _normalize_gamelog_digits(re.sub(r"[^a-z0-9]", "", text.lower()))
+    if not flat:
+        return False
+    if ar == 0:
+        return ("headline" in flat) and (f"turn{turn}" in flat or f"{turn}headline" in flat or f"n{turn}headline" in flat)
+    if "ussr" in flat or "ssrar" in flat:
+        return False
+    if f"usar{ar}" in flat:
+        if any(f"turn{ot}" in flat for ot in range(1, 11) if ot != turn):
+            return False
+        return True
+    return False
+
+
+def _read_latest_us_gamelog(
+    hud_url: str,
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+    turn: int,
+    ar: int,
+    retries: int = 3,
+) -> list[str]:
+    """Open Playdek's bottom Game Log tab for `Turn <turn>, US AR <ar>` (or Headline), read all lines, and close."""
+    for attempt in range(retries):
+        if attempt > 0:
+            f_retry = _capture_raw(hud_url)
+            if f_retry is not None:
+                frame = f_retry
+        bar_items = ocr_roi(perceptor, frame, [0.08, 0.945, 0.96, 1.00])
+        hit_xy: list[float] | None = None
+        for t, _, cxy in bar_items:
+            if _match_us_gamelog_tab(t, turn, ar):
+                hit_xy = cxy
+                break
+        if hit_xy is None and attempt < retries - 1:
+            print(f"[vs_ai_ussr] Scrolling bottom Game Log bar right (attempt {attempt+1}) -> drag (0.86->0.14, 0.972)", flush=True)
+            _drag_norm(hud_url, 0.86, 0.972, 0.14, 0.972, label=f"Scroll Game Log #{attempt+1}", duration=0.35)
+            time.sleep(0.55)
+            continue
+        if hit_xy is None:
+            return []
+
+        tx = max(0.10, min(0.92, float(hit_xy[0])))
+        _req(f"{hud_url}/api/click_norm", {"nx": tx, "ny": 0.972, "label": f"Open US Game Log T{turn} AR{ar}"})
+        time.sleep(0.65)
+        f_pop = _capture_raw(hud_url)
+        if f_pop is None:
+            return []
+
+        span = _find_opened_gamelog_popup_xspan(f_pop, tx)
+        if span is None:
+            # Close any stray popup & retry
+            _ensure_gamelog_popups_closed(hud_url, f_pop, reason="retry_us_gamelog")
+            time.sleep(0.35)
+            continue
+
+        x0, x1 = span
+        top_y = _find_gamelog_popup_top_y(f_pop, x0, x1)
+        pages: list[list[str]] = []
+        p1_lines = [t for t, _, _ in ocr_roi(perceptor, f_pop, [x0, top_y, x1, 0.94])]
+        if p1_lines:
+            pages.append(p1_lines)
+
+        # Scroll down inside tall Game Log popup to capture wrapped bottom lines
+        mid_x = 0.5 * (x0 + x1)
+        _drag_norm(hud_url, mid_x, 0.86, mid_x, 0.74, label="Scroll US Game Log Popup", duration=0.25)
+        time.sleep(0.35)
+        f_pop2 = _capture_raw(hud_url)
+        if f_pop2 is not None:
+            p2_lines = [t for t, _, _ in ocr_roi(perceptor, f_pop2, [x0, top_y, x1, 0.94])]
+            if p2_lines and p2_lines != p1_lines:
+                pages.append(p2_lines)
+
+        # Close popup cleanly
+        close_x = _safe_gamelog_header_click_x(x0, x1, mid_x)
+        _ensure_gamelog_popups_closed(hud_url, f_pop2 if f_pop2 is not None else f_pop, reason="after_us_gamelog_read")
+        merged = _merge_scrolled_gamelog_pages(pages) if len(pages) > 1 else (pages[0] if pages else [])
+        if merged:
+            print(f"[vs_ai_ussr] Read US Game Log (T{turn} AR{ar}): {merged}", flush=True)
+            return merged
+    return []
+
+
+def _extract_us_headline_card(lines: list[str], excluded_ids: set[int]) -> int | None:
+    """Extract US's Headline card ID from Playdek's `Turn X, Headline Phase` Game Log popup."""
+    # Playdek format: "USHeadlinesMarshallPlan*", "US plays ...", "Event:MarshallPlan*"
+    for pat in (
+        r"(?:us\s*headlines?[:\s]*|us\s+plays?\s+)([A-Za-z0-9\s\-\'\.\"&/\*]+?)(?:\.|,|;|$)",
+        r"event\s*:\s*([A-Za-z0-9\s\-\'\.\"&/\*]+?)(?:\.|,|;|$)",
+    ):
+        for ln in lines:
+            if "ussr" in ln.lower() and "usheadlines" not in ln.lower().replace(" ", ""):
+                continue
+            m = re.search(pat, ln, re.IGNORECASE)
+            if m:
+                cid = _match_card_id(m.group(1), excluded_ids=excluded_ids, min_score=0.72)
+                if cid is not None:
+                    return cid
+    # Try matching card titles line by line (excluding USSR's own headline card in excluded_ids)
+    for idx, ln in enumerate(lines):
+        if any(k in ln.lower() for k in ("turn", "headline", "click to", "score is", "defcon", "ussr")):
+            continue
+        cid = _match_card_id(ln, excluded_ids=excluded_ids, min_score=0.78)
+        if cid is not None:
+            return cid
+        if idx + 1 < len(lines):
+            cid2 = _match_card_id(f"{ln} {lines[idx+1]}", excluded_ids=excluded_ids, min_score=0.80)
+            if cid2 is not None:
+                return cid2
+    return None
+
+
+def _finish_current_us_card_substeps(engine_url: str, max_steps: int = 16) -> int:
+    """Safely finish any remaining shadow substeps belonging to US so control returns cleanly to USSR."""
+    done = 0
+    for _ in range(max_steps):
+        sh = _req(f"{engine_url}/summary")
+        if sh.get("is_terminal"):
+            break
+        if sh.get("waiting_for_die"):
+            die_info = sh["waiting_for_die"]
+            if die_info.get("actor") != "US":
+                break
+            _req(f"{engine_url}/commit_die_roll", {"roller_die": 3, "opp_die": 3 if die_info.get("needs_two_dice") else 0})
+            done += 1
+            continue
+        if sh.get("decision_player") != "US":
+            break
+        if sh.get("decision_type") == "SELECT_CARD" and int(sh.get("resolving_card_id", 0)) == 0:
+            break
+        legal = _req(f"{engine_url}/legal_actions")["actions"]
+        if not legal:
+            break
+        # Prefer confirm_done / early stop if allowed
+        pick = next((a for a in legal if a.get("ui_intent") == "confirm_done"), None)
+        if pick is None:
+            pick = next((a for a in legal if a.get("semantic_button") == "play_mode_ops_influence"), None)
+        if pick is None:
+            pick = legal[0]
+        rec = _req(f"{engine_url}/commit_action", {"flat_action_id": pick["flat_action_id"]})["record"]
+        print(f"[vs_ai_ussr] Finished US shadow substep -> {rec['action_name']}", flush=True)
+        done += 1
+    return done
+
+
+def _sync_us_from_gamelog_lines(
+    engine_url: str,
+    lines: list[str],
+    shadow: dict[str, Any],
+    modal_card_id: int | None = None,
+    modal_mode: str | None = None,
+    modal_country_id: int | None = None,
+    modal_die: int | None = None,
+    modal_opp_die: int | None = None,
+    live_defcon: int | None = None,
+) -> bool:
+    """Replay US AI's observed move (from modal and/or blue Game Log) into `:8771` shadow engine."""
+    summary = _req(f"{engine_url}/summary")
+    if summary.get("decision_player") != "US" and not (
+        summary.get("waiting_for_die") and summary["waiting_for_die"].get("actor") == "US"
+    ):
+        return False
+
+    turn = int(summary.get("turn", 1))
+    era_excl = _era_excluded_card_ids(turn)
+    ussr_hand_ids = {int(c["id"]) for c in summary.get("ussr_hand", [])}
+    excl = era_excl | ussr_hand_ids
+
+    joined = " ".join(lines)
+    low = joined.lower()
+    flat = re.sub(r"[^a-z0-9]", "", low)
+
+    # 1. Determine US card ID
+    cid = modal_card_id
+    if cid is None:
+        if summary.get("phase") == "HEADLINE":
+            # Exclude USSR's own headline card too
+            ussr_hl_ids: set[int] = set()
+            for rec in reversed(summary.get("history", [])[-6:]):
+                m_h = re.search(r"SelectCard #(\d+)", str(rec.get("action_name", "")))
+                if m_h and rec.get("side") == "USSR":
+                    ussr_hl_ids.add(int(m_h.group(1)))
+                    break
+            cid = _extract_us_headline_card(lines, excl | ussr_hl_ids)
+        else:
+            for idx, ln in enumerate(lines[:5]):
+                if any(k in ln.lower() for k in ("turn", "place influence", "coup", "realignment", "space race")):
+                    continue
+                m_c = _match_card_id(ln, excluded_ids=excl, min_score=0.76)
+                if m_c is not None:
+                    cid = m_c
+                    break
+                if idx + 1 < min(len(lines), 5):
+                    m_c2 = _match_card_id(f"{ln} {lines[idx+1]}", excluded_ids=excl, min_score=0.78)
+                    if m_c2 is not None:
+                        cid = m_c2
+                        break
+
+    # 2. Commit US SELECT_CARD if needed (first finish any leftover USSR-triggered US event substeps like CIA Created!)
+    summary = _req(f"{engine_url}/summary")
+    if (
+        summary.get("decision_player") == "US"
+        and summary.get("decision_type") != "SELECT_CARD"
+        and cid is not None
+        and int(summary.get("resolving_card_id") or 0) not in (0, int(cid))
+        and int(summary.get("pending_op_card_id") or 0) not in (0, int(cid))
+    ):
+        _finish_current_us_card_substeps(engine_url)
+        summary = _req(f"{engine_url}/summary")
+    if summary.get("decision_player") == "US" and summary.get("decision_type") == "SELECT_CARD":
+        if cid is not None:
+            _req(f"{engine_url}/ensure_card_in_hand", {"side": "US", "card_id": int(cid), "force_from_opp": False})
+            committed = _commit_legal(
+                engine_url,
+                lambda a, target=int(cid): a.get("ui_intent") == "select_card" and a.get("target_card_id") == target,
+                f"US SelectCard #{cid}",
+            )
+            if committed is None:
+                _commit_legal(engine_url, lambda a: a.get("ui_intent") == "select_card", "US SelectCard Fallback")
+        else:
+            # Pick a neutral safe card if card title wasn't readable
+            _commit_legal(engine_url, lambda a: a.get("ui_intent") == "select_card", "US SelectCard Fallback")
+
+    # 3. Determine Play Mode / Op Mode
+    mode = modal_mode
+    if mode is None:
+        if "spacerace" in flat or "space" in low and "attempt" in low:
+            mode = "space"
+        elif "coup" in flat:
+            mode = "coup"
+        elif "realign" in flat:
+            mode = "realign"
+        elif "placeinfluence" in flat or "us+" in flat:
+            mode = "influence"
+        elif "event:" in low or "isnowinplay" in flat:
+            mode = "event"
+        else:
+            mode = "influence"
+
+    summary = _req(f"{engine_url}/summary")
+    if summary.get("decision_player") == "US" and summary.get("decision_type") in ("SELECT_PLAY_MODE", "SELECT_OP_MODE"):
+        sem_map = {
+            "event": ("play_mode_event", "play_mode_event_first"),
+            "influence": ("play_mode_ops_influence", "op_mode_influence", "play_mode_ops_first"),
+            "coup": ("play_mode_ops_coup", "op_mode_coup"),
+            "realign": ("play_mode_ops_realign", "op_mode_realign"),
+            "space": ("play_mode_space",),
+        }
+        want_sems = sem_map.get(mode, ("play_mode_ops_influence", "op_mode_influence"))
+        hit = _commit_legal(
+            engine_url,
+            lambda a, ws=want_sems: a.get("semantic_button") in ws,
+            f"US Mode={mode}",
+        )
+        if hit is None:
+            _commit_legal(engine_url, lambda a: True, f"US ModeFallback({mode})")
+
+    # 4. Extract target countries from modal / Game Log
+    country_ops: list[int] = []
+    explicit_targets: list[int] = []
+    if modal_country_id is not None:
+        country_ops.append(int(modal_country_id))
+    else:
+        for ln in lines:
+            m_tgt = re.search(r"target\s*:\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)", ln, re.IGNORECASE)
+            if m_tgt:
+                c_t = match_country_name(m_tgt.group(1))
+                if c_t is not None:
+                    explicit_targets.append(c_t)
+            m = re.search(r"(?:us|ussr)\s*([+\-])\s*(\d+)\s*in\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*\[|$)", ln, re.IGNORECASE)
+            if m:
+                cnt = int(m.group(2))
+                c_m = match_country_name(m.group(3))
+                if c_m is not None:
+                    country_ops.extend([c_m] * cnt)
+            else:
+                m2 = re.search(r"(?:coup|realignment|war|invades?|target:?)\s*(?:in\s*)?([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)", ln, re.IGNORECASE)
+                if m2:
+                    c_m2 = match_country_name(m2.group(1))
+                    if c_m2 is not None:
+                        country_ops.append(c_m2)
+        if mode in ("coup", "realign") and explicit_targets:
+            country_ops = explicit_targets
+
+    for c_target in country_ops:
+        summary = _req(f"{engine_url}/summary")
+        if summary.get("decision_player") != "US" or summary.get("decision_type") != "POINT_NODE":
+            break
+        _commit_legal(engine_url, lambda a, tc=c_target: a.get("target_country_id") == tc, f"US Country #{c_target}")
+
+    # 5. Commit US die roll if waiting
+    summary = _req(f"{engine_url}/summary")
+    if summary.get("waiting_for_die") and summary["waiting_for_die"].get("actor") == "US":
+        die_info = summary["waiting_for_die"]
+        d1 = modal_die
+        d2 = modal_opp_die or 0
+        if d1 is None:
+            m_d = re.search(r"(?:success|fail|roll|die)\s*[:\s]*([1-6])", low)
+            d1 = int(m_d.group(1)) if m_d else 3
+        if die_info.get("needs_two_dice") and not d2:
+            d2 = 3
+        rec = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(d1), "opp_die": int(d2)})["record"]
+        print(f"[vs_ai_ussr] Synced US die roll -> {rec['action_name']} (VP={rec['vp']}, DEFCON={rec['defcon']})", flush=True)
+
+    # 6. Branch / DEFCON / Region choices if US event prompted one
+    summary = _req(f"{engine_url}/summary")
+    if summary.get("decision_player") == "US" and summary.get("decision_type") == "CHOOSE_BRANCH":
+        if "boycott" in low:
+            _commit_legal(engine_url, lambda a: "boycott" in str(a.get("semantic_button", "")), "US Branch(Boycott)")
+        elif "participate" in low:
+            _commit_legal(engine_url, lambda a: "participate" in str(a.get("semantic_button", "")), "US Branch(Participate)")
+        else:
+            _commit_legal(engine_url, lambda a: True, "US BranchFallback")
+
+    if live_defcon is not None:
+        summary = _req(f"{engine_url}/summary")
+        if summary.get("decision_player") == "US" and summary.get("decision_type") == "CHOOSE_DEFCON":
+            _commit_legal(
+                engine_url,
+                lambda a, d=int(live_defcon): a.get("semantic_button") == f"defcon_{d}",
+                f"US DEFCON={live_defcon}",
+            )
+
+    # 7. Sync exact post-move `[us][ussr]` pairs from Game Log if present
+    exact_c = _extract_gamelog_exact_countries(lines)
+    if exact_c:
+        try:
+            _req(f"{engine_url}/sync_board_countries", {"countries": {str(k): [u, r] for k, (u, r) in exact_c.items()}})
+        except Exception:
+            pass
+
+    _finish_current_us_card_substeps(engine_url)
+    return True
+
+
+def run_ussr_vs_steam_ai(
+    hud_url: str,
+    engine_url: str,
+    max_steps: int = 1000,
+    profile_path: str | None = None,
+) -> bool:
+    """Drive AlphaStruggle as **USSR** against Steam Playdek's built-in **US** AI."""
+    perceptor = ScreenPerceptor()
+    countries = _load_countries_profile(hud_url, profile_path)
+    _req(f"{hud_url}/api/dry_run", {"dry_run": False})
+
+    shadow = _req(f"{engine_url}/summary")
+    print(
+        f"[vs_ai_ussr] Connected to HUD={hud_url} Engine={engine_url} — playing USSR ({shadow['model_label']}) vs Steam AI (US)!",
+        flush=True,
+    )
+
+    steps = 0
+    waits = 0
+    ussr_setup_synced = False
+    last_aligned_turn_ar: tuple[int, int] | None = None
+    last_modal_sig: tuple[Any, ...] | None = None
+    effect_icon_cache: dict[str, int | None] = {}
+    last_effect_sigs: set[str] = set()
+    pending_ussr_hl_cid: int | None = None
+    pending_ussr_hl_turn: int = 0
+
+    while steps < max_steps:
+        frame = _capture_raw(hud_url)
+        if frame is None:
+            waits += 1
+            if waits >= 12:
+                raise _ClientCrashedError("Twilight Struggle client process exited/crashed (window no longer open)")
+            time.sleep(0.75)
+            continue
+
+        shadow = _req(f"{engine_url}/summary")
+
+        # 0. Check full-screen Game Over / Menu exit
+        if waits >= 3 or shadow.get("is_terminal"):
+            full_items = ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])
+            full_lines = [t for t, _, _ in full_items]
+            scr = classify_playdek_screen(full_lines)
+            if scr in ("game_over", "offline_game_list", "main_menu"):
+                hud_end = read_top_hud(perceptor, frame)
+                print(
+                    f"[vs_ai_ussr] === STEAM GAME OVER DETECTED === T{shadow['turn']} AR{shadow['ar']} | "
+                    f"VP={hud_end.get('vp')} | DEFCON={hud_end.get('defcon')} | screen={scr} | lines={full_lines[:10]}",
+                    flush=True,
+                )
+                return True
+
+        # Phantom terminal recovery if shadow ended while Steam is still active in-game
+        if shadow.get("is_terminal"):
+            print(
+                f"[vs_ai_ussr] Shadow hit phantom terminal ({shadow.get('ending_reason')}, VP={shadow.get('vp')}) "
+                f"while Steam is still in_game -> re-importing live Steam board (my_side=USSR)!",
+                flush=True,
+            )
+            import_live_steam_state(hud_url, engine_url, full_scan=False, my_side="USSR")
+            waits = 0
+            time.sleep(0.5)
+            continue
+
+        # 1. Dismiss Continue banner if visible (non-blocking round transition)
+        cont_xy = _find_continue_banner_xy(perceptor, frame)
+        if cont_xy is not None:
+            print(f"[vs_ai_ussr] Banner Continue -> clicking {cont_xy}", flush=True)
+            _req(f"{hud_url}/api/click_norm", {"nx": cont_xy[0], "ny": cont_xy[1], "label": "Banner Continue"})
+            time.sleep(0.75)
+            waits = 0
+            continue
+
+        # 2. Read Top HUD + prompt banner
+        hud = read_top_hud(perceptor, frame)
+        top_items = ocr_roi(perceptor, frame, [0.22, 0.06, 0.78, 0.14])
+        top_txt = " ".join(t.lower() for t, _, _ in top_items)
+        top_flat = re.sub(r"[^a-z0-9]", "", top_txt)
+
+        # Sync live VP/DEFCON scalars safely when idle
+        _sync_live_hud_scalars(engine_url, hud, shadow)
+
+        # 3. Handle End-of-Turn / TURN_CLEANUP automatically (including `waiting_for_die.roll_type == TURN_CLEANUP` / `actor == NONE`!)
+        w_die = shadow.get("waiting_for_die") or {}
+        if (
+            shadow.get("phase") == "TURN_CLEANUP"
+            or str(w_die.get("roll_type", "")).upper() == "TURN_CLEANUP"
+            or (bool(w_die) and str(w_die.get("actor", "")).upper() == "NONE")
+            or (hud.get("turn") and int(hud["turn"]) > int(shadow["turn"]) and shadow.get("phase") != "SETUP")
+        ):
+            if shadow.get("waiting_for_die"):
+                d_inf = shadow["waiting_for_die"]
+                _req(
+                    f"{engine_url}/commit_die_roll",
+                    {"roller_die": 3, "opp_die": 3 if d_inf.get("needs_two_dice") else 0},
+                )
+                sh_new = _req(f"{engine_url}/summary")
+                print(
+                    f"[vs_ai_ussr] Auto-advanced end-of-turn die -> Turn {sh_new['turn']} ({sh_new['phase']}, VP={sh_new['vp']}, DEFCON={sh_new['defcon']})",
+                    flush=True,
+                )
+                waits = 0
+                continue
+            legal = _req(f"{engine_url}/legal_actions")["actions"]
+            if legal:
+                pick_e = next((a for a in legal if a.get("ui_intent") == "confirm_done"), None)
+                if pick_e is None:
+                    pick_e = next((a for a in legal if a.get("semantic_button") == "play_mode_ops_influence"), None)
+                if pick_e is None:
+                    pick_e = legal[0]
+                rec = _req(f"{engine_url}/commit_action", {"flat_action_id": pick_e["flat_action_id"]})["record"]
+                sh_new = _req(f"{engine_url}/summary")
+                print(
+                    f"[vs_ai_ussr] Auto-advanced end-of-turn cleanup ({rec['action_name']}) -> Turn {sh_new['turn']} "
+                    f"({sh_new['phase']}, VP={sh_new['vp']}, DEFCON={sh_new['defcon']})",
+                    flush=True,
+                )
+                waits = 0
+                continue
+
+        # 4. Handle Commit Your Decision button whenever Playdek prompts Commit (unless shadow is still placing map points)
+        if (
+            any(k in top_flat for k in ("commityourdecision", "commitdecision", "cammit", "docicion", "decieicn"))
+            and shadow.get("decision_type") != "POINT_NODE"
+        ):
+            mx, my = find_modal_confirm_xy(frame)
+            print(f"[vs_ai_ussr] 'Commit Your Decision' -> clicking ({mx:.3f}, {my:.3f})", flush=True)
+            _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Commit Decision"})
+            time.sleep(0.8)
+            waits = 0
+            continue
+
+        # 5. Setup US AI Sync: USSR finished Setup -> shadow waits for US Setup (7 WE + 2 Extra)
+        if shadow.get("phase") == "SETUP" and shadow.get("decision_player") == "US":
+            if "headline" in top_flat or bool(hud.get("is_headline")):
+                we_7, extra_2 = read_us_setup_from_frame(perceptor, frame, countries)
+                print(
+                    f"[vs_ai_ussr] US AI finished Setup! Committing WE={[COUNTRIES_BY_ID[c]['name'] for c in we_7]} "
+                    f"+ Extra={[COUNTRIES_BY_ID[c]['name'] for c in extra_2]}",
+                    flush=True,
+                )
+                for cid in we_7 + extra_2:
+                    sh_s = _req(f"{engine_url}/summary")
+                    if sh_s.get("phase") != "SETUP" or sh_s.get("decision_player") != "US":
+                        break
+                    hit = _commit_legal(engine_url, lambda a, tc=cid: a.get("target_country_id") == tc, f"US Setup #{cid}")
+                    if hit is None:
+                        _commit_legal(engine_url, lambda a: a.get("ui_intent") == "country", "US Setup Fallback")
+                sh_post = _req(f"{engine_url}/summary")
+                _, _, last_effect_sigs = _align_live_board_in_place(
+                    hud_url, engine_url, perceptor, countries, sh_post, effect_icon_cache, last_effect_sigs, "Post-Setup"
+                )
+                ussr_setup_synced = True
+                waits = 0
+                continue
+            if has_modal_confirm_circle(frame):
+                mx, my = find_modal_confirm_xy(frame)
+                _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Confirm Setup Commit"})
+                time.sleep(0.8)
+                continue
+            print(f"[vs_ai_ussr] Waiting for Steam US AI Setup ({top_txt[:60]!r})...", flush=True)
+            waits += 1
+            time.sleep(0.8)
+            continue
+
+        # 6. Handle USSR pending die roll in shadow
+        die_wait = shadow.get("waiting_for_die")
+        if die_wait and die_wait.get("actor") == "USSR":
+            rtype = str(die_wait.get("roll_type", "COUP")).upper()
+            needs_two = bool(die_wait.get("needs_two_dice", False))
+            # Fast 0.2ms Space Race path: on Playdek's Space Race Preview modal no die is drawn yet (`pips is None`),
+            # so click Roll first; once the red die appears at `(0.838, 0.585, 0.892, 0.656)`, read exact pips & dismiss!
+            if rtype == "SPACE_RACE":
+                sp_pips = count_playdek_die_pips(frame, roi=(0.838, 0.585, 0.892, 0.656))
+                if sp_pips is not None:
+                    rec = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(sp_pips), "opp_die": 0})["record"]
+                    print(
+                        f"[vs_ai_ussr] USSR Space Race OpenCV die={sp_pips} -> {rec['action_name']} (VP={rec['vp']}, DEFCON={rec['defcon']})",
+                        flush=True,
+                    )
+                    mx, my = find_modal_confirm_xy(frame)
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss USSR Space Result"})
+                    time.sleep(0.85)
+                    waits = 0
+                    continue
+                if has_modal_confirm_circle(frame):
+                    mx, my = find_modal_confirm_xy(frame)
+                    print(f"[vs_ai_ussr] USSR Space Race Preview -> Roll ({mx:.3f}, {my:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Roll USSR Space Die"})
+                    waits += 1
+                    time.sleep(1.8)
+                    continue
+            if has_modal_confirm_circle(frame):
+                modal_kind, m_lines, _, _, m_die, m_opp = _inspect_modal(perceptor, frame, int(shadow["turn"]), roller_side="USSR")
+                joined_m = " ".join(m_lines).lower()
+                flat_m = re.sub(r"[^a-z]", "", joined_m)
+                is_preview = any(
+                    k in flat_m
+                    for k in (
+                        "resultpreview",
+                        "operationssummary",
+                        "coupdefense",
+                        "realignmentpreview",
+                        "rolldie",
+                        "rolldice",
+                        "attemptspace",
+                    )
+                ) and not any(k in flat_m for k in ("resultsummary", "success", "failed", "failure"))
+                if is_preview:
+                    mx, my = find_modal_confirm_xy(frame)
+                    print(f"[vs_ai_ussr] USSR Die Preview ({rtype}) -> Roll ({mx:.3f}, {my:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Roll {rtype}"})
+                    waits = 0
+                    time.sleep(1.4)
+                    continue
+                # Result modal: read die pip(s) via OpenCV / modal OCR
+                d1, d2 = m_die, m_opp or 0
+                if rtype == "TRAP_ESCAPE":
+                    d1 = _parse_trap_escape_outcome(m_lines, d1)
+                elif needs_two:
+                    two = count_two_playdek_dice(frame, roller_side="USSR")
+                    if two is not None and two[0] is not None:
+                        d1, d2 = two[0], two[1] or 3
+                else:
+                    pips = (
+                        count_playdek_die_pips(frame, roi=(0.838, 0.585, 0.892, 0.656))
+                        if rtype == "SPACE_RACE"
+                        else count_playdek_die_pips(frame)
+                    )
+                    if pips is not None:
+                        d1 = pips
+                d1 = int(d1) if d1 is not None else 3
+                d2 = int(d2) if needs_two else 0
+                rec = _req(f"{engine_url}/commit_die_roll", {"roller_die": d1, "opp_die": d2})["record"]
+                print(
+                    f"[vs_ai_ussr] USSR Die={d1}" + (f"/{d2}" if needs_two else "") +
+                    f" -> {rec['action_name']} (VP={rec['vp']}, DEFCON={rec['defcon']})",
+                    flush=True,
+                )
+                mx, my = find_modal_confirm_xy(frame)
+                _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss USSR {rtype} Result"})
+                time.sleep(0.85)
+                waits = 0
+                continue
+            waits += 1
+            if waits >= 12:
+                print(f"[vs_ai_ussr] USSR die wait timed out ({rtype}) -> committing neutral die=3", flush=True)
+                _req(f"{engine_url}/commit_die_roll", {"roller_die": 3, "opp_die": 3 if needs_two else 0})
+                waits = 0
+            else:
+                time.sleep(0.6)
+            continue
+
+        # 7. Handle Simultaneous HEADLINE & Opponent (US AI) Turn / Modals / Game Log Replay
+        # In `ts_engine`, simultaneous Headline is serialized as US SELECT_CARD first, then USSR SELECT_CARD.
+        # On Steam when playing USSR, Steam waits for USSR to pick a Headline card FIRST (`selectacardtoheadline`)
+        # before revealing US's Headline card! Solve this with exact snapshot -> query USSR -> restore -> click Steam ->
+        # observe real US Headline -> commit real US + chosen USSR!
+        if (
+            shadow.get("phase") == "HEADLINE"
+            and shadow.get("decision_player") == "US"
+            and shadow.get("decision_type") == "SELECT_CARD"
+            and "selectacardtoheadline" in top_flat
+            and not has_modal_confirm_circle(frame)
+            and pending_ussr_hl_turn != int(shadow["turn"])
+        ):
+            cur_t = int(shadow["turn"])
+            f_glc = _ensure_gamelog_popups_closed(hud_url, frame, reason="before_ussr_headline_hand")
+            if f_glc is not None:
+                frame = f_glc
+            raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
+            clean_cards = _dedup_cards(raw_cards)
+            non_china = [c for c in clean_cards if int(c["card_id"]) != 6]
+            min_expected = 7 if cur_t <= 3 else 8
+            if len(non_china) < min_expected and waits < 6:
+                print(f"[vs_ai_ussr] Waiting for T{cur_t} USSR Headline hand deal ({len(non_china)}/{min_expected})...", flush=True)
+                waits += 1
+                time.sleep(0.7)
+                continue
+            if non_china:
+                _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": [int(c["card_id"]) for c in non_china]})
+                print(f"[vs_ai_ussr] Auto-synced T{cur_t} USSR hand ({len(non_china)} cards): {[c['name'] for c in non_china]}", flush=True)
+
+            # Pre-Headline board alignment
+            t_ar_key = (cur_t, 0)
+            if t_ar_key != last_aligned_turn_ar:
+                _, f_al, last_effect_sigs = _align_live_board_in_place(
+                    hud_url, engine_url, perceptor, countries, shadow, effect_icon_cache, last_effect_sigs, f"Pre-T{cur_t}Headline"
+                )
+                if f_al is not None:
+                    frame = f_al
+                last_aligned_turn_ar = t_ar_key
+
+            # Snapshot pre-Headline shadow -> step dummy US card -> query optimal USSR Headline -> restore snapshot!
+            hl_ckpt = str(ROOT / "cache" / "ussr_pre_headline.json")
+            _req(f"{engine_url}/save_checkpoint", {"path": hl_ckpt})
+            us_legal = _req(f"{engine_url}/legal_actions")["actions"]
+            dummy_us = next((a for a in us_legal if a.get("ui_intent") == "select_card"), None)
+            chosen_hl_prop: dict[str, Any] | None = None
+            try:
+                if dummy_us is not None:
+                    _req(f"{engine_url}/commit_action", {"flat_action_id": dummy_us["flat_action_id"]})
+                    chosen_hl_prop = _req(f"{engine_url}/propose_action")["proposal"]
+            finally:
+                _req(f"{engine_url}/load_checkpoint", {"path": hl_ckpt})
+
+            if chosen_hl_prop is not None and chosen_hl_prop.get("target_card_id") is not None:
+                want_cid = int(chosen_hl_prop["target_card_id"])
+                hit = next((c for c in clean_cards if int(c["card_id"]) == want_cid), None)
+                if hit is not None:
+                    cx = float(hit["click_norm"][0])
+                    cy = min(float(hit["click_norm"][1]), 0.888)
+                    win_p = (1.0 - float(chosen_hl_prop.get("us_win_prob", 0.5))) * 100.0
+                    print(
+                        f"[vs_ai_ussr] [USSR T{cur_t} HEADLINE] {chosen_hl_prop['action_name']} -> ({cx:.3f},{cy:.3f}) | USSR win {win_p:.1f}%",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": f"USSR Headline #{want_cid}"})
+                    pending_ussr_hl_cid = want_cid
+                    pending_ussr_hl_turn = cur_t
+                    steps += 1
+                    waits = 0
+                    time.sleep(0.75)
+                    # Click Playdek's red/blue 'Headline <Card Name>' confirm button on the right (or Scoring preview circle)!
+                    f_hl = _capture_raw(hud_url)
+                    if f_hl is not None:
+                        hl_right = ocr_roi(perceptor, f_hl, [0.72, 0.25, 0.99, 0.65])
+                        hl_btn = next(((t, cxy) for t, _, cxy in hl_right if "headline" in t.lower()), None)
+                        if hl_btn is not None:
+                            print(f"[vs_ai_ussr] Confirming USSR Headline -> '{hl_btn[0]}' {hl_btn[1]}", flush=True)
+                            _req(f"{hud_url}/api/click_norm", {"nx": float(hl_btn[1][0]), "ny": float(hl_btn[1][1]), "label": f"Confirm {hl_btn[0]}"})
+                            time.sleep(0.8)
+                        elif has_modal_confirm_circle(f_hl):
+                            mx, my = find_modal_confirm_xy(f_hl)
+                            print(f"[vs_ai_ussr] Confirming Headline preview -> ({mx:.3f}, {my:.3f})", flush=True)
+                            _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Confirm Headline Preview"})
+                            time.sleep(0.8)
+                    continue
+
+        # 7B. Simultaneous HEADLINE reveal sync: once both Headline cards are revealed on Playdek
+        # (top-left US card + bottom-right USSR card or pending_ussr_hl_cid), commit US then USSR
+        # to shadow BEFORE inspecting any resolving Headline modal (e.g. USSR War resolving first!).
+        if (
+            shadow.get("phase") == "HEADLINE"
+            and shadow.get("decision_player") == "US"
+            and shadow.get("decision_type") == "SELECT_CARD"
+            and "selectacardtoheadline" not in top_flat
+        ):
+            cur_t = int(shadow["turn"])
+            obs_us_hl, obs_ussr_hl = _detect_revealed_headline_pair(perceptor, frame, cur_t)
+            use_ussr_hl = (
+                pending_ussr_hl_cid
+                if (pending_ussr_hl_cid is not None and pending_ussr_hl_turn == cur_t)
+                else obs_ussr_hl
+            )
+            if obs_us_hl is not None and use_ussr_hl is not None:
+                _req(f"{engine_url}/ensure_card_in_hand", {"side": "US", "card_id": int(obs_us_hl)})
+                _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": int(use_ussr_hl)})
+                rec_us_hl = _commit_legal(
+                    engine_url,
+                    lambda a, tc=int(obs_us_hl): a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
+                    f"US Revealed Headline #{obs_us_hl}",
+                )
+                rec_su_hl = _commit_legal(
+                    engine_url,
+                    lambda a, tc=int(use_ussr_hl): a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
+                    f"USSR Revealed Headline #{use_ussr_hl}",
+                )
+                if rec_us_hl is not None or rec_su_hl is not None:
+                    print(
+                        f"[vs_ai_ussr] Synced T{cur_t} Revealed Headlines: US=#{obs_us_hl} vs USSR=#{use_ussr_hl}",
+                        flush=True,
+                    )
+                    pending_ussr_hl_cid = None
+                    waits = 0
+                    continue
+
+        if shadow.get("decision_player") == "US" or (die_wait and die_wait.get("actor") == "US"):
+            # Fast-path: when USSR played an opponent-event card as 'Resolve Event First' (e.g. Independent Reds,
+            # Marshall Plan, East European Unrest, Voice of America), shadow briefly gives `decision_player == "US"`
+            # for the US event sub-decision; as soon as Steam displays 'Select Use For Event Card' (handing the
+            # floating card back to USSR for Ops!), finish the US shadow substeps and align the live map immediately!
+            if (
+                shadow.get("decision_player") == "US"
+                and (
+                    shadow.get("decision_type") != "SELECT_CARD"
+                    or int(shadow.get("resolving_card_id") or 0) != 0
+                )
+                and any(k in top_flat for k in ("selectuseforevent", "useforevent", "foroperations"))
+            ):
+                print(
+                    f"[vs_ai_ussr] US finished Resolve-Event-First substep (top={top_txt[:45]!r}) -> finishing US shadow & syncing map!",
+                    flush=True,
+                )
+                _finish_current_us_card_substeps(engine_url)
+                sh_after = _req(f"{engine_url}/summary")
+                _align_live_board_in_place(
+                    hud_url,
+                    engine_url,
+                    perceptor,
+                    countries,
+                    sh_after,
+                    effect_icon_cache,
+                    last_effect_sigs,
+                    f"AfterEventFirst-T{sh_after['turn']}AR{sh_after['ar']}",
+                )
+                waits = 0
+                continue
+
+            # Probe interactive USSR choice dialogs triggered by US AI (e.g. Olympic Games, Warsaw Pact, Summit,
+            # Chernobyl, Wargames, or ANY 'Resolving Card / Options / Choose Effect' USSR event triggered by US!)
+            # BEFORE dismissing center card previews, since these dialogs contain a white resolving card thumbnail!
+            if not has_modal_confirm_circle(frame):
+                c_probe_items = ocr_roi(perceptor, frame, [0.18, 0.16, 0.85, 0.68])
+                c_probe_flat = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in c_probe_items))
+                is_olympic_dialog = has_olympic_choice_buttons(c_probe_items)
+                is_summit_dialog = "improvedefcon" in c_probe_flat and "degradedefcon" in c_probe_flat
+                is_warsaw_dialog = "warsawpact" in c_probe_flat and ("remove4us" in c_probe_flat or "add5ussr" in c_probe_flat or "chooseeffect" in c_probe_flat)
+                is_generic_resolving_choice = (
+                    "resolvingcard" in c_probe_flat
+                    and ("options" in c_probe_flat or "chooseeffect" in c_probe_flat)
+                    and not ("result" in c_probe_flat and "summary" in c_probe_flat)
+                )
+                is_wargames_dialog = (
+                    "endthegame" in c_probe_flat
+                    and any(k in c_probe_flat for k in ("continue", "decline"))
+                    and "wargames" not in re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in c_probe_items[:2]))
+                )
+                if (
+                    is_olympic_dialog
+                    or is_summit_dialog
+                    or is_warsaw_dialog
+                    or is_generic_resolving_choice
+                    or is_wargames_dialog
+                    or "selectaregion" in c_probe_flat
+                ):
+                    ev_cid: int | None = (
+                        20
+                        if is_olympic_dialog
+                        else (
+                            16
+                            if is_warsaw_dialog
+                            else (
+                                93
+                                if is_summit_dialog
+                                else (94 if "selectaregion" in c_probe_flat else (100 if is_wargames_dialog else None))
+                            )
+                        )
+                    )
+                    if ev_cid is None:
+                        excl_ev = _era_excluded_card_ids(int(shadow["turn"]))
+                        card_box_items = ocr_roi(perceptor, frame, [0.27, 0.30, 0.50, 0.64])
+                        card_box_txt = " ".join(t for t, _, _ in card_box_items)
+                        ev_cid = _match_card_id(card_box_txt, excluded_ids=excl_ev, min_score=0.72)
+                        if ev_cid is None:
+                            for t_p, _, _ in c_probe_items:
+                                cand_c = _match_card_id(t_p, excluded_ids=excl_ev, min_score=0.76)
+                                if cand_c is not None:
+                                    ev_cid = cand_c
+                                    break
+                    if ev_cid is not None:
+                        print(
+                            f"[vs_ai_ussr] Interactive USSR choice dialog triggered by US AI (card=#{ev_cid}) -> syncing to shadow!",
+                            flush=True,
+                        )
+                        _sync_us_from_gamelog_lines(
+                            engine_url,
+                            [t for t, _, _ in c_probe_items],
+                            shadow,
+                            modal_card_id=ev_cid,
+                            modal_mode="event",
+                            live_defcon=detect_defcon_from_top_bar(frame),
+                        )
+                        waits = 0
+                        continue
+
+                # Self-heal unfinished USSR Realignment/Coup prompt: if shadow already moved to US while Steam is STILL
+                # on USSR's own AR asking `Attempt Realignment in N Countries` / `Select Coup Target`, click a glowing
+                # target country (or Commit/Skip circle if available) so Steam completes USSR's AR cleanly!
+                if (
+                    waits >= 2
+                    and shadow.get("phase") == "ACTION_ROUND"
+                    and hud.get("active_side") == "USSR"
+                    and any(k in top_flat for k in ("attemptrealignment", "selectcoup"))
+                ):
+                    if has_modal_confirm_circle(frame):
+                        mx, my = find_modal_confirm_xy(frame)
+                        print(
+                            f"[vs_ai_ussr] Unfinished USSR Realign/Coup ({top_txt[:40]!r}) -> clicking Confirm/Skip ({mx:.3f}, {my:.3f})",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Confirm/Skip Realign"})
+                        waits = 0
+                        time.sleep(0.7)
+                        continue
+                    c_dy_g = detect_camera_dy(frame)
+                    glow_ids = _find_glowing_with_dy(frame, countries, c_dy_g)
+                    if glow_ids and str(glow_ids[0]) in countries:
+                        gcid = int(glow_ids[0])
+                        gx, gy = countries[str(gcid)]
+                        gy_adj = max(0.08, min(0.77, gy + c_dy_g))
+                        print(
+                            f"[vs_ai_ussr] Unfinished USSR Realign/Coup ({top_txt[:40]!r}) -> clicking glowing #{gcid} ({gx:.3f}, {gy_adj:.3f})",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": gx, "ny": gy_adj, "label": f"Finish Realign/Coup #{gcid}"})
+                        waits = 0
+                        time.sleep(1.2)
+                        continue
+
+                # Self-heal missed USSR influence click: if shadow already moved to US while Steam is STILL on
+                # USSR's own AR asking `Place N More Influence` (e.g. a panned Argentina click missed by a few px),
+                # re-click the last USSR PointNode from history (or click a safe owned country) so Steam reaches Commit!
+                if (
+                    waits >= 2
+                    and shadow.get("phase") == "ACTION_ROUND"
+                    and hud.get("active_side") == "USSR"
+                    and re.search(r"place\d+moreinfluence", top_flat)
+                ):
+                    hist_r = shadow.get("history") or []
+                    retry_cid: int | None = None
+                    for rec_h in reversed(hist_r[-8:]):
+                        if rec_h.get("side") == "USSR":
+                            m_pn = re.search(r"PointNode #(\d+)", str(rec_h.get("action_name", "")))
+                            if m_pn:
+                                retry_cid = int(m_pn.group(1))
+                                break
+                    if retry_cid is not None and str(retry_cid) in countries:
+                        rx, ry = countries[str(retry_cid)]
+                        c_dy = detect_camera_dy(frame)
+                        c_dy, p_d = _pan_map_for_country(hud_url, ry, c_dy)
+                        ry_adj = max(0.08, min(0.77, ry + c_dy))
+                        print(
+                            f"[vs_ai_ussr] Missed USSR influence click ({top_txt[:40]!r}) -> re-clicking #{retry_cid} ({rx:.3f}, {ry_adj:.3f})",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": rx, "ny": ry_adj, "label": f"Retry Missed #{retry_cid}"})
+                        if p_d is not None:
+                            _restore_map_pan(hud_url, p_d)
+                        waits = 0
+                        time.sleep(0.6)
+                        continue
+
+                # Also catch map/hand-based USSR event prompts triggered when US AI plays a USSR-event card for Ops
+                # (e.g. Suez Crisis, Socialist Governments, COMECON, Decolonization, De-Stalinization, Brush War)
+                # ONLY when Steam's top bar confirms it is US's Action Round (`active_side == "US"`), NEVER during USSR's own AR!
+                if (
+                    waits >= 2
+                    and shadow.get("phase") == "ACTION_ROUND"
+                    and hud.get("active_side") == "US"
+                    and "waitingforopponent" not in top_flat
+                    and any(
+                        k in top_flat
+                        for k in (
+                            "remove",
+                            "place",
+                            "selectcountry",
+                            "selectacountry",
+                            "selectwarcountry",
+                            "selectcard",
+                            "discardacard",
+                            "add",
+                            "choose",
+                        )
+                    )
+                ):
+                    excl_ev = _era_excluded_card_ids(int(shadow["turn"]))
+                    flt_items = ocr_roi(perceptor, frame, [0.66, 0.67, 0.78, 0.82])
+                    flt_txt = " ".join(t for t, _, _ in flt_items)
+                    flt_cid = _match_card_id(flt_txt, excluded_ids=excl_ev, min_score=0.72) if flt_txt else None
+                    if flt_cid is not None:
+                        print(
+                            f"[vs_ai_ussr] US-triggered USSR map/event prompt ({top_txt[:50]!r}, card=#{flt_cid}) -> handing off to USSR!",
+                            flush=True,
+                        )
+                        _sync_us_from_gamelog_lines(
+                            engine_url,
+                            [t for t, _, _ in flt_items],
+                            shadow,
+                            modal_card_id=flt_cid,
+                            modal_mode="event",
+                            live_defcon=detect_defcon_from_top_bar(frame),
+                        )
+                        waits = 0
+                        continue
+
+            # Dismiss center card preview if covering modal/board
+            if has_center_card_preview(frame) and not has_modal_confirm_circle(frame):
+                print("[vs_ai_ussr] Dismissing opponent card preview -> clicking (0.500, 0.450)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss US Card Preview"})
+                time.sleep(0.6)
+                continue
+
+            # Check opponent result modal (or unfinished USSR Realign/Coup preview/result modal when Steam is still on AR X: USSR,
+            # or leftover modal from a PREVIOUS turn when shadow has already advanced to Turn T+1 HEADLINE!)
+            if has_modal_confirm_circle(frame):
+                if (
+                    (hud.get("active_side") == "USSR" and shadow.get("phase") == "ACTION_ROUND")
+                    or (hud.get("turn") and int(hud["turn"]) < int(shadow["turn"]))
+                ):
+                    mx, my = find_modal_confirm_xy(frame)
+                    print(
+                        f"[vs_ai_ussr] Dismissing prior-turn/USSR-AR modal (hud_t={hud.get('turn')}, sh_t={shadow['turn']}) -> ({mx:.3f}, {my:.3f})",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Prior/USSR Modal"})
+                    waits = 0
+                    time.sleep(1.1)
+                    continue
+                modal_kind, modal_lines, modal_cid, modal_country, modal_die, modal_opp_die = _inspect_modal(
+                    perceptor, frame, int(shadow["turn"]), roller_side="US"
+                )
+                if modal_kind in (
+                    "coup_result",
+                    "realign_result",
+                    "war_result",
+                    "space_result",
+                    "scoring_result",
+                    "olympic_result",
+                    "summit_result",
+                    "trap_result",
+                ):
+                    sig = (shadow["turn"], shadow["ar"], modal_kind, modal_cid, modal_country, modal_die)
+                    if sig != last_modal_sig:
+                        last_modal_sig = sig
+                        print(
+                            f"[vs_ai_ussr] Observed US modal '{modal_kind}': card=#{modal_cid}, country=#{modal_country}, die={modal_die}/{modal_opp_die}",
+                            flush=True,
+                        )
+                        live_d = detect_defcon_from_top_bar(frame)
+                        # Guard: if shadow is still HEADLINE while Steam is AR>=1, dismiss AR1 modal & read Headline log first
+                        modal_dismissed = False
+                        if shadow.get("phase") == "HEADLINE" and (hud.get("ar") or 0) >= 1:
+                            mx, my = find_modal_confirm_xy(frame)
+                            _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss US AR1 {modal_kind}"})
+                            modal_dismissed = True
+                            time.sleep(0.85)
+                            f_hl = _capture_raw(hud_url)
+                            if f_hl is not None:
+                                hl_lines = _read_latest_us_gamelog(hud_url, perceptor, f_hl, int(shadow["turn"]), 0, retries=2)
+                                if hl_lines:
+                                    _sync_us_from_gamelog_lines(engine_url, hl_lines, shadow, live_defcon=live_d)
+                            shadow = _req(f"{engine_url}/summary")
+                        mode_map = {
+                            "coup_result": "coup",
+                            "realign_result": "realign",
+                            "war_result": "event",
+                            "space_result": "space",
+                            "scoring_result": "event",
+                            "olympic_result": "event",
+                            "summit_result": "event",
+                            "trap_result": "event",
+                        }
+                        _sync_us_from_gamelog_lines(
+                            engine_url,
+                            modal_lines,
+                            shadow,
+                            modal_card_id=modal_cid,
+                            modal_mode=mode_map.get(modal_kind),
+                            modal_country_id=modal_country,
+                            modal_die=modal_die,
+                            modal_opp_die=modal_opp_die,
+                            live_defcon=live_d,
+                        )
+                        if not modal_dismissed:
+                            mx, my = find_modal_confirm_xy(frame)
+                            _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss US {modal_kind}"})
+                            time.sleep(0.75)
+                        waits = 0
+                        continue
+                    else:
+                        mx, my = find_modal_confirm_xy(frame)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss Dup US {modal_kind}"})
+                        time.sleep(0.75)
+                        continue
+
+            # If Steam already returned turn to USSR for the NEXT AR/Turn (remember USSR acts FIRST in every AR,
+            # so `AR X: USSR` with hud_ar == shadow_ar means USSR's OWN AR X hasn't finished on Steam yet —
+            # US has ONLY finished shadow_ar when Steam advances to `hud_ar > shadow_ar`, `hud_turn > shadow_turn`,
+            # or `End of Turn`!), read the US Game Log!
+            hud_t = int(hud["turn"]) if hud.get("turn") else None
+            hud_ar = int(hud["ar"]) if hud.get("ar") is not None else None
+            steam_advanced_past_us = (
+                "endofturn" in top_flat
+                or (hud_t is not None and hud_t > int(shadow["turn"]))
+                or (hud_ar is not None and hud_ar > int(shadow["ar"]))
+                or (
+                    shadow.get("phase") == "HEADLINE"
+                    and (
+                        (hud_ar is not None and hud_ar >= 1)
+                        or "playyouraction" in top_flat
+                    )
+                )
+            )
+            steam_back_to_ussr = steam_advanced_past_us
+            if steam_back_to_ussr or waits >= 6:
+                target_t = int(shadow["turn"])
+                target_ar = 0 if shadow.get("phase") == "HEADLINE" else int(shadow["ar"])
+                gl_lines = _read_latest_us_gamelog(hud_url, perceptor, frame, target_t, target_ar, retries=2)
+                live_d = detect_defcon_from_top_bar(frame)
+                if gl_lines:
+                    _sync_us_from_gamelog_lines(engine_url, gl_lines, shadow, live_defcon=live_d)
+                    waits = 0
+                    time.sleep(0.4)
+                    continue
+                if steam_back_to_ussr and waits >= 4:
+                    # Fallback: safely advance US turn in shadow & re-align live board!
+                    print(
+                        f"[vs_ai_ussr] Steam already back to USSR (top={top_txt[:45]!r}) without readable US Game Log -> syncing fallback + live board",
+                        flush=True,
+                    )
+                    _sync_us_from_gamelog_lines(engine_url, [], shadow, live_defcon=live_d)
+                    sh_fb = _req(f"{engine_url}/summary")
+                    _, _, last_effect_sigs = _align_live_board_in_place(
+                        hud_url, engine_url, perceptor, countries, sh_fb, effect_icon_cache, last_effect_sigs, f"Fallback-T{target_t}AR{target_ar}"
+                    )
+                    waits = 0
+                    continue
+
+            print(f"[vs_ai_ussr] Waiting on US AI ({top_txt[:60]!r})...", flush=True)
+            waits += 1
+            if waits >= 12 and has_center_card_preview(frame):
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Nudge Waiting Popup"})
+            time.sleep(0.85)
+            continue
+
+        # 8. USSR's Turn! If we already clicked USSR's simultaneous Headline card on Steam, commit it in shadow directly!
+        if (
+            shadow.get("phase") == "HEADLINE"
+            and shadow.get("decision_player") == "USSR"
+            and shadow.get("decision_type") == "SELECT_CARD"
+            and pending_ussr_hl_cid is not None
+            and pending_ussr_hl_turn == int(shadow["turn"])
+        ):
+            rec_hl = _commit_legal(
+                engine_url,
+                lambda a, tc=int(pending_ussr_hl_cid): a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
+                f"USSR Paired Headline #{pending_ussr_hl_cid}",
+            )
+            if rec_hl is None:
+                _commit_legal(engine_url, lambda a: a.get("ui_intent") == "select_card", "USSR Paired Headline Fallback")
+            pending_ussr_hl_cid = None
+            waits = 0
+            continue
+
+        # Guard: if shadow is already in ACTION_ROUND (AR>=1) while Steam's top bar still shows 'Headline',
+        # Playdek is still animating/displaying a Headline resolution modal (e.g. second Headline Scoring card).
+        # Dismiss any Headline modal or wait — NEVER click a hand card while Headline is still active on Steam!
+        if (
+            shadow.get("phase") == "ACTION_ROUND"
+            and int(shadow.get("ar", 0)) >= 1
+            and (hud.get("turn") is None or int(hud["turn"]) == int(shadow["turn"]))
+            and ("headline" in top_flat or hud.get("phase") == "HEADLINE" or hud.get("is_headline"))
+        ):
+            if has_modal_confirm_circle(frame):
+                mx, my = find_modal_confirm_xy(frame)
+                print(f"[vs_ai_ussr] Dismissing remaining Headline modal before AR1 -> ({mx:.3f}, {my:.3f})", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Headline Modal"})
+                time.sleep(0.95)
+                continue
+            if has_center_card_preview(frame):
+                print("[vs_ai_ussr] Clearing zoomed card preview during Headline->AR1 transition -> (0.500, 0.450)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Zoomed Card"})
+                time.sleep(0.55)
+                continue
+            print("[vs_ai_ussr] Waiting for Playdek Headline -> AR1 transition...", flush=True)
+            time.sleep(0.55)
+            continue
+
+        # Guard: never click a USSR hand card while Steam is still executing US's Action Round (`AR X: US` / Waiting for Opponent)
+        if (
+            shadow.get("phase") == "ACTION_ROUND"
+            and shadow.get("decision_type") == "SELECT_CARD"
+            and (hud.get("active_side") == "US" or "waitingforopponent" in top_flat)
+        ):
+            if has_modal_confirm_circle(frame):
+                mx, my = find_modal_confirm_xy(frame)
+                print(
+                    f"[vs_ai_ussr] Dismissing US AR modal while waiting for USSR SELECT_CARD -> ({mx:.3f}, {my:.3f})",
+                    flush=True,
+                )
+                _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss US AR Modal"})
+                waits = 0
+                time.sleep(0.85)
+                continue
+            # Self-heal: if an unclicked Playdek `Choose Effect / OPTIONS` dialog (e.g. South African Unrest)
+            # is blocking US's AR from finishing while shadow already advanced, click the top red option button!
+            if not has_modal_confirm_circle(frame) and "waitingforopponent" not in top_flat and waits >= 1:
+                opt_items = ocr_roi(perceptor, frame, [0.22, 0.16, 0.78, 0.68])
+                opt_flat = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in opt_items))
+                if ("chooseeffect" in opt_flat or "resolvingcard" in opt_flat) and "options" in opt_flat:
+                    opt_btns = [
+                        (t, cxy)
+                        for t, _, cxy in opt_items
+                        if float(cxy[0]) >= 0.50 and 0.34 <= float(cxy[1]) <= 0.62 and "options" not in t.lower()
+                    ]
+                    if opt_btns:
+                        opt_btns.sort(key=lambda it: float(it[1][1]))
+                        lbl_o, cxy_o = opt_btns[0]
+                        print(
+                            f"[vs_ai_ussr] Clearing blocking Choose-Effect modal during US AR -> '{lbl_o}' {cxy_o}",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": float(cxy_o[0]), "ny": float(cxy_o[1]), "label": f"Resolve {lbl_o}"})
+                        waits = 0
+                        time.sleep(0.9)
+                        continue
+            print(f"[vs_ai_ussr] Waiting for Steam US AR to finish before USSR SELECT_CARD ({top_txt[:50]!r})...", flush=True)
+            waits += 1
+            time.sleep(0.75)
+            continue
+
+        # Dismiss any leftover result/scoring/turn-summary modal sitting on screen before USSR's SELECT_CARD turn!
+        if shadow.get("decision_type") == "SELECT_CARD" and has_modal_confirm_circle(frame):
+            m_kind, _m_lines, _m_cid, _m_cty, _m_d1, _m_d2 = _inspect_modal(
+                perceptor, frame, int(shadow["turn"]), roller_side="USSR"
+            )
+            if m_kind is not None:
+                mx, my = find_modal_confirm_xy(frame)
+                print(f"[vs_ai_ussr] Dismissing modal '{m_kind}' before USSR SELECT_CARD -> ({mx:.3f}, {my:.3f})", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss {m_kind}"})
+                time.sleep(0.8)
+                continue
+
+        # Auto-sync USSR hand at start of each Turn (Setup / Headline)
+        cur_t = int(shadow["turn"])
+        synced_ussr_t = int((shadow.get("synced_turns") or {}).get("USSR", 0))
+        if synced_ussr_t < cur_t and shadow.get("decision_player") == "USSR" and shadow.get("phase") in ("SETUP", "HEADLINE"):
+            raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
+            clean_cards = _dedup_cards(raw_cards)
+            non_china = [c for c in clean_cards if int(c["card_id"]) != 6]
+            min_expected = 7 if cur_t <= 3 else 8
+            if len(non_china) < min_expected and waits < 6:
+                print(f"[vs_ai_ussr] Waiting for T{cur_t} USSR hand deal ({len(non_china)}/{min_expected} cards)...", flush=True)
+                waits += 1
+                time.sleep(0.75)
+                continue
+            if non_china:
+                cids = [int(c["card_id"]) for c in non_china]
+                _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": cids})
+                print(f"[vs_ai_ussr] Auto-synced T{cur_t} USSR hand ({len(cids)} cards): {[c['name'] for c in non_china]}", flush=True)
+                waits = 0
+
+        # Pre-AR board & active effects alignment once per (turn, ar)
+        t_ar_key = (int(shadow["turn"]), int(shadow["ar"]))
+        if shadow.get("decision_type") == "SELECT_CARD" and t_ar_key != last_aligned_turn_ar and shadow.get("phase") != "SETUP":
+            _, f_al, last_effect_sigs = _align_live_board_in_place(
+                hud_url, engine_url, perceptor, countries, shadow, effect_icon_cache, last_effect_sigs, f"Pre-T{t_ar_key[0]}AR{t_ar_key[1]}"
+            )
+            if f_al is not None:
+                frame = f_al
+            last_aligned_turn_ar = t_ar_key
+
+        # Query policy for USSR's next action!
+        prop = _req(f"{engine_url}/propose_action")["proposal"]
+        if prop is None:
+            waits += 1
+            time.sleep(0.6)
+            continue
+
+        intent = prop["ui_intent"]
+        win_pct = (1.0 - float(prop.get("us_win_prob", 0.5))) * 100.0  # USSR win probability!
+
+        # 8A. SELECT_CARD
+        if intent == "select_card" and prop.get("target_card_id") is not None:
+            want_cid = int(prop["target_card_id"])
+            want_name = str(prop.get("target_card_name", f"#{want_cid}"))
+            rcid = int(shadow.get("resolving_card_id") or 0)
+            is_opp_hand_pick = rcid == 98 or "opponenthand" in top_flat or "fromopponent" in top_flat
+            # If Playdek left the DISCARD or REMOVED tab open (e.g. right after SALT Negotiations!),
+            # switch back to PLAYER HAND before reading/clicking USSR hand cards!
+            if not is_opp_hand_pick and rcid not in (43, 85) and not is_player_hand_tab_active(frame):
+                print("[vs_ai_ussr] Bottom tray is on DISCARD/REMOVED tab -> switching back to PLAYER HAND (0.115, 0.798)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.115, "ny": 0.798, "label": "Switch To Player Hand Tab"})
+                time.sleep(0.55)
+                waits = 0
+                continue
+            scan_roi = [0.12, 0.50, 0.88, 0.72] if is_opp_hand_pick else [0.06, 0.77, 0.94, 0.95]
+            raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, scan_roi)]
+            clean_cards = _dedup_cards(raw_cards)
+            if is_opp_hand_pick and clean_cards:
+                # Sync US's ACTUAL revealed hand cards to shadow (never USSR's hand!)
+                opp_cids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
+                if opp_cids and want_cid not in opp_cids and waits < 2:
+                    print(
+                        f"[vs_ai_ussr] Aldrich Ames revealed US hand ({len(opp_cids)} cards): {[c['name'] for c in clean_cards]} -> syncing US hand!",
+                        flush=True,
+                    )
+                    _req(f"{engine_url}/sync_observed_hand", {"side": "US", "card_ids": opp_cids})
+                    waits += 1
+                    time.sleep(0.35)
+                    continue
+            hit = next((c for c in clean_cards if int(c["card_id"]) == want_cid), None)
+            if hit is None:
+                # Discard-pile or Opponent-hand event pickers (SALT #43 / Star Wars #85 / Aldrich Ames #98):
+                # NEVER overwrite USSR hand with discard/opponent cards! Pick the best visible card instead.
+                if rcid in (43, 85) or is_opp_hand_pick:
+                    non_sc = [c for c in clean_cards if int(c["card_id"]) not in SCORING_CARD_IDS] or clean_cards
+                    if non_sc:
+                        non_sc.sort(key=lambda c: int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)), reverse=True)
+                        hit = non_sc[0]
+                        want_cid = int(hit["card_id"])
+                        want_name = str(hit.get("name", f"#{want_cid}"))
+                        print(
+                            f"[vs_ai_ussr] Event card picker (rcid=#{rcid}, opp={is_opp_hand_pick}): choosing visible #{want_cid} ({want_name})",
+                            flush=True,
+                        )
+                        legal_dp = _req(f"{engine_url}/legal_actions")["actions"]
+                        dp_match = next((a for a in legal_dp if a.get("target_card_id") == want_cid), None)
+                        if dp_match is not None:
+                            prop = {**prop, "flat_action_id": dp_match["flat_action_id"], "action_name": dp_match["action_name"]}
+                    else:
+                        mx, my = find_modal_confirm_xy(frame)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Confirm Empty Event Pick"})
+                        _commit_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done", "Empty Event Pass") or _req(
+                            f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]}
+                        )
+                        steps += 1
+                        waits = 0
+                        time.sleep(0.75)
+                        continue
+                else:
+                    # Re-sync USSR hand from live screen and re-query policy!
+                    non_china = [c for c in clean_cards if int(c["card_id"]) != 6]
+                    if non_china and waits < 3:
+                        print(
+                            f"[vs_ai_ussr] USSR Card #{want_cid} ({want_name}) not in tray {[c['name'] for c in clean_cards]} -> re-syncing hand!",
+                            flush=True,
+                        )
+                        _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": [int(c["card_id"]) for c in non_china]})
+                        waits += 1
+                        time.sleep(0.4)
+                        continue
+                    print(
+                        f"[vs_ai_ussr] USSR Card #{want_cid} ({want_name}) not found! Saw: {[c['name'] for c in clean_cards]}",
+                        flush=True,
+                    )
+                    return False
+
+            cx = float(hit["click_norm"][0])
+            cy = float(hit["click_norm"][1]) if is_opp_hand_pick else min(float(hit["click_norm"][1]), 0.888)
+            print(
+                f"[vs_ai_ussr] [USSR T{prop['turn']} AR{prop['ar']}] {prop['action_name']} -> ({cx:.3f},{cy:.3f}) | USSR win {win_pct:.1f}%",
+                flush=True,
+            )
+            # Detect Playdek's Bear Trap / Quagmire drag-to-target modal (`Drag card to target field...`)
+            eff_set = {str(e).upper() for e in (shadow.get("active_effects") or [])}
+            trap_hdr = re.sub(
+                r"[^a-z]",
+                "",
+                " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.16, 0.16, 0.84, 0.34])),
+            )
+            is_trap_modal = (
+                "BEAR_TRAP_ACTIVE" in eff_set
+                or any(k in trap_hdr for k in ("beartrap", "dragcardtotarget", "breaktrap"))
+            ) and not any(k in trap_hdr for k in ("escaped", "remains", "resultsummary"))
+            if is_trap_modal and want_cid not in SCORING_CARD_IDS:
+                trap_targets = ((cx, min(cy, 0.875), 0.500, 0.468), (cx, 0.860, 0.500, 0.495), (cx, 0.885, 0.500, 0.435))
+                drag_accepted = False
+                f_tr: np.ndarray | None = None
+                for t_idx, (sx, sy, tx_d, ty_d) in enumerate(trap_targets):
+                    print(
+                        f"[vs_ai_ussr] Dragging #{want_cid} ({want_name}) into Bear Trap target box "
+                        f"({tx_d:.3f}, {ty_d:.3f}) [attempt {t_idx + 1}/3]",
+                        flush=True,
+                    )
+                    _drag_norm(
+                        hud_url,
+                        sx,
+                        sy,
+                        tx_d,
+                        ty_d,
+                        label=f"BearTrap Drag {want_name}",
+                        duration=0.55 + 0.10 * t_idx,
+                    )
+                    time.sleep(0.75)
+                    f_tr = _capture_raw(hud_url)
+                    if f_tr is None:
+                        continue
+                    if has_modal_confirm_circle(f_tr):
+                        drag_accepted = True
+                        break
+                    post_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(f_tr, [0.06, 0.77, 0.94, 0.95])])
+                    if want_cid not in {int(c["card_id"]) for c in post_cards}:
+                        drag_accepted = True
+                        break
+                    post_hdr = re.sub(
+                        r"[^a-z]",
+                        "",
+                        " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_tr, [0.16, 0.16, 0.84, 0.34])),
+                    )
+                    if not any(k in post_hdr for k in ("breaktrap", "dragcardtotarget", "beartrap")):
+                        drag_accepted = True
+                        break
+                if not drag_accepted:
+                    print(f"[vs_ai_ussr] Bear Trap drag of #{want_cid} ({want_name}) was NOT accepted after 3 attempts!", flush=True)
+                    waits += 1
+                    time.sleep(0.5)
+                    continue
+                _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+                steps += 1
+                waits = 0
+                if f_tr is not None and has_modal_confirm_circle(f_tr):
+                    mx, my = find_modal_confirm_xy(f_tr)
+                    print(f"[vs_ai_ussr] Rolling Bear Trap escape die -> ({mx:.3f}, {my:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Roll BearTrap Die"})
+                    time.sleep(1.8)
+                continue
+            _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": prop["action_name"]})
+            _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+            steps += 1
+            waits = 0
+            time.sleep(0.65)
+            # Confirm Headline card right button ('Headline <Card>') when USSR acts first in HEADLINE
+            # (e.g. when US holds Space Race level 2+, so ts_engine asks USSR before US!),
+            # OR click Play Scoring Card + Dismiss Own Scoring Modal when playing a Scoring Card in an AR!
+            if prop.get("phase") == "HEADLINE" and rcid == 0:
+                pending_ussr_hl_cid = want_cid
+                pending_ussr_hl_turn = int(prop["turn"])
+                f_hl = _capture_raw(hud_url)
+                if f_hl is not None:
+                    hl_right = ocr_roi(perceptor, f_hl, [0.72, 0.25, 0.99, 0.65])
+                    hl_btn = next(((t, cxy) for t, _, cxy in hl_right if "headline" in t.lower()), None)
+                    if hl_btn is not None:
+                        print(f"[vs_ai_ussr] Confirming USSR Headline (Space-2 order) -> '{hl_btn[0]}' {hl_btn[1]}", flush=True)
+                        _req(
+                            f"{hud_url}/api/click_norm",
+                            {"nx": float(hl_btn[1][0]), "ny": float(hl_btn[1][1]), "label": f"Confirm {hl_btn[0]}"},
+                        )
+                        time.sleep(0.8)
+                    elif has_modal_confirm_circle(f_hl):
+                        mx, my = find_modal_confirm_xy(f_hl)
+                        print(f"[vs_ai_ussr] Confirming Headline preview -> ({mx:.3f}, {my:.3f})", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Confirm Headline Preview"})
+                        time.sleep(0.8)
+            elif rcid != 0:
+                # In-event card selection confirm (SALT Negotiations Take/Add, UN Intervention, Ask Not, etc.)
+                f_ev = _capture_raw(hud_url)
+                if f_ev is not None:
+                    ev_right = [
+                        it
+                        for it in ocr_roi(perceptor, f_ev, [0.65, 0.22, 0.99, 0.65])
+                        if "do not" not in it[0].lower() and "donot" not in re.sub(r"[^a-z]", "", it[0].lower())
+                    ]
+                    ev_btn = match_event_choice_button(ev_right, "event_confirm_card")
+                    if ev_btn is not None:
+                        print(f"[vs_ai_ussr] In-event card confirm (rcid=#{rcid}) -> '{ev_btn[0]}' {ev_btn[1]}", flush=True)
+                        _req(
+                            f"{hud_url}/api/click_norm",
+                            {"nx": float(ev_btn[1][0]), "ny": float(ev_btn[1][1]), "label": f"EventConfirm {ev_btn[0]}"},
+                        )
+                        time.sleep(0.75)
+                    elif has_modal_confirm_circle(f_ev):
+                        mx, my = find_modal_confirm_xy(f_ev)
+                        print(f"[vs_ai_ussr] In-event card confirm circle (rcid=#{rcid}) -> ({mx:.3f}, {my:.3f})", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "EventConfirm Circle"})
+                        time.sleep(0.75)
+            elif want_cid in SCORING_CARD_IDS and prop.get("phase") != "HEADLINE":
+                time.sleep(0.55)
+                print(f"[vs_ai_ussr] Confirming USSR AR Scoring Card #{want_cid} -> (0.850, 0.420)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.850, "ny": 0.420, "label": "Play USSR Scoring Card"})
+                time.sleep(1.15)
+                f_sc = _capture_raw(hud_url)
+                mx, my = find_modal_confirm_xy(f_sc) if f_sc is not None else (0.964, 0.420)
+                print(f"[vs_ai_ussr] Dismissing Own USSR Scoring Modal -> ({mx:.3f}, {my:.3f})", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Own USSR Scoring Modal"})
+                time.sleep(0.95)
+            continue
+
+        # 8B. PLAY_MODE / OP_MODE
+        if intent in ("play_mode", "op_mode"):
+            sem = str(prop.get("semantic_button", ""))
+            # If floating event/ops card prompt is showing, click the floating card first!
+            if any(k in top_flat for k in ("selectuse", "useforevent", "foroperations")):
+                fx, fy = find_floating_event_card_xy(frame)
+                print(f"[vs_ai_ussr] 'Select Use For Event/Ops Card' -> clicking floating card ({fx:.3f}, {fy:.3f})", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": fx, "ny": fy, "label": "Click Floating Card"})
+                time.sleep(0.65)
+                f_m = _capture_raw(hud_url)
+                if f_m is not None:
+                    frame = f_m
+
+            right_items = ocr_roi(perceptor, frame, [0.72, 0.20, 0.99, 0.78])
+            if not _right_menu_ocr_ready(right_items):
+                # If Playdek already entered an op mode ('Attempt Realignment' / 'Place Influence' / 'Select Coup'),
+                # click Playdek's left-edge Undo arrow (0.029, 0.419) to return cleanly to the Play Mode menu!
+                if any(k in top_flat for k in ("attemptrealignment", "placeinfluence", "selectcoup")):
+                    print(f"[vs_ai_ussr] PlayMode '{sem}' saw active op prompt ({top_txt[:45]!r}) -> clicking Undo (0.029, 0.419)", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.029, "ny": 0.419, "label": "Undo To PlayMode"})
+                    time.sleep(0.65)
+                    continue
+                # Only dismiss a blocking modal if OCR confirms a genuine modal is open (NEVER click on red Play Mode bars!)
+                if has_modal_confirm_circle(frame) and not _has_colored_continue_btn(frame):
+                    rm_kind, _, _, _, _, _ = _inspect_modal(perceptor, frame, int(shadow["turn"]), roller_side="USSR")
+                    if rm_kind is not None:
+                        mx, my = find_modal_confirm_xy(frame)
+                        print(f"[vs_ai_ussr] PlayMode blocked by modal '{rm_kind}' -> dismissing ({mx:.3f}, {my:.3f})", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss Blocking {rm_kind}"})
+                        time.sleep(0.85)
+                        continue
+            if not _right_menu_ocr_ready(right_items) and waits < 4:
+                # Re-open last selected USSR card from hand if right menu hasn't appeared yet
+                hist = shadow.get("history") or []
+                for rec in reversed(hist[-5:]):
+                    m_sc = re.search(r"SelectCard #(\d+)", str(rec.get("action_name", "")))
+                    if m_sc and rec.get("side") == "USSR":
+                        cid_need = int(m_sc.group(1))
+                        rc = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])])
+                        h_re = next((c for c in rc if int(c["card_id"]) == cid_need), None)
+                        if h_re is not None:
+                            _req(
+                                f"{hud_url}/api/click_norm",
+                                {"nx": float(h_re["click_norm"][0]), "ny": min(float(h_re["click_norm"][1]), 0.888), "label": f"Reopen #{cid_need}"},
+                            )
+                            time.sleep(0.55)
+                        break
+                waits += 1
+                time.sleep(0.45)
+                continue
+
+            btn = _match_right_button(right_items, sem)
+            if btn is None:
+                # Fallback: if Space Race unavailable, try Influence
+                if sem == "play_mode_space":
+                    btn = _match_right_button(right_items, "play_mode_ops_influence")
+                if btn is None and right_items:
+                    # Only fall back to genuine Play Mode button keywords (NEVER random map labels like 'N. Korea'!)
+                    for t_r, _, cxy_r in right_items:
+                        tl_r = re.sub(r"[^a-z]", "", t_r.lower())
+                        if (
+                            float(cxy_r[0]) >= 0.78
+                            and 0.24 <= float(cxy_r[1]) <= 0.68
+                            and any(k in tl_r for k in ("event", "influence", "realign", "coup", "space", "operat", "score", "play"))
+                        ):
+                            btn = (t_r, cxy_r)
+                            break
+            if btn is None:
+                waits += 1
+                if waits >= 6 and (has_center_card_preview(frame) or has_modal_confirm_circle(frame)):
+                    print(f"[vs_ai_ussr] PlayMode '{sem}' blocked (waits={waits}) -> clearing preview/modal", flush=True)
+                    if has_center_card_preview(frame):
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.500, "label": "Clear Blocking Preview"})
+                    elif has_modal_confirm_circle(frame):
+                        mx, my = find_modal_confirm_xy(frame)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Clear Blocking Modal"})
+                    waits = 0
+                time.sleep(0.5)
+                continue
+
+            lbl, cxy = btn
+            print(f"[vs_ai_ussr] [USSR T{prop['turn']} AR{prop['ar']}] {prop['action_name']} -> '{lbl}' {cxy}", flush=True)
+            _req(f"{hud_url}/api/click_norm", {"nx": float(cxy[0]), "ny": float(cxy[1]), "label": f"USSR {sem}"})
+            _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+            steps += 1
+            waits = 0
+            time.sleep(0.65)
+            continue
+
+        # 8C. COUNTRY (`POINT_NODE`)
+        if intent == "country" and prop.get("target_country_id") is not None:
+            # Handle Playdek 2-button `Choose Effect / OPTIONS` dialogs for cards that `ts_engine` models directly
+            # as `POINT_NODE` clicks (most notably South African Unrest #53: "Gain 2 Influence in South Africa"
+            # vs "Add Influence Adjacent to South Africa") BEFORE trying to click map coordinates underneath!
+            if int(shadow.get("resolving_card_id") or 0) == 53 and not has_modal_confirm_circle(frame):
+                sa_items = ocr_roi(perceptor, frame, [0.22, 0.16, 0.78, 0.68])
+                sa_flat = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in sa_items))
+                if "southafricanunrest" in sa_flat and "options" in sa_flat:
+                    want_sa_2 = int(prop["target_country_id"]) == 63
+                    sa_btns = [
+                        (t, cxy)
+                        for t, _, cxy in sa_items
+                        if float(cxy[0]) >= 0.50 and 0.34 <= float(cxy[1]) <= 0.62 and "options" not in t.lower()
+                    ]
+                    if sa_btns:
+                        sa_btns.sort(key=lambda it: float(it[1][1]))
+                        pick_sa = (
+                            next((b for b in sa_btns if "gain2" in re.sub(r"[^a-z0-9]", "", b[0].lower())), sa_btns[0])
+                            if want_sa_2
+                            else next((b for b in sa_btns if "adjacent" in b[0].lower()), sa_btns[-1])
+                        )
+                        print(
+                            f"[vs_ai_ussr] South African Unrest (#53) Choose Effect -> '{pick_sa[0]}' {pick_sa[1]}",
+                            flush=True,
+                        )
+                        _req(
+                            f"{hud_url}/api/click_norm",
+                            {"nx": float(pick_sa[1][0]), "ny": float(pick_sa[1][1]), "label": f"SA Unrest {pick_sa[0]}"},
+                        )
+                        if want_sa_2:
+                            # Playdek's "Gain 2 Influence in South Africa" button applies BOTH +1 clicks at once!
+                            for _ in range(2):
+                                sh_sa = _req(f"{engine_url}/summary")
+                                if sh_sa.get("decision_player") != "USSR" or sh_sa.get("decision_type") != "POINT_NODE":
+                                    break
+                                if _commit_legal(
+                                    engine_url,
+                                    lambda a: a.get("target_country_id") == 63,
+                                    "SA Unrest +2 South Africa",
+                                ) is None:
+                                    break
+                            steps += 1
+                            waits = 0
+                            time.sleep(0.9)
+                            continue
+                        time.sleep(0.8)
+                        f_sa = _capture_raw(hud_url)
+                        if f_sa is not None:
+                            frame = f_sa
+
+            # DEFCON-1 suicide guard
+            if "selectcoup" in top_flat and COUNTRIES_BY_ID.get(int(prop["target_country_id"]), {}).get("battleground"):
+                live_d = detect_defcon_from_top_bar(frame)
+                if live_d is not None and int(live_d) <= 2 and int(shadow.get("defcon", 5)) > 2:
+                    print(
+                        f"[vs_ai_ussr] Pre-Coup DEFCON-1 guard blocked battleground #{prop['target_country_id']} -> syncing DEFCON={live_d}",
+                        flush=True,
+                    )
+                    _req(f"{engine_url}/sync_scalars", {"defcon": int(live_d)})
+                    continue
+
+            cam_dy = detect_camera_dy(frame)
+            if abs(cam_dy) >= 0.075:
+                init_dy = cam_dy
+                restored = _restore_map_pan(hud_url, "down" if cam_dy > 0 else "up")
+                f_rec = _capture_raw(hud_url)
+                if f_rec is not None:
+                    frame = f_rec
+                    cam_dy = detect_camera_dy(frame)
+                if not restored and abs(cam_dy - init_dy) < 0.015 and cam_dy > 0.125:
+                    cam_dy = 0.0
+
+            last_pan_dir: str | None = None
+            last_cid: str | None = None
+            burst = 0
+            while (
+                prop is not None
+                and prop["side"] == "USSR"
+                and prop["ui_intent"] == "country"
+                and prop.get("target_country_id") is not None
+                and steps < max_steps
+                and burst < 8
+            ):
+                cid_s = str(int(prop["target_country_id"]))
+                if last_cid == cid_s:
+                    time.sleep(0.22)
+                nx, ny = countries[cid_s]
+                cam_dy, p_dir = _pan_map_for_country(hud_url, ny, cam_dy)
+                if p_dir is not None:
+                    last_pan_dir = p_dir
+                ny_adj = max(0.08, min(0.77, ny + cam_dy))
+                n_clicks = max(1, int(prop.get("click_count", 1)))
+                win_p = (1.0 - float(prop.get("us_win_prob", 0.5))) * 100.0
+                print(
+                    f"[vs_ai_ussr] [USSR T{prop['turn']} AR{prop['ar']}] {prop['action_name']} "
+                    f"(x{n_clicks}, dy={cam_dy:+.3f}) -> ({nx:.3f},{ny_adj:.3f}) | USSR win {win_p:.1f}%",
+                    flush=True,
+                )
+                for ci in range(n_clicks):
+                    if ci > 0:
+                        time.sleep(0.22)
+                    _req(f"{hud_url}/api/click_norm", {"nx": nx, "ny": ny_adj, "label": prop["action_name"]})
+                _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+                last_cid = cid_s
+                steps += 1
+                burst += 1
+                sh_next = _req(f"{engine_url}/summary")
+                if sh_next.get("waiting_for_die") or sh_next.get("decision_player") != "USSR":
+                    break
+                prop = _req(f"{engine_url}/propose_action")["proposal"]
+
+            if last_pan_dir is not None:
+                _restore_map_pan(hud_url, last_pan_dir)
+            waits = 0
+            time.sleep(0.55)
+            continue
+
+        # 8D. CONFIRM_DONE / PASS
+        if intent == "confirm_done":
+            if has_modal_confirm_circle(frame) or "commit" in top_flat or "done" in top_flat:
+                mx, my = find_modal_confirm_xy(frame)
+                print(f"[vs_ai_ussr] [USSR T{prop['turn']} AR{prop['ar']}] Confirm Done -> ({mx:.3f},{my:.3f})", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "USSR Confirm Done"})
+            _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+            steps += 1
+            waits = 0
+            time.sleep(0.65)
+            continue
+
+        # 8E. BRANCH / DEFCON / REGION
+        if intent in ("branch", "defcon", "region"):
+            sem = str(prop.get("semantic_button", ""))
+            choice_items = ocr_roi(perceptor, frame, [0.16, 0.20, 0.98, 0.76])
+            btn_hit = match_event_choice_button(choice_items, sem, current_defcon=int(shadow.get("defcon", 5)))
+            if btn_hit is not None:
+                lbl, cxy = btn_hit
+                print(f"[vs_ai_ussr] [USSR T{prop['turn']} AR{prop['ar']}] {prop['action_name']} -> '{lbl}' {cxy}", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": float(cxy[0]), "ny": float(cxy[1]), "label": f"USSR {sem}"})
+                _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+                steps += 1
+                waits = 0
+                time.sleep(0.7)
+                continue
+            waits += 1
+            time.sleep(0.5)
+            continue
+
+        # Fallback
+        print(f"[vs_ai_ussr] Unhandled intent {intent} ({prop['action_name']}) -> committing", flush=True)
+        _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+        steps += 1
+        time.sleep(0.5)
+
+    print(f"[vs_ai_ussr] Reached max_steps={max_steps} (steps={steps}).", flush=True)
+    return False
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Play USSR (AlphaStruggle) vs Steam Twilight Struggle AI (US)")
+    p.add_argument("--hud-url", default="http://127.0.0.1:8770")
+    p.add_argument("--engine-url", default="http://127.0.0.1:8771")
+    p.add_argument("--max-steps", type=int, default=1000)
+    p.add_argument("--profile", type=str, default=None, help="Optional explicit steam_layout_*.json path")
+    args = p.parse_args()
+    try:
+        completed = run_ussr_vs_steam_ai(args.hud_url, args.engine_url, args.max_steps, profile_path=args.profile)
+    except _ClientCrashedError as exc:
+        print(f"[vs_ai_ussr] Client crashed/exited: {exc}", flush=True)
+        raise SystemExit(3)
+    except _WindowUnfocusedError as exc:
+        print(f"[vs_ai_ussr] Pausing cleanly: {exc}", flush=True)
+        raise SystemExit(2)
+    raise SystemExit(0 if completed else 1)
+
+
+if __name__ == "__main__":
+    main()

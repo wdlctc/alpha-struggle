@@ -307,7 +307,15 @@ def _dismiss_ts_crash_dialog_macos() -> bool:
     return False
 
 
-def _sync_before_play(mode: str, py_exe: str, hud_url: str, engine_url: str, allow_launch: bool = True) -> None:
+def _sync_before_play(
+    mode: str,
+    py_exe: str,
+    hud_url: str,
+    engine_url: str,
+    allow_launch: bool = True,
+    side: str = "US",
+) -> None:
+    side_u = str(side or "US").upper()
     _dismiss_ts_crash_dialog_macos()
     if mode in ("auto", "startup"):
         mode = _detect_auto_mode(
@@ -321,9 +329,18 @@ def _sync_before_play(mode: str, py_exe: str, hud_url: str, engine_url: str, all
         print("[launch] Mode=attach -> skipping Setup/Board sync, attaching directly to shadow state.", flush=True)
         return
     if mode == "resume":
-        print("[launch] Mode=resume -> importing live Steam board state...", flush=True)
+        print(f"[launch] Mode=resume (side={side_u}) -> importing live Steam board state...", flush=True)
         subprocess.run(
-            [py_exe, str(ROOT / "scripts" / "import_steam_state.py"), "--hud-url", hud_url, "--engine-url", engine_url],
+            [
+                py_exe,
+                str(ROOT / "scripts" / "import_steam_state.py"),
+                "--hud-url",
+                hud_url,
+                "--engine-url",
+                engine_url,
+                "--side",
+                side_u,
+            ],
             cwd=str(ROOT),
             check=True,
         )
@@ -334,12 +351,12 @@ def _sync_before_play(mode: str, py_exe: str, hud_url: str, engine_url: str, all
 
     perceptor = ScreenPerceptor()
     if mode == "new":
-        print("[launch] Mode=new -> creating fresh Offline game & syncing Setup...", flush=True)
-        res = restart_fresh_game(hud_url, engine_url, perceptor)
+        print(f"[launch] Mode=new (side={side_u}) -> creating fresh Offline game & syncing Setup...", flush=True)
+        res = restart_fresh_game(hud_url, engine_url, perceptor, side=side_u)
         print(f"[launch] Fresh game ready: phase={res.get('phase') if isinstance(res, dict) else res}", flush=True)
     elif mode == "setup":
-        print("[launch] Mode=setup -> syncing USSR Setup from current Steam Setup screen...", flush=True)
-        res = sync_fresh_setup_to_shadow(hud_url, engine_url, perceptor)
+        print(f"[launch] Mode=setup (side={side_u}) -> syncing Setup from current Steam Setup screen...", flush=True)
+        res = sync_fresh_setup_to_shadow(hud_url, engine_url, perceptor, side=side_u)
         print(
             f"[launch] Setup synced: phase={res.get('phase')}, player={res.get('decision_player')}, "
             f"remaining={res.get('remaining_steps')}",
@@ -356,11 +373,14 @@ def _run_driver(
     max_steps: int,
     profile: str | None,
     log_path: Path | None,
+    side: str = "US",
 ) -> int:
+    side_u = str(side or "US").upper()
+    driver_script = "play_ussr_vs_steam_ai.py" if side_u == "USSR" else "play_vs_steam_ai.py"
     cmd = [
         py_exe,
         "-u",
-        str(ROOT / "scripts" / "play_vs_steam_ai.py"),
+        str(ROOT / "scripts" / driver_script),
         "--hud-url",
         hud_url,
         "--engine-url",
@@ -403,6 +423,12 @@ def build_parser() -> argparse.ArgumentParser:
         "startup: explicit cold-start from closed Steam app (AppID 406290) -> Main Menu -> play; "
         "setup: sync current Steam Setup screen; resume: import open mid-game (Offline/Online); "
         "attach: directly resume existing shadow state; new: force-exit current game & create new Offline game.",
+    )
+    p.add_argument(
+        "--side",
+        choices=("US", "USSR", "us", "ussr"),
+        default="US",
+        help="Side played by AlphaStruggle AI against Steam built-in AI (default: US).",
     )
     p.add_argument(
         "--no-launch-game",
@@ -485,7 +511,14 @@ def main(argv: list[str] | None = None) -> int:
             if target_games > 1 or crash_recoveries > 0:
                 print(f"\n[launch] ========== Game {game_idx}/{target_games} (mode={cur_mode}) ==========", flush=True)
             try:
-                _sync_before_play(cur_mode, py_exe, hud_url, engine_url, allow_launch=not args.no_launch_game)
+                _sync_before_play(
+                    cur_mode,
+                    py_exe,
+                    hud_url,
+                    engine_url,
+                    allow_launch=not args.no_launch_game,
+                    side=args.side.upper(),
+                )
             except Exception as sync_exc:
                 if not args.no_launch_game and crash_recoveries < max(0, int(args.max_crash_recoveries)):
                     crash_recoveries += 1
@@ -499,7 +532,15 @@ def main(argv: list[str] | None = None) -> int:
                     force_startup_next = True
                     continue
                 raise
-            rc = _run_driver(py_exe, hud_url, engine_url, args.max_steps, args.profile, log_path)
+            rc = _run_driver(
+                py_exe,
+                hud_url,
+                engine_url,
+                args.max_steps,
+                args.profile,
+                log_path,
+                side=args.side.upper(),
+            )
             print(f"[launch] Game {game_idx}/{target_games} finished (exit_code={rc}).", flush=True)
             if rc == 0:
                 game_idx += 1
