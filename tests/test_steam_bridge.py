@@ -5095,7 +5095,22 @@ def test_sync_us_from_gamelog_finishes_leftover_blockade_select_card(monkeypatch
         modal_opp_die=6,
     )
     assert ok is True
+    # Duck and Cover (#4) has 2 Ops under Red Scare/Purge: after Roll #1, Blockade (#10) is cleared,
+    # #4 is committed, and shadow stays in US POINT_NODE awaiting Roll #2!
+    assert bridge.summary()["decision_player"] == "US"
+    assert bridge.summary()["decision_type"] == "POINT_NODE"
+    assert pvu._sync_us_from_gamelog_lines(
+        "http://mock",
+        [],
+        bridge.summary(),
+        modal_card_id=4,
+        modal_mode="realign",
+        modal_country_id=71,
+        modal_die=2,
+        modal_opp_die=5,
+    )
     assert bridge.summary()["decision_player"] == "USSR"
+    assert 4 not in bridge.get_hand_ids("US")
     assert bridge.summary()["ar"] == 3
 
 
@@ -5290,6 +5305,153 @@ def test_sync_us_un_intervention_paired_card_commits_all_3_ops(monkeypatch):
     assert sh["ar"] == 6
     assert 33 not in bridge.get_hand_ids("US"), "Paired De-Stalinization (#33) should have been played!"
     assert sh["countries"].get("71") == [3, 0], f"Expected Cuba=[3, 0], got {sh['countries'].get('71')}"
+
+
+def test_sync_us_multi_roll_realignment_preserves_all_3_rolls(monkeypatch):
+    """T3 AR3 Match 1: US East European Unrest (#29, 3 Ops) Realign Cuba x3 (2/1, 3/5, 1/4) must sync all 3 rolls."""
+    from scripts import play_ussr_vs_steam_ai as pvu
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 3,
+            "ar": 3,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": 3,
+            "defcon": 2,
+            "us_hand": [29, 106, 32, 33],
+            "ussr_hand": [22, 1, 27],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"71": [0, 3], "70": [1, 2], "14": [0, 3], "7": [4, 0]})
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(
+                payload["side"], payload["card_id"], force_from_opp=bool(payload.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        if url.endswith("/commit_die_roll"):
+            return {"record": bridge.commit_die_roll(int(payload["roller_die"]), int(payload.get("opp_die", 0)))}
+        if url.endswith("/sync_board_countries"):
+            return bridge.sync_board_countries(payload["countries"])
+        return {"ok": True}
+
+    def _fake_commit(_u, pred, _lbl):
+        for a in bridge.legal_actions():
+            if pred(a):
+                return bridge.commit_action(a["flat_action_id"])
+        return None
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    monkeypatch.setattr(pvu, "_commit_legal", _fake_commit)
+
+    # Roll #1: Cuba (US adj +1, USSR more inf +1): 2+1=3 vs 1+1=2 -> USSR loses 1 influence (3 -> 2),
+    # and shadow MUST stay in US POINT_NODE for Rolls #2 & #3!
+    assert pvu._sync_us_from_gamelog_lines(
+        "http://mock", [], bridge.summary(), modal_card_id=29, modal_mode="realign", modal_country_id=71, modal_die=2, modal_opp_die=1
+    )
+    sh1 = bridge.summary()
+    assert sh1["decision_player"] == "US"
+    assert sh1["decision_type"] == "POINT_NODE"
+    assert sh1["countries"].get("71") == [0, 2]
+
+    # Roll #2: Cuba 3 vs 5 (even with missing/glitched modal_card_id=None!) -> stays in US POINT_NODE for Roll #3!
+    assert pvu._sync_us_from_gamelog_lines(
+        "http://mock", [], sh1, modal_card_id=None, modal_mode="realign", modal_country_id=71, modal_die=3, modal_opp_die=5
+    )
+    sh2 = bridge.summary()
+    assert sh2["decision_player"] == "US"
+    assert sh2["decision_type"] == "POINT_NODE"
+
+    # Roll #3: Cuba 4 vs 1 -> wipes last USSR influence in Cuba and advances cleanly to USSR AR4!
+    assert pvu._sync_us_from_gamelog_lines(
+        "http://mock", [], sh2, modal_card_id=29, modal_mode="realign", modal_country_id=71, modal_die=4, modal_opp_die=1
+    )
+    sh3 = bridge.summary()
+    assert sh3["decision_player"] == "USSR"
+    assert sh3["ar"] == 4
+    assert sh3["countries"].get("71", [0, 0]) == [0, 0]
+
+
+def test_sync_us_war_result_modal_preserves_remaining_ops_for_gamelog(monkeypatch):
+    """T1 AR1 Match 1: US Korean War (#11) war_result must NOT dump 2 Ops into Canada before Game Log syncs real Ops."""
+    from scripts import play_ussr_vs_steam_ai as pvu
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 1,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": 0,
+            "defcon": 4,
+            "us_hand": [11, 31, 104, 12],
+            "ussr_hand": [32, 4, 8, 10],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"0": [2, 0], "8": [3, 0], "44": [1, 0], "43": [0, 3], "7": [4, 0], "14": [0, 3]})
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(
+                payload["side"], payload["card_id"], force_from_opp=bool(payload.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        if url.endswith("/commit_die_roll"):
+            return {"record": bridge.commit_die_roll(int(payload["roller_die"]), int(payload.get("opp_die", 0)))}
+        if url.endswith("/sync_board_countries"):
+            return bridge.sync_board_countries(payload["countries"])
+        return {"ok": True}
+
+    def _fake_commit(_u, pred, _lbl):
+        for a in bridge.legal_actions():
+            if pred(a):
+                return bridge.commit_action(a["flat_action_id"])
+        return None
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    monkeypatch.setattr(pvu, "_commit_legal", _fake_commit)
+
+    # 1. Live war_result modal for #11 Korean War (die=6) resolves Event & leaves shadow in US SELECT_OP_MODE!
+    assert pvu._sync_us_from_gamelog_lines(
+        "http://mock", [], bridge.summary(), modal_card_id=11, modal_mode="event", modal_country_id=44, modal_die=6
+    )
+    sh1 = bridge.summary()
+    assert sh1["decision_player"] == "US"
+    assert sh1["decision_type"] == "SELECT_OP_MODE"
+    assert sh1["countries"].get("0") == [2, 0], "Canada must NOT receive phantom dumped Ops!"
+
+    # 2. Subsequent US Game Log replays the real 2 Ops (France +1, South Korea +1) cleanly!
+    gl_lines = [
+        "KoreanWar*",
+        "Event:KoreanWar*",
+        "USSRrolls6",
+        "PlaceInfluence(2Ops):",
+        "US+1inFrance[4][0]",
+        "US+1inSouthKorea[1][1]",
+    ]
+    assert pvu._sync_us_from_gamelog_lines("http://mock", gl_lines, sh1)
+    sh2 = bridge.summary()
+    assert sh2["decision_player"] == "USSR"
+    assert sh2["ar"] == 2
+    assert sh2["countries"].get("0") == [2, 0]
+    assert sh2["countries"].get("8") == [4, 0]
+
 
 
 

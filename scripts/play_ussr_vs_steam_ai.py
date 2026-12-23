@@ -542,6 +542,7 @@ def _sync_us_from_gamelog_lines(
     if (
         summary.get("decision_player") == "US"
         and cid is not None
+        and not (modal_mode == "realign" and summary.get("decision_type") == "POINT_NODE")
         and int(summary.get("resolving_card_id") or 0) not in (0, 67, int(cid))
         and int(summary.get("pending_op_card_id") or 0) not in (0, int(cid))
     ):
@@ -803,6 +804,25 @@ def _sync_us_from_gamelog_lines(
         except Exception:
             pass
 
+    # 8. Preserve remaining interactive substeps on live modals instead of blindly draining them:
+    #    - Multi-roll Realignment (`realign_result`): stay in `US POINT_NODE` so Rolls #2/#3/#4 sync cleanly
+    #      instead of immediately calling `CONFIRM_DONE / PASS` after Roll #1!
+    #    - Opponent-associated War card (`war_result`, e.g. Korean War #11 / Arab-Israeli War #13): stay in
+    #      `US SELECT_OP_MODE` so US's real Ops (from subsequent modal or Game Log) sync instead of dumping Canada x2!
+    summary_end = _req(f"{engine_url}/summary")
+    if (
+        modal_mode == "realign"
+        and summary_end.get("decision_player") == "US"
+        and summary_end.get("decision_type") == "POINT_NODE"
+    ):
+        return True
+    if (
+        modal_mode == "event"
+        and summary_end.get("decision_player") == "US"
+        and summary_end.get("decision_type") == "SELECT_OP_MODE"
+    ):
+        return True
+
     _finish_current_us_card_substeps(engine_url)
     return True
 
@@ -927,7 +947,7 @@ def run_ussr_vs_steam_ai(
             if (
                 shadow.get("phase") == "ACTION_ROUND"
                 and shadow.get("decision_player") == "US"
-                and shadow.get("decision_type") == "SELECT_CARD"
+                and shadow.get("decision_type") in ("SELECT_CARD", "SELECT_OP_MODE", "POINT_NODE")
                 and last_eot_gamelog_key != eot_key
             ):
                 last_eot_gamelog_key = eot_key
@@ -1031,7 +1051,11 @@ def run_ussr_vs_steam_ai(
 
         # 5. Setup US AI Sync: USSR finished Setup -> shadow waits for US Setup (7 WE + 2 Extra)
         if shadow.get("phase") == "SETUP" and shadow.get("decision_player") == "US":
-            if "headline" in top_flat or bool(hud.get("is_headline")):
+            setup_board_clear = (
+                "selectacardtoheadline" in top_flat
+                or (("headline" in top_flat or bool(hud.get("is_headline"))) and waits >= 4)
+            )
+            if setup_board_clear and not has_modal_confirm_circle(frame) and not has_center_card_preview(frame):
                 we_7, extra_2 = read_us_setup_from_frame(perceptor, frame, countries)
                 print(
                     f"[vs_ai_ussr] US AI finished Setup! Committing WE={[COUNTRIES_BY_ID[c]['name'] for c in we_7]} "
@@ -1547,6 +1571,54 @@ def run_ussr_vs_steam_ai(
                 time.sleep(0.6)
                 continue
 
+            # Clear modal deduplication signature once the previous modal actually leaves screen so consecutive
+            # identical US Realignment rolls (e.g. Cuba 1/1 followed by Cuba 1/1) are BOTH synced cleanly!
+            if not has_modal_confirm_circle(frame):
+                last_modal_sig = None
+
+            # Immediate board sync after USSR-triggered US interactive events (e.g. Truman Doctrine #19,
+            # Independent Reds #22 played by USSR for Ops First): as soon as Steam finishes USSR's AR and
+            # advances to `AR X: US` while shadow still waits on that USSR-AR `resolving_card_id`, drain the
+            # leftover US substep and align the live map right away so France/Romania sync BEFORE US plays!
+            if (
+                not has_modal_confirm_circle(frame)
+                and not has_center_card_preview(frame)
+                and waits >= 1
+                and shadow.get("phase") == "ACTION_ROUND"
+                and shadow.get("decision_player") == "US"
+                and shadow.get("decision_type") != "SELECT_CARD"
+                and int(shadow.get("resolving_card_id") or 0) != 0
+                and hud.get("active_side") == "US"
+                and hud.get("ar") is not None
+                and int(hud["ar"]) == int(shadow["ar"])
+            ):
+                last_sc_side: str | None = None
+                for rec_h in reversed(shadow.get("history", [])[-12:]):
+                    if int(rec_h.get("turn", 0)) == int(shadow["turn"]) and int(rec_h.get("ar", 0)) == int(shadow["ar"]):
+                        if "SelectCard #" in str(rec_h.get("action_name", "")):
+                            last_sc_side = str(rec_h.get("side", ""))
+                            break
+                if last_sc_side == "USSR":
+                    rc_done = int(shadow.get("resolving_card_id") or 0)
+                    print(
+                        f"[vs_ai_ussr] Steam entered AR{shadow['ar']}: US after USSR-triggered US event #{rc_done} -> syncing board before US AR!",
+                        flush=True,
+                    )
+                    _finish_current_us_card_substeps(engine_url)
+                    sh_ev = _req(f"{engine_url}/summary")
+                    _, _, last_effect_sigs = _align_live_board_in_place(
+                        hud_url,
+                        engine_url,
+                        perceptor,
+                        countries,
+                        sh_ev,
+                        effect_icon_cache,
+                        last_effect_sigs,
+                        f"AfterUSEvent-T{sh_ev['turn']}AR{sh_ev['ar']}",
+                    )
+                    waits = 0
+                    continue
+
             # Check opponent result modal (or unfinished USSR Realign/Coup preview/result modal when Steam is still on AR X: USSR,
             # or leftover modal from a PREVIOUS turn when shadow has already advanced to Turn T+1 HEADLINE!)
             if has_modal_confirm_circle(frame):
@@ -1603,7 +1675,7 @@ def run_ussr_vs_steam_ai(
                     "summit_result",
                     "trap_result",
                 ):
-                    sig = (shadow["turn"], shadow["ar"], modal_kind, modal_cid, modal_country, modal_die)
+                    sig = (shadow["turn"], shadow["ar"], modal_kind, modal_cid, modal_country, modal_die, modal_opp_die)
                     if sig != last_modal_sig:
                         last_modal_sig = sig
                         print(
