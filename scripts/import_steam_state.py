@@ -413,7 +413,16 @@ def read_china_card_and_hand_counts(perceptor: ScreenPerceptor, frame: np.ndarra
         playable = bright_red_frac > 0.15
     else:
         holder = "USSR"
-        playable = True
+        # USSR China Card icon sits at top-right [0.870..0.902, 0.030..0.066]:
+        # bright red (bright_red_frac ~ 0.45..0.55) when FACE-UP vs dimmed dark maroon (~ 0.00) when FACE-DOWN!
+        ussr_cc = frame[int(0.030 * h) : int(0.066 * h), int(0.870 * w) : int(0.902 * w)]
+        if ussr_cc.size > 0:
+            u_hsv = cv2.cvtColor(ussr_cc, cv2.COLOR_BGR2HSV)
+            u_red = ((u_hsv[:, :, 0] < 15) | (u_hsv[:, :, 0] > 165)) & (u_hsv[:, :, 1] > 75) & (u_hsv[:, :, 2] > 75)
+            u_bright_red = float((u_red & (u_hsv[:, :, 1] > 130) & (u_hsv[:, :, 2] > 140)).mean())
+            playable = u_bright_red > 0.12
+        else:
+            playable = True
 
     # USSR hand count box [0.868..0.903, 0.024..0.070]
     u_boxes = ocr_roi(perceptor, frame, [0.865, 0.022, 0.905, 0.072])

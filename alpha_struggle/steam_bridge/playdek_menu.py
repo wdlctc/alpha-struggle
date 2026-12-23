@@ -178,22 +178,26 @@ def classify_playdek_screen(lines: list[str]) -> str:
             )
         ):
             return "game_over"
-    # Even if top bar remains visible behind an end-of-game banner, require explicit terminal banner text without card preview or active waiting prompt
+    # Even if top bar remains visible behind an end-of-game banner (or Turn 10 Final Scoring summary modal),
+    # require explicit terminal banner text without card preview or active waiting prompt.
     if (
         not is_card_preview
         and "waitingforopponent" not in flat
-        and any(
-            k in flat
-            for k in (
-                "gameresults",
-                "thegamewasendedby",
-                "usvictory",
-                "ussrvictory",
-                "uswins",
-                "ussrwins",
-                "thermonuclearwar",
-                "gameover",
+        and (
+            any(
+                k in flat
+                for k in (
+                    "gameresults",
+                    "thegamewasendedby",
+                    "usvictory",
+                    "ussrvictory",
+                    "uswins",
+                    "ussrwins",
+                    "thermonuclearwar",
+                    "gameover",
+                )
             )
+            or ("finalscoring" in flat and ("clickonaregion" in flat or "endofturn" in flat))
         )
     ):
         return "game_over"

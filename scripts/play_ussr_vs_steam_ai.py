@@ -427,10 +427,20 @@ def _finish_current_us_card_substeps(engine_url: str, max_steps: int = 16) -> in
         legal = _req(f"{engine_url}/legal_actions")["actions"]
         if not legal:
             break
-        # Prefer confirm_done / early stop if allowed
+        # Prefer confirm_done / early stop if allowed; at DEFCON<=2 prefer non-battleground POINT_NODE to avoid phantom DEFCON-1!
         pick = next((a for a in legal if a.get("ui_intent") == "confirm_done"), None)
         if pick is None:
             pick = next((a for a in legal if a.get("semantic_button") == "play_mode_ops_influence"), None)
+        if pick is None and sh.get("decision_type") == "POINT_NODE" and int(sh.get("defcon", 5)) <= 2:
+            pick = next(
+                (
+                    a
+                    for a in legal
+                    if a.get("target_country_id") is not None
+                    and not COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground", False)
+                ),
+                None,
+            )
         if pick is None:
             pick = legal[0]
         rec = _req(f"{engine_url}/commit_action", {"flat_action_id": pick["flat_action_id"]})["record"]
@@ -558,6 +568,20 @@ def _sync_us_from_gamelog_lines(
             mode = "influence"
 
     summary = _req(f"{engine_url}/summary")
+    # Grain Sales to Soviets (#67): when Playdek's modal shows US playing card #67 itself (not a stolen USSR card)
+    # for Ops/Coup/Realign, US chose 'Return It' -> commit confirm_done first so ts_engine returns the drawn card
+    # to USSR's hand instead of consuming a real USSR card!
+    if (
+        summary.get("decision_player") == "US"
+        and int(summary.get("resolving_card_id") or 0) == 67
+        and modal_card_id == 67
+    ):
+        _commit_legal(
+            engine_url,
+            lambda a: a.get("ui_intent") == "confirm_done",
+            "US Grain Sales Return Card",
+        )
+        summary = _req(f"{engine_url}/summary")
     if summary.get("decision_player") == "US" and summary.get("decision_type") in ("SELECT_PLAY_MODE", "SELECT_OP_MODE"):
         sem_map = {
             "event": ("play_mode_event", "play_mode_event_first"),
@@ -731,8 +755,8 @@ def run_ussr_vs_steam_ai(
 
         shadow = _req(f"{engine_url}/summary")
 
-        # 0. Check full-screen Game Over / Menu exit
-        if waits >= 3 or shadow.get("is_terminal"):
+        # 0. Check full-screen Game Over / Menu exit (including Turn 10 Final Scoring modal!)
+        if steps == 0 or waits >= 3 or shadow.get("is_terminal") or int(shadow.get("turn", 0)) >= 10:
             full_items = ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])
             full_lines = [t for t, _, _ in full_items]
             scr = classify_playdek_screen(full_lines)
@@ -1308,6 +1332,8 @@ def run_ussr_vs_steam_ai(
                             "selectcountry",
                             "selectacountry",
                             "selectwarcountry",
+                            "selectcoup",
+                            "selectrealign",
                             "selectcard",
                             "discardacard",
                             "add",
@@ -1431,6 +1457,19 @@ def run_ussr_vs_steam_ai(
             # or `End of Turn`!), read the US Game Log!
             hud_t = int(hud["turn"]) if hud.get("turn") else None
             hud_ar = int(hud["ar"]) if hud.get("ar") is not None else None
+            ussr_headline_event_prompt = (
+                shadow.get("phase") == "HEADLINE"
+                and (
+                    shadow.get("decision_type") != "SELECT_CARD"
+                    or int(shadow.get("resolving_card_id") or 0) != 0
+                )
+                and "waitingforopponent" not in top_flat
+                and "selectacardtoheadline" not in top_flat
+                and any(
+                    k in top_flat
+                    for k in ("remove", "place", "select", "discard", "add", "choose", "coup", "realign")
+                )
+            )
             steam_advanced_past_us = (
                 "endofturn" in top_flat
                 or (
@@ -1445,16 +1484,20 @@ def run_ussr_vs_steam_ai(
                     and (
                         (hud_ar is not None and hud_ar >= 1)
                         or "playyouraction" in top_flat
+                        or (ussr_headline_event_prompt and waits >= 4)
                     )
                 )
             )
             steam_back_to_ussr = steam_advanced_past_us
             allow_periodic_gamelog = (
-                shadow.get("phase") != "HEADLINE"
-                and (
-                    (waits >= 6 and "waitingforopponent" not in top_flat)
-                    or waits >= 10
+                (
+                    shadow.get("phase") != "HEADLINE"
+                    and (
+                        (waits >= 6 and "waitingforopponent" not in top_flat)
+                        or waits >= 10
+                    )
                 )
+                or (ussr_headline_event_prompt and waits >= 2)
             )
             if steam_back_to_ussr or allow_periodic_gamelog:
                 target_t = int(shadow["turn"])
@@ -1484,6 +1527,33 @@ def run_ussr_vs_steam_ai(
                     )
                     waits = 0
                     continue
+
+            # Self-heal USSR/US Action Round turn desync: if Steam explicitly asks USSR to 'Play Your Action Round'
+            # for the SAME AR (`hud_ar == shadow['ar']`) while shadow already moved to US `SELECT_CARD` (e.g. shadow
+            # thought USSR had 0 cards left and passed), re-import live Steam state so shadow sees USSR's real hand!
+            if (
+                waits >= 4
+                and shadow.get("phase") == "ACTION_ROUND"
+                and shadow.get("decision_type") == "SELECT_CARD"
+                and hud.get("active_side") == "USSR"
+                and hud_ar is not None
+                and hud_ar == int(shadow["ar"])
+                and "playyouraction" in top_flat
+            ):
+                print(
+                    f"[vs_ai_ussr] Steam is on T{hud_t or shadow['turn']} AR{hud_ar} USSR ('{top_txt[:45]}') while shadow expects US SELECT_CARD -> re-importing live USSR state!",
+                    flush=True,
+                )
+                import_live_steam_state(
+                    hud_url,
+                    engine_url,
+                    allow_turn_regression=False,
+                    full_scan=False,
+                    my_side="USSR",
+                )
+                waits = 0
+                time.sleep(0.5)
+                continue
 
             print(f"[vs_ai_ussr] Waiting on US AI ({top_txt[:60]!r})...", flush=True)
             waits += 1
@@ -1537,9 +1607,12 @@ def run_ussr_vs_steam_ai(
             continue
 
         # Guard: never click a USSR hand card while Steam is still executing US's Action Round (`AR X: US` / Waiting for Opponent)
+        # EXCEPT during an active US-triggered USSR card-selection event (e.g. Aldrich Ames Remix #98 `Discard a Card From Opponent Hand`,
+        # Blockade, Terrorism, etc.) where `resolving_card_id != 0` and Steam's top bar still shows `AR X: US`!
         if (
             shadow.get("phase") == "ACTION_ROUND"
             and shadow.get("decision_type") == "SELECT_CARD"
+            and int(shadow.get("resolving_card_id") or 0) == 0
             and (hud.get("active_side") == "US" or "waitingforopponent" in top_flat)
         ):
             if has_modal_confirm_circle(frame):
@@ -1955,6 +2028,29 @@ def run_ussr_vs_steam_ai(
                             time.sleep(0.45)
                         waits = 0
                         continue
+                # If Playdek suppressed an un-triggerable conditional Event (e.g. Kitchen Debates* when USSR leads
+                # battlegrounds, NATO*, Truman Doctrine*, Solidarity*) and ONLY offers Ops buttons on the right menu,
+                # pick the matching legal Ops mode from shadow so both Steam and shadow stay 100% synchronized!
+                if sem in ("play_mode_event", "play_mode_event_first") and _menu_has_other_mode:
+                    legal_pm = _req(f"{engine_url}/legal_actions")["actions"]
+                    for alt_sem in (
+                        "play_mode_ops_influence",
+                        "op_mode_influence",
+                        "play_mode_ops_first",
+                        "play_mode_ops_coup",
+                        "play_mode_ops_realign",
+                    ):
+                        alt_btn = _match_right_button(right_items, alt_sem)
+                        alt_act = next((a for a in legal_pm if a.get("semantic_button") == alt_sem), None)
+                        if alt_btn is not None and alt_act is not None:
+                            print(
+                                f"[vs_ai_ussr] Requested '{sem}' unavailable on Steam menu -> switching to legal '{alt_sem}' ({alt_btn[0]})!",
+                                flush=True,
+                            )
+                            btn = alt_btn
+                            sem = alt_sem
+                            prop = {**prop, "flat_action_id": alt_act["flat_action_id"], "action_name": alt_act["action_name"]}
+                            break
             if btn is None:
                 waits += 1
                 if waits >= 6 and (has_center_card_preview(frame) or has_modal_confirm_circle(frame)):
@@ -2124,6 +2220,27 @@ def run_ussr_vs_steam_ai(
 
         # 8D. CONFIRM_DONE / PASS
         if intent == "confirm_done":
+            # Never blindly PASS an Action Round when shadow thinks USSR has 0 cards left (`ACTION_ROUND` + `SELECT_CARD`)
+            # while Steam explicitly asks USSR to 'Play Your Action Round' (e.g. China Card or returned Grain Sales card)!
+            if (
+                shadow.get("phase") == "ACTION_ROUND"
+                and shadow.get("decision_type") == "SELECT_CARD"
+                and "playyouraction" in top_flat
+            ):
+                print(
+                    f"[vs_ai_ussr] Shadow proposed AR{shadow['ar']} PASS (0 cards) while Steam prompts '{top_txt[:45]}' -> re-importing live USSR hand!",
+                    flush=True,
+                )
+                import_live_steam_state(
+                    hud_url,
+                    engine_url,
+                    allow_turn_regression=False,
+                    full_scan=False,
+                    my_side="USSR",
+                )
+                waits = 0
+                time.sleep(0.5)
+                continue
             rcid_done = int(shadow.get("resolving_card_id") or 0)
             done_kws = (
                 "donotdiscard",

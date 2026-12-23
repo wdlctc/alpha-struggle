@@ -4258,6 +4258,31 @@ def test_ussr_driver_us_gamelog_tab_matching_and_us_setup_reader():
     assert _extract_us_headline_card(hl_lines, excluded_ids={9}) == 23
 
 
+def test_read_china_card_ussr_faceup_vs_facedown():
+    """Verify read_china_card_and_hand_counts distinguishes USSR China Card FACE-UP vs FACE-DOWN."""
+    from scripts.import_steam_state import read_china_card_and_hand_counts
+
+    class _DummyPerceptor:
+        def ocr_roi(self, _img, _roi):
+            return []
+
+    # Base dark top bar (no US red China Card icon on top-left)
+    base = np.full((900, 1600, 3), (30, 30, 30), dtype=np.uint8)
+    # Bright red USSR China Card icon on top-right [0.870..0.902, 0.030..0.066] -> FACE-UP
+    up = base.copy()
+    up[int(0.032 * 900) : int(0.064 * 900), int(0.875 * 1600) : int(0.900 * 1600)] = (15, 20, 210)
+    res_up = read_china_card_and_hand_counts(_DummyPerceptor(), up)
+    assert res_up["china_card_holder"] == "USSR"
+    assert res_up["china_card_playable"] is True
+
+    # Dimmed dark maroon USSR China Card icon -> FACE-DOWN
+    down = base.copy()
+    down[int(0.032 * 900) : int(0.064 * 900), int(0.875 * 1600) : int(0.900 * 1600)] = (10, 10, 65)
+    res_down = read_china_card_and_hand_counts(_DummyPerceptor(), down)
+    assert res_down["china_card_holder"] == "USSR"
+    assert res_down["china_card_playable"] is False
+
+
 def test_ussr_ui_crimson_modal_tray_tabs_and_war_die():
     """Verify USSR crimson UI detection: right-edge gold/red circle, crimson hand tray rejection, red tabs, War die."""
     import cv2
@@ -4773,6 +4798,143 @@ def test_pan_map_for_country_retries_when_animation_locks_first_drag(monkeypatch
     stuck_dy, _ = pvs._pan_map_for_country("http://fake", ny=0.808, cam_dy=0.0113)
     assert len(drags) == 4
     assert abs(stuck_dy - 0.0113) < 1e-4
+
+
+def test_finish_us_substeps_avoids_battleground_at_defcon2(monkeypatch):
+    """Exact T7 AR7 Che (#107) regression: when finishing an unobserved US COUP substep at DEFCON=2,
+    `_finish_current_us_card_substeps` must pick a non-battleground country (e.g. Cameroon #56) instead of
+    legal[0] battleground Algeria (#47), so shadow never hits a phantom DEFCON-1 thermonuclear terminal!"""
+    import scripts.play_ussr_vs_steam_ai as pvu
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 7,
+            "ar": 7,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": -5,
+            "defcon": 2,
+            "us_hand": [107, 103],
+            "ussr_hand": [85, 80],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"47": [0, 3], "56": [0, 2], "74": [2, 0], "14": [0, 3], "7": [4, 0]})
+    # US selects Che (#107) and plays for OPS_COUP (3 Ops) at DEFCON 2 -> POINT_NODE with battleground Algeria (#47) first!
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_card_id") == 107)["flat_action_id"])
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("semantic_button") == "play_mode_ops_coup")["flat_action_id"])
+    assert bridge.summary()["decision_player"] == "US"
+    assert bridge.summary()["decision_type"] == "POINT_NODE"
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        if url.endswith("/commit_die_roll"):
+            return {"record": bridge.commit_die_roll(payload["roller_die"], payload.get("opp_die", 0))}
+        raise AssertionError(f"Unexpected call: {url} {payload}")
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    pvu._finish_current_us_card_substeps("http://mock")
+    sh = bridge.summary()
+    assert sh["is_terminal"] is False, f"Triggered phantom DEFCON-1 terminal: {sh.get('ending_reason')}"
+    assert sh["defcon"] == 2
+
+
+def test_sync_us_grain_sales_return_card_preserves_ussr_hand(monkeypatch):
+    """Exact T8 Headline Grain Sales to Soviets (#67) regression: when US plays #67 and Playdek's coup modal
+    shows card=#67 (meaning US chose 'Return It' and used Grain Sales's 2 Ops), `_sync_us_from_gamelog_lines`
+    must commit `confirm_done` first so USSR's drawn card (e.g. Star Wars #85) stays in USSR's hand!"""
+    import scripts.play_ussr_vs_steam_ai as pvu
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 8,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": -5,
+            "defcon": 3,
+            "countries": {"74": [0, 3], "14": [0, 3], "7": [4, 0]},
+            "us_hand": [67, 103],
+            "ussr_hand": [85, 80],
+            "preserve_existing": False,
+        }
+    )
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_card_id") == 67)["flat_action_id"])
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("semantic_button") == "play_mode_event")["flat_action_id"])
+    assert bridge.summary()["resolving_card_id"] == 67
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        if url.endswith("/commit_die_roll"):
+            return {"record": bridge.commit_die_roll(payload["roller_die"], payload.get("opp_die", 0))}
+        return {"ok": True}
+
+    def _fake_commit(_u, pred, _lbl):
+        for a in bridge.legal_actions():
+            if pred(a):
+                return bridge.commit_action(a["flat_action_id"])
+        return None
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    monkeypatch.setattr(pvu, "_commit_legal", _fake_commit)
+
+    ok = pvu._sync_us_from_gamelog_lines(
+        "http://mock",
+        ["GRAIN SALES TO SOVIETS", "Coup Result", "Colombia"],
+        bridge.summary(),
+        modal_card_id=67,
+        modal_mode="coup",
+        modal_country_id=74,
+        modal_die=2,
+    )
+    assert ok is True
+    assert set(bridge.get_hand_ids("USSR")) == {85, 80}, f"USSR lost returned card: {bridge.get_hand_ids('USSR')}"
+
+
+def test_classify_playdek_screen_detects_turn10_final_scoring_as_game_over():
+    """Turn 10 FINAL SCORING summary modal (with top HUD still visible behind it) must classify as `game_over`,
+    while an in-game card preview mentioning 'Final Scoring' (e.g. Formosan Resolution*) must stay `in_game`."""
+    from alpha_struggle.steam_bridge.playdek_menu import classify_playdek_screen
+
+    final_scoring_lines = [
+        "AI Player",
+        "NEXT PROJECT: 2 OPS: Roll 1-3",
+        "End of Turn",
+        "FINAL SCORING",
+        "Click on a region for details",
+        "Central America",
+        "Europe",
+        "Middle East",
+        "South America",
+        "Africa",
+        "Asia",
+        "DONE",
+        "PLAYER HAND",
+        "Game Log",
+    ]
+    assert classify_playdek_screen(final_scoring_lines) == "game_over"
+
+    formosan_preview_lines = [
+        "EARLY WAR",
+        "FORMOSAN RESOLUTION*",
+        "If US controls Taiwan at Final Scoring, count Taiwan as a Battleground.",
+        "Place Influence",
+        "PLAYER HAND",
+    ]
+    assert classify_playdek_screen(formosan_preview_lines) == "in_game"
+
 
 
 
