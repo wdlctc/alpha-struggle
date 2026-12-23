@@ -684,10 +684,12 @@ def run_ussr_vs_steam_ai(
                 waits = 0
                 continue
 
-        # 4. Handle Commit Your Decision button whenever Playdek prompts Commit (unless shadow is still placing map points)
+        # 4. Handle Commit Your Decision button whenever Playdek prompts Commit (unless USSR itself is still placing map points!
+        #    Note: right after USSR places its 6th Setup point, shadow transitions to US SETUP POINT_NODE while Steam still
+        #    waits for USSR to click 'Commit Your Decision' — NEVER block Commit because of US's POINT_NODE!).
         if (
             any(k in top_flat for k in ("commityourdecision", "commitdecision", "cammit", "docicion", "decieicn"))
-            and shadow.get("decision_type") != "POINT_NODE"
+            and not (shadow.get("decision_player") == "USSR" and shadow.get("decision_type") == "POINT_NODE")
         ):
             mx, my = find_modal_confirm_xy(frame)
             print(f"[vs_ai_ussr] 'Commit Your Decision' -> clicking ({mx:.3f}, {my:.3f})", flush=True)
