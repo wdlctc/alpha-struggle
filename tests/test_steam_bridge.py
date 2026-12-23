@@ -4936,6 +4936,97 @@ def test_classify_playdek_screen_detects_turn10_final_scoring_as_game_over():
     assert classify_playdek_screen(formosan_preview_lines) == "in_game"
 
 
+def test_exit_current_game_clicks_done_on_turn10_final_scoring(monkeypatch):
+    """`exit_current_game` on Turn 10 FINAL SCORING must click Playdek's red DONE button cleanly."""
+    from alpha_struggle.steam_bridge import playdek_menu as pm
+
+    dummy = np.zeros((900, 1600, 3), dtype=np.uint8)
+    screens = iter([
+        ("game_over", [("FINAL SCORING", 0.99, [0.50, 0.17]), ("DONE", 0.99, [0.942, 0.727])]),
+        ("offline_game_list", [("OFFLINE GAME LIST", 0.99, [0.20, 0.10]), ("CREATE GAME", 0.99, [0.18, 0.71])]),
+    ])
+    clicks: list[tuple[float, float, str]] = []
+
+    monkeypatch.setattr(pm, "_http_json", lambda _u, _b=None, method="POST": {"ok": True})
+    monkeypatch.setattr(pm, "_capture_raw", lambda _u: dummy)
+    monkeypatch.setattr(pm, "detect_playdek_screen", lambda _p, _f: next(screens))
+    monkeypatch.setattr(pm, "_click", lambda _u, nx, ny, lbl: clicks.append((nx, ny, lbl)) or {"ok": True})
+    monkeypatch.setattr(pm.time, "sleep", lambda _s: None)
+
+    assert pm.exit_current_game("http://hud", object(), forfeit=True, log_fn=lambda _m: None) is True
+    assert len(clicks) == 1
+    assert abs(clicks[0][0] - 0.942) < 1e-3 and abs(clicks[0][1] - 0.727) < 1e-3
+
+
+def test_sync_us_from_gamelog_finishes_leftover_blockade_select_card(monkeypatch):
+    """Exact T2 AR2 Game-2 regression: USSR plays Blockade (#10) under Red Scare/Purge (#31), leaving shadow at
+    US `SELECT_CARD` (resolving_card_id=10). When US next plays Duck and Cover (#4, only 2 Ops under Purge),
+    `_sync_us_from_gamelog_lines` must finish Blockade's leftover substep first so #4 commits on attempt 1!"""
+    import scripts.play_ussr_vs_steam_ai as pvu
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 2,
+            "ar": 2,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "vp": -2,
+            "defcon": 2,
+            "us_hand": [34, 4, 2, 17],
+            "ussr_hand": [10, 21, 12, 14],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"7": [4, 0], "71": [0, 3], "14": [0, 3], "15": [0, 4]})
+    bridge.sync_active_effects([31], purge_us=True)  # Red Scare/Purge active on US -> #4 is 2 Ops, #34 is 3 Ops
+    # USSR plays Blockade (#10) as Event -> shadow waits on US SELECT_CARD with resolving_card_id=10!
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_card_id") == 10)["flat_action_id"])
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("semantic_button") == "play_mode_event")["flat_action_id"])
+    assert bridge.summary()["decision_player"] == "US"
+    assert bridge.summary()["decision_type"] == "SELECT_CARD"
+    assert bridge.summary()["resolving_card_id"] == 10
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(
+                payload["side"], payload["card_id"], force_from_opp=bool(payload.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        if url.endswith("/commit_die_roll"):
+            return {"record": bridge.commit_die_roll(payload["roller_die"], payload.get("opp_die", 0))}
+        return {"ok": True}
+
+    def _fake_commit(_u, pred, _lbl):
+        for a in bridge.legal_actions():
+            if pred(a):
+                return bridge.commit_action(a["flat_action_id"])
+        return None
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    monkeypatch.setattr(pvu, "_commit_legal", _fake_commit)
+
+    ok = pvu._sync_us_from_gamelog_lines(
+        "http://mock",
+        ["DuckandCover", "Realignment(3Ops):", "Target:Cuba", "USSRrolls6(+1)=7", "USrolls3(+1)=4"],
+        bridge.summary(),
+        modal_card_id=4,
+        modal_mode="realign",
+        modal_country_id=71,
+        modal_die=3,
+        modal_opp_die=6,
+    )
+    assert ok is True
+    assert bridge.summary()["decision_player"] == "USSR"
+    assert bridge.summary()["ar"] == 3
+
+
+
 
 
 

@@ -503,13 +503,13 @@ def _sync_us_from_gamelog_lines(
                         cid = m_c2
                         break
 
-    # 2. Commit US SELECT_CARD if needed (first finish any leftover USSR-triggered US event substeps like CIA Created!)
+    # 2. Commit US SELECT_CARD if needed (first finish any leftover USSR-triggered US event substeps like
+    # CIA Created SELECT_OP_MODE or Blockade #10 discard SELECT_CARD where resolving_card_id != 0 and != cid!)
     summary = _req(f"{engine_url}/summary")
     if (
         summary.get("decision_player") == "US"
-        and summary.get("decision_type") != "SELECT_CARD"
         and cid is not None
-        and int(summary.get("resolving_card_id") or 0) not in (0, int(cid))
+        and int(summary.get("resolving_card_id") or 0) not in (0, 67, int(cid))
         and int(summary.get("pending_op_card_id") or 0) not in (0, int(cid))
     ):
         _finish_current_us_card_substeps(engine_url)
