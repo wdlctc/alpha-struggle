@@ -4311,6 +4311,79 @@ def test_ussr_ui_crimson_modal_tray_tabs_and_war_die():
     assert count_playdek_die_pips(die_frame) == 3
 
 
+def test_sync_live_hud_scalars_ussr_side_skips_us_opponent_and_syncs_ussr(monkeypatch):
+    """In --side USSR mode, _sync_live_hud_scalars(my_side='USSR') must SKIP syncing during US AI's turn
+    (so US Coup/Scoring VP & DEFCON are never double-counted) and SYNC during USSR's own turn."""
+    import scripts.play_vs_steam_ai as pvs
+
+    calls: list[dict] = []
+
+    def _fake_req(url, body=None, method="POST"):
+        if url.endswith("/sync_scalars"):
+            calls.append(dict(body))
+            return {"changed": body}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    pvs._PENDING_DEFCON_JUMP = None
+    pvs._PENDING_VP_JUMP = None
+    pvs._PENDING_VP_JUMP_COUNT = 0
+
+    # Opponent (US) turn in --side USSR -> MUST skip!
+    pvs._sync_live_hud_scalars(
+        "http://fake",
+        {"vp": 4, "defcon": 3, "ar": 1, "active_side": "US"},
+        {"decision_player": "US", "waiting_for_die": None, "phase": "ACTION_ROUND", "defcon": 4, "vp": 2, "resolving_card_id": 0},
+        my_side="USSR",
+    )
+    assert calls == [], f"Should skip scalar sync during opponent US turn, got {calls}"
+
+    # Own (USSR) turn in --side USSR -> MUST sync!
+    pvs._sync_live_hud_scalars(
+        "http://fake",
+        {"vp": 4, "defcon": 3, "ar": 2, "active_side": "USSR"},
+        {"decision_player": "USSR", "waiting_for_die": None, "phase": "ACTION_ROUND", "defcon": 4, "vp": 2, "resolving_card_id": 0},
+        my_side="USSR",
+    )
+    assert calls == [{"vp": 4, "defcon": 3}]
+
+
+def test_ussr_inspect_modal_war_result_trusts_explicit_victory_defeat_text(monkeypatch):
+    """play_ussr_vs_steam_ai._inspect_modal must override missing/misread pips with explicit VICTORY (6)
+    or DEFEAT (1) text on War Event modals."""
+    import scripts.play_ussr_vs_steam_ai as pvu
+
+    dummy = np.zeros((900, 1600, 3), dtype=np.uint8)
+    monkeypatch.setattr(pvu, "count_playdek_die_pips", lambda *_a, **_kw: None)
+
+    monkeypatch.setattr(
+        pvu,
+        "ocr_roi",
+        lambda _p, _f, _roi: [
+            ("KOREAN WAR", 0.99, [0.5, 0.20]),
+            ("Result Summary", 0.99, [0.5, 0.30]),
+            ("South Korea", 0.98, [0.5, 0.40]),
+            ("DEFEAT!", 0.99, [0.5, 0.50]),
+        ],
+    )
+    kind, _lines, cid, country_id, die1, _die2 = pvu._inspect_modal(object(), dummy, turn=2, roller_side="US")
+    assert kind == "war_result" and cid == 11 and country_id == 44 and die1 == 1
+
+    monkeypatch.setattr(
+        pvu,
+        "ocr_roi",
+        lambda _p, _f, _roi: [
+            ("INDO-PAKISTANI WAR", 0.99, [0.5, 0.20]),
+            ("Result Summary", 0.99, [0.5, 0.30]),
+            ("Pakistan", 0.98, [0.5, 0.40]),
+            ("VICTORY!", 0.99, [0.5, 0.50]),
+        ],
+    )
+    kind2, _lines2, cid2, country_id2, die1_2, _die2_2 = pvu._inspect_modal(object(), dummy, turn=2, roller_side="US")
+    assert kind2 == "war_result" and cid2 == 24 and country_id2 == 32 and die1_2 == 6
+
+
+
 
 
 

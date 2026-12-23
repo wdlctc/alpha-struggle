@@ -346,28 +346,46 @@ def create_new_offline_game(
             # Ensure left (US) / right (USSR) Player vs AI badges match requested `side`!
             # Playdek forbids 2x AI Player simultaneously, so ALWAYS toggle the side becoming
             # Human (`Player`) FIRST (temporarily 2x Player), THEN toggle the other side to `AI Player`!
-            left_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.06, 0.56, 0.28, 0.63]))
-            right_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.72, 0.56, 0.95, 0.63]))
+            # Scale badge x-coordinates around screen center so 16:9 (Win), 16:10 (Mac), and 4:3 all hit cleanly,
+            # and prefer OCR-detected badge coordinates when visible!
+            hh_cg, ww_cg = frame.shape[:2]
+            aspect_cg = float(ww_cg) / float(max(1, hh_cg))
+            # 16:9 reference centers: left=0.163, right=0.836; scale offset around x=0.5 for narrower aspect ratios
+            dx_scale = min(1.33, (16.0 / 9.0) / max(1.2, aspect_cg))
+            left_fallback_x = max(0.06, round(0.5 - (0.5 - 0.163) * dx_scale, 4))
+            right_fallback_x = min(0.94, round(0.5 + (0.836 - 0.5) * dx_scale, 4))
+            left_boxes = ocr_roi(perceptor, frame, [0.02, 0.54, 0.34, 0.65])
+            right_boxes = ocr_roi(perceptor, frame, [0.66, 0.54, 0.98, 0.65])
+            left_txt = " ".join(t.lower() for t, _, _ in left_boxes)
+            right_txt = " ".join(t.lower() for t, _, _ in right_boxes)
+            left_badge_xy = next(
+                ((float(cxy[0]), max(0.49, float(cxy[1]) - 0.065)) for t, _, cxy in left_boxes if "player" in t.lower()),
+                (left_fallback_x, 0.525),
+            )
+            right_badge_xy = next(
+                ((float(cxy[0]), max(0.49, float(cxy[1]) - 0.065)) for t, _, cxy in right_boxes if "player" in t.lower()),
+                (right_fallback_x, 0.525),
+            )
             left_is_ai = "ai" in left_txt
             right_is_ai = "ai" in right_txt
             want_left_ai = side_u == "USSR"
             want_right_ai = side_u == "US"
             if left_is_ai != want_left_ai or right_is_ai != want_right_ai:
                 if not want_left_ai and left_is_ai:
-                    log_fn(f"[menu:create] Setting US -> Player (left='{left_txt}')")
-                    _click(hud_url, 0.163, 0.525, "Create Game -> US Human")
+                    log_fn(f"[menu:create] Setting US -> Player (left='{left_txt}') @ {left_badge_xy}")
+                    _click(hud_url, left_badge_xy[0], left_badge_xy[1], "Create Game -> US Human")
                     time.sleep(0.55)
                 elif not want_right_ai and right_is_ai:
-                    log_fn(f"[menu:create] Setting USSR -> Player (right='{right_txt}')")
-                    _click(hud_url, 0.836, 0.525, "Create Game -> USSR Human")
+                    log_fn(f"[menu:create] Setting USSR -> Player (right='{right_txt}') @ {right_badge_xy}")
+                    _click(hud_url, right_badge_xy[0], right_badge_xy[1], "Create Game -> USSR Human")
                     time.sleep(0.55)
                 elif want_left_ai and not left_is_ai:
-                    log_fn(f"[menu:create] Setting US -> AI Player (left='{left_txt}')")
-                    _click(hud_url, 0.163, 0.525, "Create Game -> US AI")
+                    log_fn(f"[menu:create] Setting US -> AI Player (left='{left_txt}') @ {left_badge_xy}")
+                    _click(hud_url, left_badge_xy[0], left_badge_xy[1], "Create Game -> US AI")
                     time.sleep(0.55)
                 elif want_right_ai and not right_is_ai:
-                    log_fn(f"[menu:create] Setting USSR -> AI Player (right='{right_txt}')")
-                    _click(hud_url, 0.836, 0.525, "Create Game -> USSR AI")
+                    log_fn(f"[menu:create] Setting USSR -> AI Player (right='{right_txt}') @ {right_badge_xy}")
+                    _click(hud_url, right_badge_xy[0], right_badge_xy[1], "Create Game -> USSR AI")
                     time.sleep(0.55)
                 continue
             xy = _find_text_xy(items, ("start game",)) or (0.820, 0.930)

@@ -366,12 +366,19 @@ _PENDING_VP_JUMP: int | None = None
 _PENDING_VP_JUMP_COUNT: int = 0
 
 
-def _sync_live_hud_scalars(engine_url: str, hud: dict[str, Any], shadow: dict[str, Any]) -> None:
+def _sync_live_hud_scalars(
+    engine_url: str,
+    hud: dict[str, Any],
+    shadow: dict[str, Any],
+    my_side: str = "US",
+) -> None:
     """Sync live Steam top-HUD VP and DEFCON into shadow engine whenever they diverge."""
     global _PENDING_DEFCON_JUMP, _PENDING_VP_JUMP, _PENDING_VP_JUMP_COUNT
-    # Never prematurely sync VP/DEFCON while shadow awaits USSR's card replay or ANY pending die roll
+    my_side_u = str(my_side or "US").upper()
+    opp_side_u = "USSR" if my_side_u == "US" else "US"
+    # Never prematurely sync VP/DEFCON while shadow awaits opponent's card replay or ANY pending die roll
     # (TURN_CLEANUP, COUP, WAR_EVENT, etc.): otherwise Coup DEFCON drops or Scoring VP get double-counted!
-    if shadow.get("decision_player") == "USSR" or shadow.get("waiting_for_die") is not None:
+    if shadow.get("decision_player") == opp_side_u or shadow.get("waiting_for_die") is not None:
         _PENDING_DEFCON_JUMP = None
         _PENDING_VP_JUMP = None
         _PENDING_VP_JUMP_COUNT = 0
@@ -428,10 +435,10 @@ def _sync_live_hud_scalars(engine_url: str, hud: dict[str, Any], shadow: dict[st
             )
         )
         or (
-            shadow.get("decision_player") == "US"
+            shadow.get("decision_player") == my_side_u
             and int(shadow.get("resolving_card_id") or 0) != 0
             and (
-                str(hud.get("active_side") or "").upper() == "USSR"
+                str(hud.get("active_side") or "").upper() == opp_side_u
                 or (shadow.get("phase") == "HEADLINE" and int(hud.get("ar") or 0) >= 1)
             )
         )

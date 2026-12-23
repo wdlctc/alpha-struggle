@@ -46,6 +46,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 _CANDIDATE_CHECKPOINTS = (
+    ROOT / "runs" / "h100_v7" / "best.pt",
+    ROOT / "runs" / "h100_v6" / "best.pt",
     ROOT / "runs" / "h100_v3" / "best.pt",
     ROOT / "runs" / "h100_v3" / "swa_wide_u19000_u22000.pt",
     ROOT / "runs" / "h100_v3" / "swa_u14600_u16000.pt",

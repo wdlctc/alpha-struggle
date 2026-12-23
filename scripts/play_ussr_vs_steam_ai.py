@@ -159,6 +159,22 @@ def _inspect_modal(
             die1 = count_playdek_die_pips(frame, roi=(0.838, 0.585, 0.892, 0.656))
         else:
             die1 = count_playdek_die_pips(frame)
+            if die1 is None and kind == "war_result":
+                die1 = count_playdek_die_pips(frame, roi=(0.48, 0.32, 0.88, 0.64))
+            if die1 is None and kind == "war_result":
+                die1 = count_playdek_die_pips(frame, roi=(0.14, 0.24, 0.88, 0.66))
+        if kind == "war_result":
+            m_low = " ".join(ln.lower() for ln in lines)
+            has_vic = any(k in m_low for k in ("victory", "success", "succeeded", "wins", "won", "conquered"))
+            has_def = any(k in m_low for k in ("defeat", "failed", "failure", "unsuccessful", "no change", "no effect", "repelled", "stalemate"))
+            if has_def and not has_vic:
+                die1 = 1
+            elif has_vic and not has_def:
+                die1 = 6
+            elif die1 is None:
+                m_wd = re.search(r"(?:victory|defeat|roll|die|result)\s*[:=]?\s*([1-6])", m_low)
+                if m_wd:
+                    die1 = int(m_wd.group(1))
     return kind, lines, cid, country_id, die1, die2
 
 
@@ -601,6 +617,20 @@ def run_ussr_vs_steam_ai(
         # 1. Dismiss Continue banner if visible (non-blocking round transition)
         cont_xy = _find_continue_banner_xy(perceptor, frame)
         if cont_xy is not None:
+            w_cont = shadow.get("waiting_for_die")
+            if w_cont and str(w_cont.get("roll_type", "")).upper() == "TRAP_ESCAPE" and str(w_cont.get("actor", "")).upper() == "USSR":
+                trap_lines = [t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.18, 0.24, 0.88, 0.66])]
+                trap_pip_raw = count_playdek_die_pips(frame)
+                if trap_pip_raw is None:
+                    trap_pip_raw = count_playdek_die_pips(frame, roi=(0.18, 0.24, 0.88, 0.66))
+                trap_pip = _parse_trap_escape_outcome(trap_lines, trap_pip_raw)
+                if trap_pip is not None:
+                    rec_tr = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(trap_pip), "opp_die": 0})["record"]
+                    print(
+                        f"[vs_ai_ussr] USSR Trap Escape Banner die={trap_pip} (pip={trap_pip_raw}, lines={trap_lines[:8]}) -> "
+                        f"{rec_tr['action_name']} (VP={rec_tr['vp']}, DEFCON={rec_tr['defcon']})",
+                        flush=True,
+                    )
             print(f"[vs_ai_ussr] Banner Continue -> clicking {cont_xy}", flush=True)
             _req(f"{hud_url}/api/click_norm", {"nx": cont_xy[0], "ny": cont_xy[1], "label": "Banner Continue"})
             time.sleep(0.75)
@@ -613,8 +643,8 @@ def run_ussr_vs_steam_ai(
         top_txt = " ".join(t.lower() for t, _, _ in top_items)
         top_flat = re.sub(r"[^a-z0-9]", "", top_txt)
 
-        # Sync live VP/DEFCON scalars safely when idle
-        _sync_live_hud_scalars(engine_url, hud, shadow)
+        # Sync live VP/DEFCON scalars safely when idle (USSR side!)
+        _sync_live_hud_scalars(engine_url, hud, shadow, my_side="USSR")
 
         # 3. Handle End-of-Turn / TURN_CLEANUP automatically (including `waiting_for_die.roll_type == TURN_CLEANUP` / `actor == NONE`!)
         w_die = shadow.get("waiting_for_die") or {}
@@ -763,8 +793,20 @@ def run_ussr_vs_steam_ai(
                         if rtype == "SPACE_RACE"
                         else count_playdek_die_pips(frame)
                     )
+                    if pips is None and rtype == "WAR_EVENT":
+                        pips = count_playdek_die_pips(frame, roi=(0.48, 0.32, 0.88, 0.64))
+                    if pips is None and rtype == "WAR_EVENT":
+                        pips = count_playdek_die_pips(frame, roi=(0.14, 0.24, 0.88, 0.66))
                     if pips is not None:
                         d1 = pips
+                    if rtype == "WAR_EVENT":
+                        w_low = " ".join(ln.lower() for ln in m_lines)
+                        has_vic = any(k in w_low for k in ("victory", "success", "succeeded", "wins", "won", "conquered"))
+                        has_def = any(k in w_low for k in ("defeat", "failed", "failure", "unsuccessful", "no change", "no effect", "repelled", "stalemate"))
+                        if has_def and not has_vic:
+                            d1 = 1
+                        elif has_vic and not has_def:
+                            d1 = 6
                 d1 = int(d1) if d1 is not None else 3
                 d2 = int(d2) if needs_two else 0
                 rec = _req(f"{engine_url}/commit_die_roll", {"roller_die": d1, "opp_die": d2})["record"]
@@ -1812,10 +1854,68 @@ def run_ussr_vs_steam_ai(
 
         # 8D. CONFIRM_DONE / PASS
         if intent == "confirm_done":
-            if has_modal_confirm_circle(frame) or "commit" in top_flat or "done" in top_flat:
-                mx, my = find_modal_confirm_xy(frame)
-                print(f"[vs_ai_ussr] [USSR T{prop['turn']} AR{prop['ar']}] Confirm Done -> ({mx:.3f},{my:.3f})", flush=True)
-                _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "USSR Confirm Done"})
+            rcid_done = int(shadow.get("resolving_card_id") or 0)
+            done_kws = (
+                "donotdiscard",
+                "donot",
+                "endrealign",
+                "return",
+                "done",
+                "decline",
+                "skip",
+                "pass",
+                "cancel",
+                "continue",
+                "finish",
+                "stop",
+                "end",
+            )
+            if rcid_done == 108:
+                done_kws = ("donotdiscard", "discard", "donot", "return", "done", "confirm", "continue", "finish")
+            elif rcid_done == 67:
+                done_kws = ("returnit", "returncard", "return", "done", "decline", "skip", "pass")
+            done_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
+            done_hit = next(
+                (
+                    cxy
+                    for t, _, cxy in done_items
+                    if float(cxy[0]) >= 0.84
+                    and any(k in re.sub(r"[^a-z]", "", t.lower()) for k in done_kws)
+                ),
+                None,
+            )
+            if done_hit is None and has_center_card_preview(frame) and rcid_done != 108:
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before USSR Confirm Done"})
+                time.sleep(0.45)
+                f_dn = _capture_raw(hud_url)
+                if f_dn is not None:
+                    frame = f_dn
+                    done_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
+                    done_hit = next(
+                        (
+                            cxy
+                            for t, _, cxy in done_items
+                            if float(cxy[0]) >= 0.84
+                            and any(k in re.sub(r"[^a-z]", "", t.lower()) for k in done_kws)
+                        ),
+                        None,
+                    )
+            has_right_confirm = has_modal_confirm_circle(frame)
+            has_bottom_btn = _has_colored_continue_btn(frame)
+            if done_hit is None and not has_right_confirm and not has_bottom_btn and waits < 3:
+                waits += 1
+                time.sleep(0.45)
+                continue
+            if done_hit is not None:
+                tx, ty = float(done_hit[0]), float(done_hit[1])
+            elif has_bottom_btn and not has_right_confirm:
+                tx, ty = (0.936, 0.727)
+            elif has_right_confirm or "commit" in top_flat or "done" in top_flat:
+                tx, ty = find_modal_confirm_xy(frame)
+            else:
+                tx, ty = (0.960, 0.420)
+            print(f"[vs_ai_ussr] [USSR T{prop['turn']} AR{prop['ar']}] Confirm Done -> ({tx:.3f},{ty:.3f})", flush=True)
+            _req(f"{hud_url}/api/click_norm", {"nx": tx, "ny": ty, "label": "USSR Confirm Done"})
             _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
             steps += 1
             waits = 0
