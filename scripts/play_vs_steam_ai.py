@@ -376,9 +376,14 @@ def _sync_live_hud_scalars(
     global _PENDING_DEFCON_JUMP, _PENDING_VP_JUMP, _PENDING_VP_JUMP_COUNT
     my_side_u = str(my_side or "US").upper()
     opp_side_u = "USSR" if my_side_u == "US" else "US"
-    # Never prematurely sync VP/DEFCON while shadow awaits opponent's card replay or ANY pending die roll
-    # (TURN_CLEANUP, COUP, WAR_EVENT, etc.): otherwise Coup DEFCON drops or Scoring VP get double-counted!
-    if shadow.get("decision_player") == opp_side_u or shadow.get("waiting_for_die") is not None:
+    # Never prematurely sync VP/DEFCON while shadow awaits opponent's card replay, ANY pending die roll
+    # (TURN_CLEANUP, COUP, WAR_EVENT, etc.), OR an active mid-event prompt (`resolving_card_id != 0`, e.g.
+    # Special Relationship #105 awards +2 VP at event entry in ts_engine before Playdek commits the target click!):
+    if (
+        shadow.get("decision_player") == opp_side_u
+        or shadow.get("waiting_for_die") is not None
+        or int(shadow.get("resolving_card_id") or 0) != 0
+    ):
         _PENDING_DEFCON_JUMP = None
         _PENDING_VP_JUMP = None
         _PENDING_VP_JUMP_COUNT = 0
@@ -3837,6 +3842,48 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             continue
         commit_streak = 0
 
+        # Missile Envy (#49) 'Select Card to Give' mirror: when USSR plays Missile Envy and US has a unique
+        # highest-Op card, ts_engine auto-exchanges it without a US SELECT_CARD step while Playdek STILL asks
+        # US to click that glowing card and confirm! Handle the forced click directly without touching shadow.
+        if (
+            ("selectcardtogive" in top_flat or "cardtogive" in top_flat)
+            and not (
+                shadow.get("decision_player") == "US"
+                and shadow.get("decision_type") == "SELECT_CARD"
+                and int(shadow.get("resolving_card_id") or 0) == 49
+            )
+        ):
+            raw_me = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
+            clean_me = [
+                c
+                for c in _dedup_cards(raw_me)
+                if int(c["card_id"]) != 6 and int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)) > 0
+            ]
+            if clean_me:
+                clean_me.sort(key=lambda c: int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)), reverse=True)
+                pick_me = clean_me[0]
+                cx_m, cy_m = float(pick_me["click_norm"][0]), min(float(pick_me["click_norm"][1]), 0.888)
+                print(
+                    f"[vs_ai] Missile Envy 'Select Card to Give' (auto-exchanged in shadow) -> clicking #{pick_me['card_id']} ({pick_me['name']}) ({cx_m:.3f},{cy_m:.3f})",
+                    flush=True,
+                )
+                _req(f"{hud_url}/api/click_norm", {"nx": cx_m, "ny": cy_m, "label": f"Missile Envy Give #{pick_me['card_id']}"})
+                time.sleep(0.55)
+                f_me = _capture_raw(hud_url)
+                if f_me is not None:
+                    me_right = ocr_roi(perceptor, f_me, [0.72, 0.25, 0.99, 0.65])
+                    me_btn = match_event_choice_button(me_right, "event_confirm_card")
+                    if me_btn is not None:
+                        print(f"[vs_ai] Confirming Missile Envy Give -> '{me_btn[0]}' {me_btn[1]}", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": float(me_btn[1][0]), "ny": float(me_btn[1][1]), "label": f"Confirm {me_btn[0]}"})
+                    elif has_modal_confirm_circle(f_me):
+                        mx_m, my_m = find_modal_confirm_xy(f_me)
+                        print(f"[vs_ai] Confirming Missile Envy Give circle -> ({mx_m:.3f}, {my_m:.3f})", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx_m, "ny": my_m, "label": "Confirm Missile Envy Give"})
+                waits = 0
+                time.sleep(0.8)
+                continue
+
         # Self-heal if Steam is prompting 'Select Coup / Realignment / War Country' while shadow is not on US POINT_NODE
         if _is_coup_realign_war_prompt(top_flat) and (
             shadow["decision_player"] != "US" or shadow["decision_type"] != "POINT_NODE" or shadow.get("waiting_for_die") is not None
@@ -4675,13 +4722,22 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             # First: if shadow is stuck on residual non-SELECT_CARD substeps of an ALREADY-KNOWN card (e.g. USSR resolving
             # US-triggered Warsaw Pact Formed from the prior AR, OR an unresolved USSR WAR_EVENT die roll) while Steam is
             # already on US, finish ONLY those substeps (hard-stops at SELECT_CARD — never invents a fake USSR card!).
-            # Exception: during HEADLINE (e.g. USSR's Reformer #87 resolving 4 Europe placements after US KAL-007),
-            # read the real Headline Game Log FIRST if we haven't read it yet so exact placements are replayed!
+            # Exceptions:
+            #   1) During HEADLINE (e.g. USSR's Reformer #87 resolving 4 Europe placements after US KAL-007), read the
+            #      real Headline Game Log FIRST if we haven't read it yet so exact placements are replayed!
+            #   2) During ACTION_ROUND when shadow is at USSR's post-US-event Ops (`SELECT_OP_MODE / SELECT_PLAY_MODE`,
+            #      e.g. after US resolved Truman Doctrine #19 or Independent Reds #22), read USSR's completed AR Game Log
+            #      FIRST so USSR's exact Ops (e.g. Cuba +1, Saudi Arabia +1) are replayed instead of SafeInfluence guesses!
             if (
                 is_us_ready
                 and (shadow.get("decision_player") == "USSR" or (w_die is not None and w_die.get("actor") == "USSR"))
                 and shadow.get("decision_type") != "SELECT_CARD"
                 and not (shadow.get("phase") == "HEADLINE" and last_read_log_key != (live_turn, 0))
+                and not (
+                    shadow.get("phase") == "ACTION_ROUND"
+                    and shadow.get("decision_type") in ("SELECT_OP_MODE", "SELECT_PLAY_MODE")
+                    and last_read_log_key != (live_turn, int(shadow.get("ar", 0)))
+                )
             ):
                 if _finish_current_ussr_card_substeps(engine_url) > 0:
                     needs_post_ussr_board_sync = True

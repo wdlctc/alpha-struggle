@@ -940,7 +940,7 @@ def match_event_choice_button(
         "region_africa": ("africa",),
         "region_central_america": ("central america",),
         "region_south_america": ("south america",),
-        "event_confirm_card": ("take", "retrieve", "add to hand", "draw", "discard", "select", "return", "reveal", "play event", "play", "confirm"),
+        "event_confirm_card": ("give", "exchange", "trade", "swap", "take", "retrieve", "add to hand", "draw", "discard", "select", "return", "reveal", "play event", "play", "confirm"),
     }
 
     if semantic_key.startswith("defcon_"):

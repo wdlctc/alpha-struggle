@@ -5453,6 +5453,38 @@ def test_sync_us_war_result_modal_preserves_remaining_ops_for_gamelog(monkeypatc
     assert sh2["countries"].get("8") == [4, 0]
 
 
+def test_sync_live_hud_scalars_skips_mid_event_vp_bounce(monkeypatch):
+    """Exact Match-1 T3 Headline Special Relationship (#105) regression: ts_engine awards +2 VP at event entry
+    before Playdek commits the target click, so _sync_live_hud_scalars must skip syncing while resolving_card_id != 0."""
+    import scripts.play_vs_steam_ai as pvs
+
+    calls: list[dict] = []
+    monkeypatch.setattr(pvs, "_req", lambda url, body=None, **_kw: calls.append(body) or {"ok": True})
+
+    shadow_mid_event = {
+        "decision_player": "US",
+        "decision_type": "POINT_NODE",
+        "phase": "HEADLINE",
+        "turn": 3,
+        "vp": 3,
+        "defcon": 3,
+        "resolving_card_id": 105,
+        "waiting_for_die": None,
+    }
+    pvs._sync_live_hud_scalars("http://fake", {"vp": 1, "defcon": 3, "turn": 3}, shadow_mid_event, my_side="US")
+    assert calls == [], f"Must not revert VP mid-event (resolving_card_id=105), got calls={calls}"
+
+
+def test_event_confirm_card_matches_missile_envy_give_and_exchange():
+    """event_confirm_card must match Missile Envy right-panel confirm buttons ('Give Card', 'Exchange', 'Trade', 'Swap')."""
+    from alpha_struggle.steam_bridge.playdek_ui import match_event_choice_button
+
+    for lbl in ("Give Card", "Exchange Card", "Trade", "Swap"):
+        hit = match_event_choice_button([(lbl, 0.99, [0.86, 0.42])], "event_confirm_card")
+        assert hit is not None and hit[0] == lbl
+
+
+
 
 
 
