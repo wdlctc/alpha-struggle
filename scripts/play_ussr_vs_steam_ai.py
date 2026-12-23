@@ -827,13 +827,11 @@ def run_ussr_vs_steam_ai(
                 waits = 0
                 continue
 
-        # 4. Handle Commit Your Decision button whenever Playdek prompts Commit (unless USSR itself is still placing map points!
-        #    Note: right after USSR places its 6th Setup point, shadow transitions to US SETUP POINT_NODE while Steam still
-        #    waits for USSR to click 'Commit Your Decision' — NEVER block Commit because of US's POINT_NODE!).
-        if (
-            any(k in top_flat for k in ("commityourdecision", "commitdecision", "cammit", "docicion", "decieicn"))
-            and not (shadow.get("decision_player") == "USSR" and shadow.get("decision_type") == "POINT_NODE")
-        ):
+        # 4. Handle Commit Your Decision button whenever Playdek prompts Commit.
+        #    Playdek ONLY displays 'Commit Your Decision' once 0 mandatory points remain for the current
+        #    card/stage — including between back-to-back USSR map events (e.g. Headline COMECON -> Suez Crisis,
+        #    De-Stalinization Stage 0 -> Stage 1, or Setup -> US Setup)! Always click Commit so Steam advances!
+        if any(k in top_flat for k in ("commityourdecision", "commitdecision", "cammit", "docicion", "decieicn")):
             mx, my = find_modal_confirm_xy(frame)
             print(f"[vs_ai_ussr] 'Commit Your Decision' -> clicking ({mx:.3f}, {my:.3f})", flush=True)
             _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Commit Decision"})
@@ -2041,6 +2039,10 @@ def run_ussr_vs_steam_ai(
             last_pan_dir: str | None = None
             last_cid: str | None = None
             burst = 0
+            burst_rcid = int(shadow.get("resolving_card_id") or 0)
+            burst_stage = int(shadow.get("event_stage") or 0)
+            burst_phase = str(shadow.get("phase") or "")
+            burst_ar = int(shadow.get("ar", 0))
             while (
                 prop is not None
                 and prop["side"] == "USSR"
@@ -2073,7 +2075,17 @@ def run_ussr_vs_steam_ai(
                 steps += 1
                 burst += 1
                 sh_next = _req(f"{engine_url}/summary")
-                if sh_next.get("waiting_for_die") or sh_next.get("decision_player") != "USSR":
+                # Break out of burst whenever the resolving card, event stage, phase, or AR changes
+                # (e.g. Headline COMECON -> Suez Crisis, or De-Stalinization Stage 0 -> Stage 1) so
+                # Playdek's 'Commit Your Decision' is clicked between back-to-back USSR map prompts!
+                if (
+                    sh_next.get("waiting_for_die")
+                    or sh_next.get("decision_player") != "USSR"
+                    or int(sh_next.get("resolving_card_id") or 0) != burst_rcid
+                    or int(sh_next.get("event_stage") or 0) != burst_stage
+                    or str(sh_next.get("phase") or "") != burst_phase
+                    or int(sh_next.get("ar", 0)) != burst_ar
+                ):
                     break
                 prop = _req(f"{engine_url}/propose_action")["proposal"]
 
