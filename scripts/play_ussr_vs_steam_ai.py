@@ -790,12 +790,20 @@ def run_ussr_vs_steam_ai(
         _sync_live_hud_scalars(engine_url, hud, shadow, my_side="USSR")
 
         # 3. Handle End-of-Turn / TURN_CLEANUP automatically (including `waiting_for_die.roll_type == TURN_CLEANUP` / `actor == NONE`!)
+        #    Guard the `hud["turn"]` trigger strictly to exact `shadow["turn"] + 1` on AR>=6 Headline so a single
+        #    Turn-box OCR glitch (e.g. `03` misread as `6` on T3 AR6!) can NEVER fast-forward shadow through Turn 4+!
         w_die = shadow.get("waiting_for_die") or {}
         if (
             shadow.get("phase") == "TURN_CLEANUP"
             or str(w_die.get("roll_type", "")).upper() == "TURN_CLEANUP"
             or (bool(w_die) and str(w_die.get("actor", "")).upper() == "NONE")
-            or (hud.get("turn") and int(hud["turn"]) > int(shadow["turn"]) and shadow.get("phase") != "SETUP")
+            or (
+                hud.get("turn") is not None
+                and int(hud["turn"]) == int(shadow["turn"]) + 1
+                and int(shadow.get("ar", 0)) >= 6
+                and (bool(hud.get("is_headline")) or "headline" in top_flat)
+                and shadow.get("phase") != "SETUP"
+            )
         ):
             if shadow.get("waiting_for_die"):
                 d_inf = shadow["waiting_for_die"]
@@ -1415,7 +1423,12 @@ def run_ussr_vs_steam_ai(
             hud_ar = int(hud["ar"]) if hud.get("ar") is not None else None
             steam_advanced_past_us = (
                 "endofturn" in top_flat
-                or (hud_t is not None and hud_t > int(shadow["turn"]))
+                or (
+                    hud_t is not None
+                    and hud_t == int(shadow["turn"]) + 1
+                    and int(shadow.get("ar", 0)) >= 6
+                    and (bool(hud.get("is_headline")) or "headline" in top_flat)
+                )
                 or (hud_ar is not None and hud_ar > int(shadow["ar"]))
                 or (
                     shadow.get("phase") == "HEADLINE"
