@@ -776,6 +776,7 @@ def run_ussr_vs_steam_ai(
     last_effect_sigs: set[str] = set()
     pending_ussr_hl_cid: int | None = None
     pending_ussr_hl_turn: int = 0
+    last_eot_gamelog_key: tuple[int, int] | None = None
 
     while steps < max_steps:
         frame = _capture_raw(hud_url)
@@ -862,6 +863,25 @@ def run_ussr_vs_steam_ai(
                 and shadow.get("phase") != "SETUP"
             )
         ):
+            # If Steam jumped straight from US's final AR6/AR7 to Turn T+1 Headline before we synced US's last card
+            # (e.g. Bear Trap* #44 on T4 AR7), try reading US's final AR Game Log ONCE so shadow records the real
+            # played card instead of hallucinating a fallback card from US's hand!
+            eot_key = (int(shadow["turn"]), int(shadow.get("ar", 0)))
+            if (
+                shadow.get("phase") == "ACTION_ROUND"
+                and shadow.get("decision_player") == "US"
+                and shadow.get("decision_type") == "SELECT_CARD"
+                and last_eot_gamelog_key != eot_key
+            ):
+                last_eot_gamelog_key = eot_key
+                gl_eot = _read_latest_us_gamelog(hud_url, perceptor, frame, eot_key[0], eot_key[1], retries=1)
+                if gl_eot:
+                    if _sync_us_from_gamelog_lines(
+                        engine_url, gl_eot, shadow, live_defcon=detect_defcon_from_top_bar(frame), allow_card_fallback=False
+                    ):
+                        waits = 0
+                        time.sleep(0.35)
+                        continue
             if shadow.get("waiting_for_die"):
                 d_inf = shadow["waiting_for_die"]
                 _req(
@@ -1030,8 +1050,21 @@ def run_ussr_vs_steam_ai(
                 continue
             waits += 1
             if waits >= 12:
-                print(f"[vs_ai_ussr] USSR die wait timed out ({rtype}) -> committing neutral die=3", flush=True)
-                _req(f"{engine_url}/commit_die_roll", {"roller_die": 3, "opp_die": 3 if needs_two else 0})
+                fb_die = 3
+                if rtype == "TRAP_ESCAPE":
+                    # Never blind-guess Bear Trap escape! Check live active-effect icons to see if Bear Trap (#44)
+                    # is STILL active on Steam (die=6 = failed) or cleared (die=1 = escaped)!
+                    try:
+                        last_effect_sigs = _sync_active_effect_icons(
+                            hud_url, engine_url, perceptor, frame, effect_icon_cache, last_effect_sigs, shadow=shadow
+                        )
+                        sh_tr = _req(f"{engine_url}/summary")
+                        still_trapped = "BEAR_TRAP_ACTIVE" in {str(e).upper() for e in (sh_tr.get("active_effects") or [])}
+                        fb_die = 6 if still_trapped else 1
+                    except Exception:
+                        fb_die = 3
+                print(f"[vs_ai_ussr] USSR die wait timed out ({rtype}) -> committing die={fb_die}", flush=True)
+                _req(f"{engine_url}/commit_die_roll", {"roller_die": fb_die, "opp_die": 3 if needs_two else 0})
                 waits = 0
             else:
                 time.sleep(0.6)
@@ -1542,7 +1575,7 @@ def run_ussr_vs_steam_ai(
                     shadow.get("phase") != "HEADLINE"
                     and (
                         (waits >= 6 and "waitingforopponent" not in top_flat)
-                        or waits >= 10
+                        or (waits >= 24 and waits % 8 == 0)
                     )
                 )
                 or (ussr_headline_event_prompt and waits >= 2)
