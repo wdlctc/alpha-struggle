@@ -677,15 +677,16 @@ def _detect_modal_confirm_circle(frame: np.ndarray) -> tuple[tuple[float, float]
         # Only match USSR warm crimson/gold circle on the right edge (0.964, 0.420) — NEVER on narrow_x (~0.766)
         # which overlaps red China on a bare 16:9 map! Also verify:
         #   (a) bright gold checkmark/halo (`gold_frac >= 0.05`) — excludes flat crimson Play Mode menu bars (`0.008`)
-        #   (b) dark gap immediately to its left `[0.86..0.915, 0.37..0.47]` (`left_warm < 0.22`) — excludes both
-        #       right-aligned USSR Play Mode menu bars (`0.85`) and full-width Turn Round red banners (`1.00`)!
+        #   (b) non-menu gap immediately to its left `[0.86..0.915, 0.37..0.47]` (`lg_warm < 0.50`) — excludes both
+        #       right-aligned USSR Play Mode menu bars (`0.85`) and full-width Turn Round red banners (`1.00`)
+        #       while tolerating yellow/orange Taiwan (`~0.24`) on 16:10 macOS / 4:3 bare maps!
         ussr_hit = False
         if (not is_narrow) and warm_frac >= min_warm and (gold_frac >= 0.05 or white_frac >= 0.06):
             lg = frame[int(0.37 * h) : int(0.47 * h), int(0.86 * w) : int(0.915 * w)]
             if lg.size > 0:
                 lg_hsv = cv2.cvtColor(lg, cv2.COLOR_BGR2HSV)
                 lg_warm = float((((lg_hsv[:, :, 0] <= 26) | (lg_hsv[:, :, 0] >= 165)) & (lg_hsv[:, :, 1] >= 80) & (lg_hsv[:, :, 2] >= 75)).mean())
-                ussr_hit = lg_warm < 0.22
+                ussr_hit = lg_warm < 0.50
             else:
                 ussr_hit = True
         elif is_narrow and strong_backdrop_dimmed and warm_frac >= 0.25 and gold_frac >= 0.06:
