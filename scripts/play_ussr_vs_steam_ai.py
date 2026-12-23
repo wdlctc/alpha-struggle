@@ -2079,6 +2079,9 @@ def run_ussr_vs_steam_ai(
                 if last_cid == cid_s:
                     time.sleep(0.22)
                 nx, ny = countries[cid_s]
+                if burst > 0 and not (0.112 <= ny + cam_dy <= 0.758):
+                    # Let Playdek's preceding influence chip-flight animation finish before panning the map!
+                    time.sleep(0.55)
                 cam_dy, p_dir = _pan_map_for_country(hud_url, ny, cam_dy)
                 if p_dir is not None:
                     last_pan_dir = p_dir

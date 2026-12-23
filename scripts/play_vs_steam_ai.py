@@ -2524,13 +2524,16 @@ def _pan_map_for_country(hud_url: str, ny: float, cam_dy: float) -> tuple[float,
 
     Handles BOTH edge countries (Nordics ny<0.112, Argentina ny>0.758) AND drifted game cameras
     (e.g. Playdek auto-scrolling south to cam_dy=-0.08 so East Germany/Poland clip under top HUD!).
+    If Playdek ignores a drag because a prior influence chip-flight animation is still playing
+    (`detect_camera_dy` shows the camera did not budge), wait for the animation to finish and
+    actually retry the drag — NEVER pretend `cur_dy = fallback_dy` when the camera did not move!
     """
     if 0.112 <= ny + cam_dy <= 0.758:
         return cam_dy, None
     try:
         cur_dy = cam_dy
         pan_dir: str | None = None
-        for _drag_i in range(2):
+        for drag_i in range(4):
             ny_adj = ny + cur_dy
             if 0.112 <= ny_adj <= 0.758:
                 return cur_dy, pan_dir
@@ -2550,16 +2553,24 @@ def _pan_map_for_country(hud_url: str, ny: float, cam_dy: float) -> tuple[float,
                 _drag_norm(hud_url, 0.30, 0.66, 0.30, 0.28, label="Pan Map Up (South)", duration=0.35)
                 pan_dir = "up"
                 fallback_dy = -0.0828
-            time.sleep(0.40)
+            time.sleep(0.45)
             f_pan = _capture_raw(hud_url)
-            if f_pan is not None:
-                new_dy = detect_camera_dy(f_pan)
-                if 0.112 <= ny + new_dy <= 0.758:
-                    return new_dy, pan_dir
-                if abs(new_dy - cur_dy) >= 0.015:
-                    cur_dy = new_dy
-                    continue
-            cur_dy = fallback_dy
+            if f_pan is None:
+                cur_dy = fallback_dy
+                continue
+            new_dy = detect_camera_dy(f_pan)
+            if 0.112 <= ny + new_dy <= 0.758:
+                return new_dy, pan_dir
+            if abs(new_dy - cur_dy) >= 0.015:
+                cur_dy = new_dy
+                continue
+            # Camera did not budge (e.g. Playdek chip-flight animation was still locking drags) -> wait & retry!
+            print(
+                f"[vs_ai] Map pan drag #{drag_i + 1}/4 did not move camera (dy stayed {new_dy:+.3f}) -> waiting for animation & retrying",
+                flush=True,
+            )
+            cur_dy = new_dy
+            time.sleep(0.55)
         return cur_dy, pan_dir
     except Exception:
         return cam_dy, None
@@ -5304,6 +5315,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     # Avoid Unity/macOS coalescing rapid consecutive clicks on the SAME country into a single click!
                     time.sleep(0.22)
                 nx, ny = countries[cid]
+                if burst > 0 and not (0.112 <= ny + cam_dy <= 0.758):
+                    # Let Playdek's preceding influence chip-flight animation finish before panning the map!
+                    time.sleep(0.55)
                 cam_dy, p_dir = _pan_map_for_country(hud_url, ny, cam_dy)
                 if p_dir is not None:
                     last_pan_dir = p_dir

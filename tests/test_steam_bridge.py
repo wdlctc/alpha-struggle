@@ -4743,6 +4743,39 @@ def test_ussr_sync_us_triggered_war_event_injects_observed_die(monkeypatch):
     assert die_calls and die_calls[0] == (6, 0)
 
 
+def test_pan_map_for_country_retries_when_animation_locks_first_drag(monkeypatch):
+    """Exact mid-burst Argentina regression: if Playdek's prior influence chip-flight animation
+    locks camera dragging on drag #1 (detect_camera_dy stays +0.011), _pan_map_for_country MUST
+    wait and actually retry drag #2 instead of faking cur_dy = fallback_dy (-0.0828)!"""
+    import scripts.play_vs_steam_ai as pvs
+
+    dummy = np.zeros((1280, 2048, 3), dtype=np.uint8)
+    drags: list[tuple[float, float, float, float]] = []
+    dy_seq = iter([0.0113, -0.0828])
+
+    monkeypatch.setattr(
+        pvs,
+        "_drag_norm",
+        lambda _u, x0, y0, x1, y1, **_kw: drags.append((x0, y0, x1, y1)) or True,
+    )
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: dummy)
+    monkeypatch.setattr(pvs, "detect_camera_dy", lambda _f: next(dy_seq))
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    new_dy, pan_dir = pvs._pan_map_for_country("http://fake", ny=0.808, cam_dy=0.0113)
+    assert len(drags) == 2, f"Expected 2 real drags (retry after locked drag #1), got {len(drags)}"
+    assert pan_dir == "up"
+    assert abs(new_dy - (-0.0828)) < 1e-4
+
+    # And if ALL 4 drags are locked, return the REAL dy (+0.0113), NEVER a fake fallback_dy!
+    drags.clear()
+    monkeypatch.setattr(pvs, "detect_camera_dy", lambda _f: 0.0113)
+    stuck_dy, _ = pvs._pan_map_for_country("http://fake", ny=0.808, cam_dy=0.0113)
+    assert len(drags) == 4
+    assert abs(stuck_dy - 0.0113) < 1e-4
+
+
+
 
 
 
