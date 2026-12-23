@@ -1219,10 +1219,10 @@ class ShadowEngineBridge:
         side = "US" if ctx.decision_player == ts.Player.US else "USSR"
         turn_before = int(self.state.turn)
         act_name = ActionEncoder.get_action_name(self.state, int(flat_action_id))
-        # Snapshot uncommitted US ACTION_ROUND SelectCard so we can cleanly roll back & mark Space exhausted
+        # Snapshot uncommitted ACTION_ROUND SelectCard (US or USSR) so we can cleanly roll back & mark Space exhausted
         # if Steam's right-side action menu reveals Space Race is unavailable for the selected card!
         if (
-            ctx.decision_player == ts.Player.US
+            ctx.decision_player in (ts.Player.US, ts.Player.USSR)
             and ctx.decision_type == ts.DecisionType.SELECT_CARD
             and int(ctx.resolving_card) == 0
             and self.state.current_phase == ts.Phase.ACTION_ROUND
@@ -1261,27 +1261,29 @@ class ShadowEngineBridge:
         return rec
 
     def cancel_unavailable_space(self) -> dict[str, Any]:
-        """Roll back an uncommitted US ACTION_ROUND SelectCard when Steam's menu lacks Space Race,
-        mark US Space Race attempts exhausted for this turn, and let the policy re-pick a legal card."""
+        """Roll back an uncommitted US or USSR ACTION_ROUND SelectCard when Steam's menu lacks Space Race,
+        mark that side's Space Race attempts exhausted for this turn, and let the policy re-pick a legal card."""
         ts = _get_ts()
         snap = getattr(self, "_pre_select_card_snapshot", None)
         ctx = self.state.ctx()
+        actor = ctx.decision_player
         if (
             snap is None
-            or ctx.decision_player != ts.Player.US
+            or actor not in (ts.Player.US, ts.Player.USSR)
             or ctx.decision_type != ts.DecisionType.SELECT_PLAY_MODE
             or int(ctx.resolving_card) != 0
             or self.state.current_phase != ts.Phase.ACTION_ROUND
         ):
             return {"ok": False, "error": "cannot_cancel_select_card"}
+        actor_str = "US" if actor == ts.Player.US else "USSR"
         cancelled_cid = getattr(self, "_pre_select_card_id", None)
         self.state = ts.state_from_save_dict(snap)
-        self.state.set_space_turns_used(ts.Player.US, 2)
+        self.state.set_space_turns_used(actor, 2)
         sp_map = getattr(self, "_space_attempts_by_turn", None)
         if sp_map is None:
             sp_map = {}
             self._space_attempts_by_turn = sp_map
-        sp_map[(int(self.state.turn), "US")] = 2
+        sp_map[(int(self.state.turn), actor_str)] = 2
         self._pre_select_card_snapshot = None
         self._pre_select_card_id = None
         if self.history and "SelectCard" in str(self.history[-1].get("action_name", "")):
@@ -1290,6 +1292,7 @@ class ShadowEngineBridge:
         self._autosave()
         return {
             "ok": True,
+            "side": actor_str,
             "cancelled_card_id": cancelled_cid,
             "turn": int(self.state.turn),
             "ar": int(self.state.action_round),

@@ -4423,6 +4423,266 @@ def test_ussr_find_continue_banner_never_clicks_pass_or_return_it(monkeypatch):
     assert pvu._find_continue_banner_xy(object(), dummy) == [0.936, 0.727]
 
 
+def test_ussr_detect_revealed_headline_pair_resolving_us_card_in_dock(monkeypatch):
+    """Exact T1 Headline Olympic Games regression: Playdek places the currently resolving
+    US Headline (#20 Olympic Games) in the lower-right floating dock and USSR's waiting
+    Headline (#15 Nasser) at top-right. Must return (20, 15), NEVER inverted (15, 20)!"""
+    import scripts.play_ussr_vs_steam_ai as pvu
+
+    dummy = np.zeros((1280, 2048, 3), dtype=np.uint8)
+
+    def _fake_ocr(_p, _f, roi):
+        x0, y0, x1, y1 = roi
+        if y0 >= 0.90:
+            return [("Turn 1, Headline Phase", 0.95, [0.59, 0.96]), ("Nasser*&OlympicGames", 0.98, [0.60, 0.985])]
+        if x0 < 0.20 and y0 < 0.10:
+            return [("7", 0.88, [0.10, 0.05])]
+        if x0 >= 0.70 and y0 < 0.10:
+            return [("NASSER*", 0.99, [0.84, 0.05])]
+        return [("OLYMPIC", 0.99, [0.74, 0.71]), ("GAMES", 0.99, [0.74, 0.72])]
+
+    monkeypatch.setattr(pvu, "ocr_roi", _fake_ocr)
+    assert pvu._detect_revealed_headline_pair(object(), dummy, turn=1, known_ussr_cid=15) == (20, 15)
+    assert pvu._detect_revealed_headline_pair(object(), dummy, turn=1) == (20, 15)
+
+
+def test_ussr_read_latest_us_gamelog_rejects_garbled_headline_popup(monkeypatch):
+    """Exact T1 Headline Olympic Games regression: occluded Headline Game Log returning
+    garbage OCR like ['3', 'I3'] MUST be rejected (return []) instead of poisoning Headline."""
+    import scripts.play_ussr_vs_steam_ai as pvu
+
+    frame = np.full((1280, 2048, 3), (120, 120, 120), dtype=np.uint8)
+    monkeypatch.setattr(pvu, "_capture_raw", lambda _u: frame)
+    monkeypatch.setattr(pvu, "_req", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(pvu, "_drag_norm", lambda *_a, **_kw: True)
+    monkeypatch.setattr(pvu, "_ensure_gamelog_popups_closed", lambda *_a, **_kw: frame)
+    monkeypatch.setattr(pvu, "_find_opened_gamelog_popup_xspan", lambda _f, _tx: (0.50, 0.69))
+    monkeypatch.setattr(pvu, "_find_gamelog_popup_top_y", lambda *_a, **_kw: 0.72)
+    monkeypatch.setattr(pvu.time, "sleep", lambda _s: None)
+
+    def _fake_ocr(_p, _f, roi):
+        if roi[1] >= 0.90:
+            return [("Turn 1, Headline Phase", 0.95, [0.59, 0.96])]
+        return [("3", 0.85, [0.55, 0.78]), ("I3", 0.85, [0.58, 0.81])]
+
+    monkeypatch.setattr(pvu, "ocr_roi", _fake_ocr)
+    assert pvu._read_latest_us_gamelog("http://fake", object(), frame, turn=1, ar=0, retries=1) == []
+
+
+def test_ussr_sync_us_from_gamelog_refuses_random_fallback_when_unreadable(monkeypatch):
+    """_sync_us_from_gamelog_lines must return False when card title is unreadable and
+    allow_card_fallback=False, and must never pick a Scoring card when allow_card_fallback=True."""
+    import scripts.play_ussr_vs_steam_ai as pvu
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 1,
+            "ar": 0,
+            "phase": "HEADLINE",
+            "decision_player": "US",
+            "vp": 0,
+            "defcon": 5,
+            "us_hand": [1, 2, 3, 20, 23, 25, 27, 29],
+            "ussr_hand": [15, 8, 9, 10, 11, 13, 14, 17],
+            "preserve_existing": False,
+        }
+    )
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(
+                payload["side"], payload["card_id"], force_from_opp=bool(payload.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        if url.endswith("/commit_die_roll"):
+            return {"record": bridge.commit_die_roll(payload["roller_die"], payload.get("opp_die", 0))}
+        if url.endswith("/sync_board_countries"):
+            return {"ok": True}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    monkeypatch.setattr(pvu, "_commit_legal", lambda u, pred, lbl: _fake_commit(bridge, pred))
+
+    def _fake_commit(br, pred):
+        for a in br.legal_actions():
+            if pred(a):
+                return br.commit_action(a["flat_action_id"])
+        return None
+
+    sh0 = bridge.summary()
+    assert pvu._sync_us_from_gamelog_lines("http://fake", ["3", "I3"], sh0, allow_card_fallback=False) is False
+    assert bridge.summary()["phase"] == "HEADLINE"
+    assert bridge.summary()["decision_player"] == "US"
+
+    # Explicit fallback must avoid Scoring cards (#1, #2, #3)!
+    assert pvu._sync_us_from_gamelog_lines("http://fake", [], sh0, allow_card_fallback=True) is True
+    last_act = bridge.history[-1]["action_name"]
+    assert "#1 " not in last_act and "#2 " not in last_act and "#3 " not in last_act
+
+
+def test_ussr_sync_us_olympic_branch_before_die_and_warsaw_ops_isolation(monkeypatch):
+    """Verify two _sync_us_from_gamelog_lines invariants:
+    1) US Olympic Games CHOOSE_BRANCH commits Participate BEFORE waiting_for_die so observed dice are used.
+    2) US Place Influence parsing ignores USSR's Event: lines (e.g. Warsaw Pact Formed*)."""
+    import scripts.play_ussr_vs_steam_ai as pvu
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 2,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "vp": 0,
+            "defcon": 4,
+            "us_hand": [23, 25, 27, 29, 30, 31],
+            "ussr_hand": [20, 15, 14, 13, 11, 10],
+            "preserve_existing": False,
+        }
+    )
+    # USSR plays #20 Olympic Games as EVENT -> shadow transitions to US CHOOSE_BRANCH (Participate vs Boycott)
+    for a in bridge.legal_actions():
+        if a.get("target_card_id") == 20:
+            bridge.commit_action(a["flat_action_id"])
+            break
+    for a in bridge.legal_actions():
+        if a.get("semantic_button") == "play_mode_event":
+            bridge.commit_action(a["flat_action_id"])
+            break
+    assert bridge.summary()["decision_player"] == "US"
+    assert bridge.summary()["decision_type"] == "CHOOSE_BRANCH"
+
+    die_calls: list[tuple[int, int]] = []
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        if url.endswith("/commit_die_roll"):
+            die_calls.append((int(payload["roller_die"]), int(payload.get("opp_die", 0))))
+            return {"record": bridge.commit_die_roll(payload["roller_die"], payload.get("opp_die", 0))}
+        return {"ok": True}
+
+    def _fake_commit(_u, pred, _lbl):
+        for a in bridge.legal_actions():
+            if pred(a):
+                return bridge.commit_action(a["flat_action_id"])
+        return None
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    monkeypatch.setattr(pvu, "_commit_legal", _fake_commit)
+
+    ok = pvu._sync_us_from_gamelog_lines(
+        "http://fake",
+        ["OLYMPIC GAMES", "Result Summary", "USSR Wins!"],
+        bridge.summary(),
+        modal_card_id=20,
+        modal_mode="event",
+        modal_die=1,
+        modal_opp_die=6,
+    )
+    assert ok is True
+    # Since USSR sponsored Olympic Games, actor is USSR -> modal (US=1, USSR=6) is swapped to (roller=6, opp=1)
+    assert die_calls and die_calls[0] == (6, 1)
+
+    # Part 2: Warsaw Pact Formed* played by US for Ops (OPS_FIRST / EVENT_FIRST):
+    # USSR's `Event:` placement lines (`USSR +2 in Yugoslavia`) must NOT hijack US's `Place Influence` Ops!
+    bridge2 = _make_test_bridge()
+    bridge2.import_board_state(
+        {
+            "turn": 3,
+            "ar": 6,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": 0,
+            "defcon": 4,
+            "countries": {"7": [4, 0], "10": [3, 0], "18": [0, 1], "33": [1, 0]},
+            "us_hand": [16, 23, 25, 27, 29],
+            "ussr_hand": [15, 14, 13, 11, 10],
+            "preserve_existing": False,
+        }
+    )
+
+    def _fake_req2(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge2.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge2.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge2.ensure_card_in_hand(
+                payload["side"], payload["card_id"], force_from_opp=bool(payload.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge2.commit_action(payload["flat_action_id"])}
+        return {"ok": True}
+
+    def _fake_commit2(_u, pred, _lbl):
+        for a in bridge2.legal_actions():
+            if pred(a):
+                return bridge2.commit_action(a["flat_action_id"])
+        return None
+
+    monkeypatch.setattr(pvu, "_req", _fake_req2)
+    monkeypatch.setattr(pvu, "_commit_legal", _fake_commit2)
+    warsaw_lines = [
+        "Warsaw Pact Formed*",
+        "Place Influence",
+        "US +3 in India",
+        "Event: Warsaw Pact Formed*",
+        "USSR +2 in Yugoslavia",
+        "USSR +2 in Poland",
+    ]
+    assert pvu._sync_us_from_gamelog_lines("http://fake", warsaw_lines, bridge2.summary()) is True
+    us_acts = [h["action_name"] for h in bridge2.history if h.get("side") == "US"]
+    assert not any("Yugoslavia" in a or "Poland" in a for a in us_acts), f"USSR Event lines leaked into US Ops: {us_acts}"
+
+
+def test_shadow_cancel_unavailable_space_supports_ussr():
+    """ShadowEngineBridge.cancel_unavailable_space must roll back uncommitted USSR ACTION_ROUND SelectCard
+    and mark USSR Space Race attempts exhausted for the turn."""
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 2,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "vp": 0,
+            "defcon": 4,
+            "us_hand": [23, 25, 27, 29, 30, 31],
+            "ussr_hand": [22, 15, 14, 13, 11, 10],
+            "preserve_existing": False,
+        }
+    )
+    sel_act = next(a for a in bridge.legal_actions() if a.get("target_card_id") == 22)
+    bridge.commit_action(sel_act["flat_action_id"])
+    assert bridge.summary()["decision_player"] == "USSR"
+    assert bridge.summary()["decision_type"] == "SELECT_PLAY_MODE"
+
+    res = bridge.cancel_unavailable_space()
+    assert res["ok"] is True
+    assert res["side"] == "USSR"
+    assert res["cancelled_card_id"] == 22
+    assert bridge.summary()["decision_player"] == "USSR"
+    assert bridge.summary()["decision_type"] == "SELECT_CARD"
+
+    # Re-selecting #22 must NO LONGER offer Space Race this turn!
+    sel_act2 = next(a for a in bridge.legal_actions() if a.get("target_card_id") == 22)
+    bridge.commit_action(sel_act2["flat_action_id"])
+    sems = {a.get("semantic_button") for a in bridge.legal_actions()}
+    assert "play_mode_space" not in sems
+
+
+
 
 
 
