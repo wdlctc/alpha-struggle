@@ -1551,6 +1551,9 @@ def run_ussr_vs_steam_ai(
         cur_t = int(shadow["turn"])
         synced_ussr_t = int((shadow.get("synced_turns") or {}).get("USSR", 0))
         if synced_ussr_t < cur_t and shadow.get("decision_player") == "USSR" and shadow.get("phase") in ("SETUP", "HEADLINE"):
+            f_glc0 = _ensure_gamelog_popups_closed(hud_url, frame, reason="before_ussr_turn_hand_sync")
+            if f_glc0 is not None:
+                frame = f_glc0
             raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
             clean_cards = _dedup_cards(raw_cards)
             non_china = [c for c in clean_cards if int(c["card_id"]) != 6]
@@ -1600,6 +1603,10 @@ def run_ussr_vs_steam_ai(
                 time.sleep(0.55)
                 waits = 0
                 continue
+            if not is_opp_hand_pick:
+                f_glc_sc = _ensure_gamelog_popups_closed(hud_url, frame, reason="before_ussr_select_card")
+                if f_glc_sc is not None:
+                    frame = f_glc_sc
             scan_roi = [0.12, 0.50, 0.88, 0.72] if is_opp_hand_pick else [0.06, 0.77, 0.94, 0.95]
             raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, scan_roi)]
             clean_cards = _dedup_cards(raw_cards)
