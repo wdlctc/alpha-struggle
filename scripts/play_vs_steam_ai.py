@@ -3280,6 +3280,22 @@ def _align_live_board_in_place(
                 f"[vs_ai] {label} board alignment: updated {sync_res['changed_countries']} countries (pop={pop_cnt}, China={cc_live['china_card_holder']})",
                 flush=True,
             )
+        # Reconcile Space Race track from top HUD pips so shadow never drifts into false Space-4 Headline order
+        try:
+            from scripts.import_steam_state import read_space_and_milops
+
+            sp_live = read_space_and_milops(f_sync)
+            sp_patch: dict[str, int] = {}
+            for sk in ("us_space", "ussr_space"):
+                sv = sp_live.get(sk)
+                if sv is not None and 0 <= int(sv) <= 8 and int(shadow.get(sk, -1)) != int(sv):
+                    sp_patch[sk] = int(sv)
+            if sp_patch:
+                sp_res = _req(f"{engine_url}/sync_scalars", sp_patch)
+                if sp_res.get("changed"):
+                    print(f"[vs_ai] {label} Space track sync -> {sp_res['changed']}", flush=True)
+        except Exception:
+            pass
         new_sigs = _sync_active_effect_icons(
             hud_url, engine_url, perceptor, f_sync, effect_icon_cache, last_effect_sigs, shadow=shadow
         )

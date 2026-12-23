@@ -5173,6 +5173,65 @@ def test_ocr_crop_cached_deduplicates_identical_crops():
     assert calls["n"] == 1
 
 
+def test_classify_playdek_modal_view_hand_beats_scoring_result():
+    """Exact T6 Headline Lone Gunman (#62) regression: an Opponent's Hand reveal modal containing
+    'Asia Scoring' or battleground/non-battleground card text must classify as `view_hand`, NEVER `scoring_result`!"""
+    from alpha_struggle.steam_bridge.playdek_ui import classify_playdek_modal
+
+    lone_gunman_hand = [
+        "OPPONENT'S HAND",
+        "ASIA SCORING",
+        "Battleground",
+        "Non-Battleground",
+        "SPECIAL RELATIONSHIP",
+        "SALT NEGOTIATIONS",
+    ]
+    assert classify_playdek_modal(lone_gunman_hand) == "view_hand"
+
+
+def test_inspect_modal_scoring_result_strictly_matches_scoring_cards(monkeypatch):
+    """Exact T5 AR3 Central America Scoring (#37) regression: a scoring_result modal with 3-line
+    'CENTRAL / AMERICA / SCORING' must return card_id=37 (Central America Scoring), NEVER #74 (The Voice of America)!"""
+    import scripts.play_ussr_vs_steam_ai as pvu
+
+    dummy = np.zeros((900, 1600, 3), dtype=np.uint8)
+    boxes = [
+        ("SCORING REGION", 0.99, [0.50, 0.20]),
+        ("CENTRAL", 0.98, [0.35, 0.34]),
+        ("AMERICA", 0.98, [0.35, 0.37]),
+        ("SCORING", 0.98, [0.35, 0.40]),
+        ("Battleground", 0.97, [0.60, 0.36]),
+        ("Non-Battleground", 0.97, [0.60, 0.42]),
+        ("Total Points", 0.98, [0.60, 0.56]),
+    ]
+    monkeypatch.setattr(pvu, "ocr_roi", lambda _p, _f, _roi: boxes)
+    kind, _lines, cid, _cty, _d1, _d2 = pvu._inspect_modal(object(), dummy, turn=5, roller_side="US")
+    assert kind == "scoring_result"
+    assert cid == 37, f"Expected Central America Scoring (#37), got #{cid}"
+
+
+def test_read_space_and_milops_scales_for_16_9_1920x1080():
+    """At widescreen 16:9 (1920x1080), read_space_and_milops must scale around x=0.5 so blue US HUD
+    background at x=0.293..0.312 is not miscounted as extra US Space Race pips."""
+    from scripts.import_steam_state import read_space_and_milops
+
+    h, w = 1080, 1920
+    frame = np.full((h, w, 3), (80, 80, 80), dtype=np.uint8)
+    # Bright blue US top-bar background on the left of the 16:9 Space widget (x=0.28..0.31)
+    frame[int(0.05 * h) : int(0.075 * h), int(0.28 * w) : int(0.31 * w)] = (200, 90, 20)
+    # Draw exactly 2 USSR red pips and 4 US blue pips at 16:9 scaled positions (sx_hud = 1.6 / (16/9) = 0.9)
+    sx = 1.60 / (16.0 / 9.0)
+    for i in range(4):
+        cx = 0.5 + (0.293 + (i + 0.5) * 0.0170 - 0.5) * sx
+        x0, x1 = int((cx - 0.005 * sx) * w), int((cx + 0.005 * sx) * w)
+        frame[int(0.064 * h) : int(0.069 * h), x0:x1] = (210, 95, 25)  # US blue pip
+        if i < 2:
+            frame[int(0.053 * h) : int(0.058 * h), x0:x1] = (25, 35, 210)  # USSR red pip
+    res = read_space_and_milops(frame)
+    assert res["us_space"] == 4 and res["ussr_space"] == 2
+
+
+
 
 
 

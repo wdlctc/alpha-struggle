@@ -128,8 +128,37 @@ def _inspect_modal(
     excl = _era_excluded_card_ids(turn)
     cid: int | None = None
     country_id: int | None = None
-    for idx, ln in enumerate(lines):
+    if kind == "scoring_result":
+        # Strictly map scoring_result modals to the 7 canonical Scoring cards (NEVER fuzzy-match
+        # non-scoring cards like #74 The Voice of America from 3-line 'CENTRAL / AMERICA / SCORING'!).
+        flat_modal = re.sub(r"[^a-z]", "", " ".join(ln.lower() for ln in lines))
+        if "southeastasia" in flat_modal:
+            cid = 38
+        elif "centralamerica" in flat_modal:
+            cid = 37
+        elif "southamerica" in flat_modal:
+            cid = 81
+        elif "middleeast" in flat_modal:
+            cid = 3
+        elif "europe" in flat_modal:
+            cid = 2
+        elif "africa" in flat_modal:
+            cid = 79
+        elif "asia" in flat_modal:
+            cid = 1
         if cid is None:
+            non_scoring_excl = (set(range(1, 111)) - set(SCORING_CARD_IDS)) | excl
+            for idx, ln in enumerate(lines):
+                for span in (1, 2, 3):
+                    if idx + span <= len(lines):
+                        c_sc = _match_card_id(" ".join(lines[idx : idx + span]), excluded_ids=non_scoring_excl, min_score=0.74)
+                        if c_sc is not None:
+                            cid = c_sc
+                            break
+                if cid is not None:
+                    break
+    for idx, ln in enumerate(lines):
+        if cid is None and kind != "scoring_result":
             c_hit = _match_card_id(ln, excluded_ids=excl, min_score=0.78)
             if c_hit is not None:
                 cid = c_hit
@@ -137,6 +166,10 @@ def _inspect_modal(
                 c_hit2 = _match_card_id(f"{ln} {lines[idx+1]}", excluded_ids=excl, min_score=0.80)
                 if c_hit2 is not None:
                     cid = c_hit2
+                elif idx + 2 < len(lines):
+                    c_hit3 = _match_card_id(" ".join(lines[idx : idx + 3]), excluded_ids=excl, min_score=0.80)
+                    if c_hit3 is not None:
+                        cid = c_hit3
         if country_id is None:
             m_t = re.search(r"(?:target|coup|realignment|war|in)\s*[:\s]*([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)", ln, re.IGNORECASE)
             if m_t:
@@ -1123,6 +1156,14 @@ def run_ussr_vs_steam_ai(
         ):
             cur_t = int(shadow["turn"])
             known_ussr = pending_ussr_hl_cid if (pending_ussr_hl_cid is not None and pending_ussr_hl_turn == cur_t) else None
+            if known_ussr is None:
+                # Space-4 order: USSR already committed its Headline card to shadow before US selects theirs!
+                for rec_h in reversed(shadow.get("history", [])[-4:]):
+                    if int(rec_h.get("turn", 0)) == cur_t and rec_h.get("side") == "USSR":
+                        m_uh = re.search(r"SelectCard #(\d+)", str(rec_h.get("action_name", "")))
+                        if m_uh:
+                            known_ussr = int(m_uh.group(1))
+                            break
             obs_us_hl, obs_ussr_hl = _detect_revealed_headline_pair(
                 perceptor, frame, cur_t, known_ussr_cid=known_ussr
             )
@@ -1387,6 +1428,13 @@ def run_ussr_vs_steam_ai(
                 modal_kind, modal_lines, modal_cid, modal_country, modal_die, modal_opp_die = _inspect_modal(
                     perceptor, frame, int(shadow["turn"]), roller_side="US"
                 )
+                if modal_kind == "view_hand":
+                    mx, my = find_modal_confirm_xy(frame)
+                    print(f"[vs_ai_ussr] Dismissing US revealed-hand modal (view_hand) -> ({mx:.3f}, {my:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss View Hand Modal"})
+                    waits = 0
+                    time.sleep(0.75)
+                    continue
                 if modal_kind in (
                     "coup_result",
                     "realign_result",

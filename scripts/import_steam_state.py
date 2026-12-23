@@ -457,11 +457,20 @@ def read_space_and_milops(frame: np.ndarray) -> dict[str, int | None]:
     if bar_probe.size == 0 or float(bar_probe.mean()) < 40.0:
         return {"us_space": None, "ussr_space": None, "us_mil_ops": None, "ussr_mil_ops": None}
 
+    # Playdek scales the top HUD horizontally around x=0.5 for widescreen 16:9 (1600x900 / 1920x1080)
+    # relative to 16:10 (aspect=1.60), keeping 16:10 / 4:3 byte-identical (sx_hud = 1.0).
+    aspect_hud = float(w) / float(max(1, h))
+    sx_hud = (1.60 / aspect_hud) if aspect_hud > 1.62 else 1.0
+
+    def _hud_x(ref_x: float) -> float:
+        return 0.5 + (ref_x - 0.5) * sx_hud
+
     ussr_space = 0
     us_space = 0
     for i in range(8):
-        cx = 0.293 + (i + 0.5) * 0.0170
-        x0, x1 = int((cx - 0.005) * w), int((cx + 0.005) * w)
+        cx = _hud_x(0.293 + (i + 0.5) * 0.0170)
+        half_w = 0.005 * sx_hud
+        x0, x1 = int((cx - half_w) * w), int((cx + half_w) * w)
         p_r = frame[int(0.053 * h) : int(0.058 * h), x0:x1]
         if p_r.size > 0:
             br, gr, rr = float(p_r[:, :, 0].mean()), float(p_r[:, :, 1].mean()), float(p_r[:, :, 2].mean())
@@ -476,8 +485,8 @@ def read_space_and_milops(frame: np.ndarray) -> dict[str, int | None]:
     ussr_mil = 0
     us_mil = 0
     for i in range(5):
-        x0 = int((0.588 + i * 0.0245) * w)
-        x1 = int((0.588 + (i + 1) * 0.0245) * w)
+        x0 = int(_hud_x(0.588 + i * 0.0245) * w)
+        x1 = int(_hud_x(0.588 + (i + 1) * 0.0245) * w)
         p_mr = frame[int(0.051 * h) : int(0.059 * h), x0:x1]
         if p_mr.size > 0:
             br, gr, rr = float(p_mr[:, :, 0].mean()), float(p_mr[:, :, 1].mean()), float(p_mr[:, :, 2].mean())

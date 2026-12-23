@@ -843,6 +843,11 @@ def classify_playdek_modal(modal_lines: list[str]) -> str | None:
 
     if "defconchange" in flat or ("defcon" in joined and "warning" in joined):
         return "defcon_change"
+    # Check revealed-hand modals (Lone Gunman, CIA Created) BEFORE scoring_result so holding a Scoring card
+    # (e.g. Asia Scoring) or a card mentioning battleground/non-battleground inside Opponent's Hand NEVER
+    # hijacks a view_hand modal into a fake scoring_result!
+    if any(k in flat for k in ("opponentshand", "ussrhand", "ushand", "revealedhand", "soviethand", "americanhand")):
+        return "view_hand"
     if (
         "scoringregion" in flat
         or "totalpoints" in flat
