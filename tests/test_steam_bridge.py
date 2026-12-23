@@ -4383,6 +4383,31 @@ def test_ussr_inspect_modal_war_result_trusts_explicit_victory_defeat_text(monke
     assert kind2 == "war_result" and cid2 == 24 and country_id2 == 32 and die1_2 == 6
 
 
+def test_read_latest_us_gamelog_rejects_inprogress_bodyless_ar_tab(monkeypatch):
+    """Exact T3 AR4 Socialist Governments regression: an in-progress body-less US AR tab
+    (['SocialistGovernments'] before US AI finishes its 3 Ops) MUST return [] so USSR does not
+    fire its 'Remove 3 Influence' clicks onto 'Waiting for opponent to decide'."""
+    import scripts.play_ussr_vs_steam_ai as pvu
+
+    frame = np.full((1280, 2048, 3), (120, 120, 120), dtype=np.uint8)
+    monkeypatch.setattr(pvu, "_capture_raw", lambda _u: frame)
+    monkeypatch.setattr(pvu, "_req", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(pvu, "_drag_norm", lambda *_a, **_kw: True)
+    monkeypatch.setattr(pvu, "_ensure_gamelog_popups_closed", lambda *_a, **_kw: frame)
+    monkeypatch.setattr(pvu, "_find_opened_gamelog_popup_xspan", lambda _f, _tx: (0.73, 0.92))
+    monkeypatch.setattr(pvu, "_find_gamelog_popup_top_y", lambda *_a, **_kw: 0.72)
+    monkeypatch.setattr(pvu.time, "sleep", lambda _s: None)
+
+    def _fake_ocr(_p, _f, roi):
+        if roi[1] >= 0.90:
+            return [("Turn 3, US AR4", 0.95, [0.82, 0.96]), ("SocialistGovernments", 0.95, [0.82, 0.985])]
+        return [("SocialistGovernments", 0.95, [0.82, 0.78])]
+
+    monkeypatch.setattr(pvu, "ocr_roi", _fake_ocr)
+    assert pvu._read_latest_us_gamelog("http://fake", object(), frame, turn=3, ar=4, retries=1) == []
+
+
+
 
 
 

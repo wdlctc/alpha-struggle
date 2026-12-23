@@ -80,6 +80,7 @@ from scripts.play_vs_steam_ai import (
     _parse_trap_escape_outcome,
     _pick_legal,
     _req,
+    _resolve_unexpected_map_prompt,
     _restore_map_pan,
     _right_menu_ocr_ready,
     _safe_gamelog_header_click_x,
@@ -293,6 +294,39 @@ def _read_latest_us_gamelog(
         _ensure_gamelog_popups_closed(hud_url, f_pop2 if f_pop2 is not None else f_pop, reason="after_us_gamelog_read")
         merged = _merge_scrolled_gamelog_pages(pages) if len(pages) > 1 else (pages[0] if pages else [])
         if merged:
+            # Playdek creates an in-progress body-less US AR tab (e.g. ['SocialistGovernments'] or ['KoreanWar*'])
+            # BEFORE US AI finishes placing its Ops / rolling its War die! Returning it early causes shadow to replay
+            # US's entire AR and fire USSR's event clicks while Steam is still on 'Waiting for opponent to decide'!
+            if ar > 0:
+                body_joined = re.sub(r"[^a-z0-9:\+\-]", "", " ".join(merged).lower())
+                has_ar_body = any(
+                    k in body_joined
+                    for k in (
+                        "placeinfluence",
+                        "coup",
+                        "realign",
+                        "space",
+                        "event:",
+                        "us+",
+                        "us-",
+                        "ussr+",
+                        "ussr-",
+                        "discard",
+                        "trap",
+                        "success",
+                        "fail",
+                        "defeat",
+                        "victory",
+                        "scoring",
+                        "gains",
+                        "loses",
+                        "defcon",
+                        "milops",
+                        "militaryops",
+                    )
+                )
+                if not has_ar_body:
+                    return []
             print(f"[vs_ai_ussr] Read US Game Log (T{turn} AR{ar}): {merged}", flush=True)
             return merged
     return []
@@ -1385,6 +1419,18 @@ def run_ussr_vs_steam_ai(
                         waits = 0
                         time.sleep(0.9)
                         continue
+            # Self-heal: if an unclicked Playdek map-influence prompt (e.g. `Remove 3 Influence` from Socialist Governments)
+            # is blocking US's AR from finishing while shadow already advanced, resolve it on Steam & re-align the board!
+            if not has_modal_confirm_circle(frame) and is_map_influence_prompt(top_txt) and waits >= 2:
+                print(
+                    f"[vs_ai_ussr] Self-healing blocking map prompt during US AR ({top_txt[:50]!r})...",
+                    flush=True,
+                )
+                if _resolve_unexpected_map_prompt(hud_url, perceptor, countries, top_txt, initial_frame=frame):
+                    last_aligned_turn_ar = None
+                    waits = 0
+                    time.sleep(0.75)
+                    continue
             print(f"[vs_ai_ussr] Waiting for Steam US AR to finish before USSR SELECT_CARD ({top_txt[:50]!r})...", flush=True)
             waits += 1
             time.sleep(0.75)
@@ -1738,6 +1784,16 @@ def run_ussr_vs_steam_ai(
 
         # 8C. COUNTRY (`POINT_NODE`)
         if intent == "country" and prop.get("target_country_id") is not None:
+            # NEVER click map countries while Steam still says 'Waiting for opponent to decide' (e.g. US AI still
+            # animating its 3 Ops of Socialist Governments before Playdek hands 'Remove 3 Influence' to USSR!).
+            if ("waitingforopponent" in top_flat or "waitingforplayer" in top_flat) and waits < 12:
+                print(
+                    f"[vs_ai_ussr] Waiting for Steam map prompt before clicking #{prop['target_country_id']} ({top_txt[:45]!r})...",
+                    flush=True,
+                )
+                waits += 1
+                time.sleep(0.55)
+                continue
             # Handle Playdek 2-button `Choose Effect / OPTIONS` dialogs for cards that `ts_engine` models directly
             # as `POINT_NODE` clicks (most notably South African Unrest #53: "Gain 2 Influence in South Africa"
             # vs "Add Influence Adjacent to South Africa") BEFORE trying to click map coordinates underneath!
