@@ -1080,6 +1080,33 @@ def _sync_ussr_from_gamelog_lines(
         country_ops.append(modal_country_id)
     else:
         ops_lines = lines
+        cur_rcid_ops = int(summary.get("resolving_card_id") or 0)
+        if summary.get("phase") == "HEADLINE" and cur_rcid_ops > 0:
+            # A Playdek Headline Game Log contains BOTH US and USSR Headline events in one popup.
+            # Slice strictly the `Event: <resolving_card>` section so US's Headline lines (e.g. East European Unrest)
+            # never leak into USSR's Headline event replay (e.g. Socialist Governments)!
+            rc_name = str(CARDS_BY_ID.get(cur_rcid_ops, {}).get("name", ""))
+            rc_flat = re.sub(r"[^a-z0-9]", "", rc_name.lower())
+            ev_start = next(
+                (
+                    i
+                    for i, ln in enumerate(lines)
+                    if rc_flat
+                    and rc_flat[:10] in re.sub(r"[^a-z0-9]", "", ln.lower())
+                    and "event:" in re.sub(r"[^a-z0-9:]", "", ln.lower())
+                ),
+                None,
+            )
+            if ev_start is not None:
+                ev_end = next(
+                    (
+                        j
+                        for j in range(ev_start + 1, len(lines))
+                        if re.sub(r"[^a-z0-9:]", "", lines[j].lower()).startswith("event:")
+                    ),
+                    len(lines),
+                )
+                ops_lines = lines[ev_start + 1 : ev_end]
         if mode == "influence":
             pi_idx = next(
                 (
@@ -1230,7 +1257,11 @@ def _sync_ussr_from_gamelog_lines(
             summary = _req(f"{engine_url}/summary")
         except Exception:
             pass
-    return summary["decision_player"] != "USSR" or summary.get("is_terminal", False)
+    return (
+        summary["decision_player"] != "USSR"
+        or (phase == "HEADLINE" and summary.get("phase") != "HEADLINE")
+        or summary.get("is_terminal", False)
+    )
 
 
 def _finish_current_ussr_card_substeps(engine_url: str, max_steps: int = 16) -> int:
@@ -3557,10 +3588,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     # Trap escape (Quagmire / Bear Trap) is purely binary (1-4 escaped, 5-6 still trapped):
                     # check Playdek's explicit result banner text FIRST so a false pip count or bare map digit
                     # can NEVER leave stale QUAGMIRE_ACTIVE!
-                    trap_lines = [t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.18, 0.24, 0.88, 0.66])]
+                    trap_lines = [t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.14, 0.12, 0.88, 0.68])]
                     trap_pip_raw = count_playdek_die_pips(frame)
                     if trap_pip_raw is None:
-                        trap_pip_raw = count_playdek_die_pips(frame, roi=(0.18, 0.24, 0.88, 0.66))
+                        trap_pip_raw = count_playdek_die_pips(frame, roi=(0.14, 0.12, 0.88, 0.68))
                     trap_pip = _parse_trap_escape_outcome(trap_lines, trap_pip_raw)
                     if trap_pip is not None:
                         rec_tr = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(trap_pip), "opp_die": 0})["record"]
@@ -4894,8 +4925,21 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
 
             # If Steam already moved past the die modal without showing it (e.g. fast auto-resolved event)
             if waits >= 3:
+                d1_fb = 3
                 d2_fb = 3 if needs_two else 0
-                rec = _req(f"{engine_url}/commit_die_roll", {"roller_die": 3, "opp_die": d2_fb})["record"]
+                if rtype == "TRAP_ESCAPE":
+                    # Ground-truth Quagmire (#42) check via live active-effect icon tray:
+                    # if Quagmire icon is STILL present, US failed the escape roll (commit 6); if gone, escaped (3)!
+                    try:
+                        _sync_active_effect_icons(
+                            hud_url, engine_url, perceptor, frame, effect_icon_cache, [], shadow=shadow
+                        )
+                        sh_tr = _req(f"{engine_url}/summary")
+                        if "QUAGMIRE_ACTIVE" in {str(e).upper() for e in (sh_tr.get("active_effects") or [])}:
+                            d1_fb = 6
+                    except Exception:
+                        pass
+                rec = _req(f"{engine_url}/commit_die_roll", {"roller_die": d1_fb, "opp_die": d2_fb})["record"]
                 print(f"[vs_ai] Die modal not shown after {waits} waits -> auto-committed fallback die ({rec['action_name']})", flush=True)
                 waits = 0
                 continue

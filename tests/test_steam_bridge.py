@@ -4800,6 +4800,79 @@ def test_pan_map_for_country_retries_when_animation_locks_first_drag(monkeypatch
     assert abs(stuck_dy - 0.0113) < 1e-4
 
 
+def test_us_headline_gamelog_slices_only_ussr_event_section(monkeypatch):
+    """Exact T3 Headline regression: when Headline Game Log contains BOTH US's East European Unrest
+    and USSR's Socialist Governments, _sync_ussr_from_gamelog_lines must slice strictly the
+    'Event: Socialist Governments' block and apply its exact Western Europe removals."""
+    import scripts.play_vs_steam_ai as pvs
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 3,
+            "ar": 0,
+            "phase": "HEADLINE",
+            "decision_player": "US",
+            "vp": -7,
+            "defcon": 3,
+            "countries": {
+                "1": [3, 0],   # UK
+                "8": [2, 2],   # France
+                "10": [3, 0],  # Italy
+                "14": [0, 3],  # East Germany
+                "15": [0, 3],  # Poland
+                "19": [0, 1],  # Romania
+            },
+            "us_hand": [29, 26, 2, 3, 8, 9, 24, 10],
+            "ussr_hand": [7, 22, 21, 1, 14, 4, 16, 15],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"1": [3, 0], "8": [2, 2], "10": [3, 0], "14": [0, 3], "15": [0, 3], "19": [0, 1]})
+    # US headlines #29 East European Unrest, USSR headlines #7 Socialist Governments -> US resolves #29 first
+    for cid in (29, 7):
+        act = next(a for a in bridge.legal_actions() if a.get("target_card_id") == cid)
+        bridge.commit_action(act["flat_action_id"])
+    while bridge.summary()["decision_player"] == "US" and int(bridge.summary()["resolving_card_id"]) == 29:
+        bridge.commit_action(bridge.legal_actions()[0]["flat_action_id"])
+    assert bridge.summary()["phase"] == "HEADLINE"
+    assert bridge.summary()["decision_player"] == "USSR"
+    assert int(bridge.summary()["resolving_card_id"]) == 7
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        return {"ok": True}
+
+    def _fake_commit(_u, pred, _lbl):
+        for a in bridge.legal_actions():
+            if pred(a):
+                return bridge.commit_action(a["flat_action_id"])
+        return None
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    monkeypatch.setattr(pvs, "_commit_legal", _fake_commit)
+
+    hl_lines = [
+        "Turn 3, Headline Phase",
+        "Event: East European Unrest",
+        "USSR -1 in Poland [0][2]",
+        "USSR -1 in East Germany [0][2]",
+        "USSR -1 in Romania [0][0]",
+        "Event: Socialist Governments",
+        "US -2 in France [0][2]",
+        "US -1 in Italy [2][0]",
+    ]
+    assert pvs._sync_ussr_from_gamelog_lines("http://fake", hl_lines, bridge.summary()) is True
+    ussr_acts = [h["action_name"] for h in bridge.history if h.get("side") == "USSR" and "PointNode" in h["action_name"]]
+    assert ussr_acts == ["PointNode #8 (France)", "PointNode #8 (France)", "PointNode #10 (Italy)"]
+
+
+
 def test_finish_us_substeps_avoids_battleground_at_defcon2(monkeypatch):
     """Exact T7 AR7 Che (#107) regression: when finishing an unobserved US COUP substep at DEFCON=2,
     `_finish_current_us_card_substeps` must pick a non-battleground country (e.g. Cameroon #56) instead of

@@ -574,6 +574,30 @@ def sync_fresh_setup_to_shadow(
         with Path(prof_p).open("r", encoding="utf-8") as f:
             countries_xy = json.load(f).get("countries", {})
 
+    # In Online 2-player self-play (US vs human/bot USSR), Steam shows 'Waiting for Player to decide...'
+    # until USSR finishes placing its 6 Eastern Europe Setup points. Wait cleanly until US's 'Place 7 Influence'
+    # prompt appears (clicking any Continue banner along the way) before reading USSR's 6 placements!
+    wait_setup_polls = 0
+    while frame is not None:
+        top_s = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.22, 0.05, 0.78, 0.14]))
+        if "waiting" not in top_s and ("place" in top_s or "headline" in top_s):
+            break
+        if "waiting" not in top_s and wait_setup_polls == 0:
+            break
+        # Click bottom-right Continue banner if USSR just finished Setup
+        bot_s = ocr_roi(perceptor, frame, [0.80, 0.67, 0.99, 0.78])
+        cont_hit = next((cxy for t, _, cxy in bot_s if "continue" in t.lower()), None)
+        if cont_hit is not None:
+            log_fn(f"[menu:sync] Clicking Setup Continue banner {cont_hit}")
+            _click_norm(hud_url, float(cont_hit[0]), float(cont_hit[1]), "Setup Continue")
+            time.sleep(0.8)
+        else:
+            if wait_setup_polls % 5 == 0:
+                log_fn(f"[menu:sync] Waiting for USSR opponent to finish Setup ({top_s[:55]!r})...")
+            time.sleep(1.0)
+        wait_setup_polls += 1
+        frame = _capture_raw(hud_url)
+
     placements = (
         read_ussr_setup_from_frame(perceptor, frame, countries_xy)
         if (frame is not None and countries_xy)
