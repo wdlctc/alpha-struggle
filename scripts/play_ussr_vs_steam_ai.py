@@ -989,6 +989,7 @@ def run_ussr_vs_steam_ai(
             shadow.get("phase") == "HEADLINE"
             and shadow.get("decision_player") == "US"
             and shadow.get("decision_type") == "SELECT_CARD"
+            and int(shadow.get("resolving_card_id") or 0) == 0
             and "selectacardtoheadline" in top_flat
             and not has_modal_confirm_circle(frame)
             and pending_ussr_hl_turn != int(shadow["turn"])
@@ -1093,6 +1094,7 @@ def run_ussr_vs_steam_ai(
             shadow.get("phase") == "HEADLINE"
             and shadow.get("decision_player") == "US"
             and shadow.get("decision_type") == "SELECT_CARD"
+            and int(shadow.get("resolving_card_id") or 0) == 0
             and "selectacardtoheadline" not in top_flat
         ):
             cur_t = int(shadow["turn"])
@@ -1103,17 +1105,25 @@ def run_ussr_vs_steam_ai(
             use_ussr_hl = known_ussr if known_ussr is not None else obs_ussr_hl
             if obs_us_hl is not None and use_ussr_hl is not None and int(obs_us_hl) != int(use_ussr_hl):
                 _req(f"{engine_url}/ensure_card_in_hand", {"side": "US", "card_id": int(obs_us_hl), "force_from_opp": True})
-                _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": int(use_ussr_hl)})
                 rec_us_hl = _commit_legal(
                     engine_url,
                     lambda a, tc=int(obs_us_hl): a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
                     f"US Revealed Headline #{obs_us_hl}",
                 )
-                rec_su_hl = _commit_legal(
-                    engine_url,
-                    lambda a, tc=int(use_ussr_hl): a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
-                    f"USSR Revealed Headline #{use_ussr_hl}",
-                )
+                rec_su_hl = None
+                sh_mid = _req(f"{engine_url}/summary")
+                if (
+                    sh_mid.get("phase") == "HEADLINE"
+                    and sh_mid.get("decision_player") == "USSR"
+                    and sh_mid.get("decision_type") == "SELECT_CARD"
+                    and int(sh_mid.get("resolving_card_id") or 0) == 0
+                ):
+                    _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": int(use_ussr_hl)})
+                    rec_su_hl = _commit_legal(
+                        engine_url,
+                        lambda a, tc=int(use_ussr_hl): a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
+                        f"USSR Revealed Headline #{use_ussr_hl}",
+                    )
                 if rec_us_hl is not None or rec_su_hl is not None:
                     print(
                         f"[vs_ai_ussr] Synced T{cur_t} Revealed Headlines: US=#{obs_us_hl} vs USSR=#{use_ussr_hl}",
@@ -1487,6 +1497,7 @@ def run_ussr_vs_steam_ai(
             shadow.get("phase") == "HEADLINE"
             and shadow.get("decision_player") == "USSR"
             and shadow.get("decision_type") == "SELECT_CARD"
+            and int(shadow.get("resolving_card_id") or 0) == 0
             and pending_ussr_hl_cid is not None
             and pending_ussr_hl_turn == int(shadow["turn"])
         ):
