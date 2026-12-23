@@ -99,14 +99,18 @@ def _match_card_id(text: str, excluded_ids: set[int] | None = None, min_score: f
 
 
 def _find_continue_banner_xy(perceptor: ScreenPerceptor, frame: np.ndarray) -> list[float] | None:
-    """Detect Playdek's bottom-right colored 'Continue' banner button and return its `[nx, ny]`."""
+    """Detect Playdek's bottom-right colored 'Continue' banner button and return its `[nx, ny]`.
+
+    NEVER blindly click colored bottom-right buttons whose text is NOT 'Continue' (e.g. Junta/SALT 'Pass',
+    Grain Sales 'Return It', Blockade 'Do Not Discard', or 'End Realignment')!
+    """
     if not _has_colored_continue_btn(frame):
         return None
     items = ocr_roi(perceptor, frame, [0.80, 0.67, 0.99, 0.78])
     for t, _, cxy in items:
         if "continue" in t.lower():
             return [round(float(cxy[0]), 4), round(float(cxy[1]), 4)]
-    return [0.9425, 0.7272]
+    return None
 
 
 def _inspect_modal(

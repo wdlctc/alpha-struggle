@@ -4407,6 +4407,23 @@ def test_read_latest_us_gamelog_rejects_inprogress_bodyless_ar_tab(monkeypatch):
     assert pvu._read_latest_us_gamelog("http://fake", object(), frame, turn=3, ar=4, retries=1) == []
 
 
+def test_ussr_find_continue_banner_never_clicks_pass_or_return_it(monkeypatch):
+    """Exact T4 Headline Junta regression: _find_continue_banner_xy must return None on colored 'Pass',
+    'Return It', or 'Do Not Discard' buttons — ONLY clicking when OCR explicitly reads 'Continue'."""
+    import scripts.play_ussr_vs_steam_ai as pvu
+
+    dummy = np.zeros((1280, 2048, 3), dtype=np.uint8)
+    monkeypatch.setattr(pvu, "_has_colored_continue_btn", lambda _f: True)
+
+    for non_cont in ("Pass", "Return It", "Do Not Discard", "End Realignment"):
+        monkeypatch.setattr(pvu, "ocr_roi", lambda _p, _f, _roi, lbl=non_cont: [(lbl, 0.99, [0.936, 0.727])])
+        assert pvu._find_continue_banner_xy(object(), dummy) is None
+
+    monkeypatch.setattr(pvu, "ocr_roi", lambda _p, _f, _roi: [("Continue", 0.99, [0.936, 0.727])])
+    assert pvu._find_continue_banner_xy(object(), dummy) == [0.936, 0.727]
+
+
+
 
 
 
