@@ -584,21 +584,31 @@ def _sync_us_from_gamelog_lines(
                 "US SelectCard NonScoring Fallback",
             ) or _commit_legal(engine_url, lambda a: a.get("ui_intent") == "select_card", "US SelectCard Fallback")
 
-    # 3. Determine Play Mode / Op Mode
-    mode = modal_mode
-    if mode is None:
-        if "spacerace" in flat or ("space" in low and "attempt" in low):
-            mode = "space"
-        elif "coup" in flat:
-            mode = "coup"
+    # 3. Determine Play Mode / Op Mode (handle UN Intervention #32 paired-card Event BEFORE bare Ops!)
+    un_paired_mode: str | None = None
+    if cid == 32 and "eventunintervention" in flat:
+        mode = "event"
+        if "coup" in flat:
+            un_paired_mode = "coup"
         elif "realign" in flat:
-            mode = "realign"
-        elif "placeinfluence" in flat or "us+" in flat:
-            mode = "influence"
-        elif "event:" in low or "isnowinplay" in flat:
-            mode = "event"
+            un_paired_mode = "realign"
         else:
-            mode = "influence"
+            un_paired_mode = "influence"
+    else:
+        mode = modal_mode
+        if mode is None:
+            if "spacerace" in flat or ("space" in low and "attempt" in low):
+                mode = "space"
+            elif "coup" in flat:
+                mode = "coup"
+            elif "realign" in flat:
+                mode = "realign"
+            elif "placeinfluence" in flat or "us+" in flat:
+                mode = "influence"
+            elif "event:" in low or "isnowinplay" in flat:
+                mode = "event"
+            else:
+                mode = "influence"
 
     summary = _req(f"{engine_url}/summary")
     # Grain Sales to Soviets (#67): when Playdek's modal shows US playing card #67 itself (not a stolen USSR card)
@@ -637,6 +647,53 @@ def _sync_us_from_gamelog_lines(
             )
         if hit is None:
             _commit_legal(engine_url, lambda a: True, f"US ModeFallback({mode})")
+
+    # UN Intervention (#32) Event: extract & commit US's paired opponent-event card (e.g. 'USplaysDe-Stalinization*')
+    # and then commit the paired card's OpMode (influence / coup / realign) so shadow removes the real paired card
+    # and applies all of its Ops (e.g. 3 Ops in Cuba instead of UN Intervention's 1 Op)!
+    if un_paired_mode is not None:
+        summary = _req(f"{engine_url}/summary")
+        if summary.get("decision_player") == "US" and summary.get("decision_type") == "SELECT_CARD":
+            paired_cid: int | None = None
+            for p_idx, p_ln in enumerate(lines):
+                p_low = p_ln.lower()
+                if "plays" in p_low:
+                    after_plays = re.sub(r"^.*?plays\s*", "", p_ln, flags=re.IGNORECASE).strip()
+                    cand_texts = [after_plays]
+                    if p_idx + 1 < len(lines):
+                        cand_texts.append(f"{after_plays} {lines[p_idx + 1]}".strip())
+                    for ct in cand_texts:
+                        pm = _match_card_id(ct, excluded_ids=excl | {32}, min_score=0.72)
+                        if pm is not None:
+                            paired_cid = pm
+                            break
+                    if paired_cid is not None:
+                        break
+            if paired_cid is not None:
+                _req(
+                    f"{engine_url}/ensure_card_in_hand",
+                    {"side": "US", "card_id": int(paired_cid), "force_from_opp": True},
+                )
+                _commit_legal(
+                    engine_url,
+                    lambda a, tc=int(paired_cid): a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
+                    f"US UN PairedCard #{paired_cid}",
+                )
+            else:
+                _commit_legal(engine_url, lambda a: a.get("ui_intent") == "select_card", "US UN PairedCard Fallback")
+        summary = _req(f"{engine_url}/summary")
+        if summary.get("decision_player") == "US" and summary.get("decision_type") in ("SELECT_PLAY_MODE", "SELECT_OP_MODE"):
+            mode = un_paired_mode
+            op_map = {
+                "influence": ("op_mode_influence", "play_mode_ops_influence"),
+                "coup": ("op_mode_coup", "play_mode_ops_coup"),
+                "realign": ("op_mode_realign", "play_mode_ops_realign"),
+            }
+            _commit_legal(
+                engine_url,
+                lambda a, ws=op_map.get(mode, ("op_mode_influence",)): a.get("semantic_button") in ws,
+                f"US UN PairedMode={mode}",
+            )
 
     # 4. Extract target countries from modal / Game Log
     # When US played an opponent-event card for Influence (`OPS_FIRST` / `EVENT_FIRST`, e.g. Warsaw Pact Formed*),
@@ -923,6 +980,54 @@ def run_ussr_vs_steam_ai(
             time.sleep(0.8)
             waits = 0
             continue
+
+        # 4B. Missile Envy (#49) 'Select Card to Give': ts_engine auto-exchanges USSR's unique highest-Op card
+        #     without a USSR SELECT_CARD step, whereas Playdek STILL requires USSR to manually click that glowing
+        #     card and confirm! Handle the forced single-choice Steam click directly without touching shadow.
+        if (
+            ("selectcardtogive" in top_flat or "cardtogive" in top_flat)
+            and not (
+                shadow.get("decision_player") == "USSR"
+                and shadow.get("decision_type") == "SELECT_CARD"
+                and int(shadow.get("resolving_card_id") or 0) == 49
+            )
+        ):
+            raw_me = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
+            clean_me = [
+                c
+                for c in _dedup_cards(raw_me)
+                if int(c["card_id"]) != 6 and int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)) > 0
+            ]
+            if clean_me:
+                clean_me.sort(key=lambda c: int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)), reverse=True)
+                pick_me = clean_me[0]
+                cx, cy = float(pick_me["click_norm"][0]), min(float(pick_me["click_norm"][1]), 0.888)
+                print(
+                    f"[vs_ai_ussr] Missile Envy 'Select Card to Give' (auto-exchanged in shadow) -> clicking #{pick_me['card_id']} ({pick_me['name']}) ({cx:.3f},{cy:.3f})",
+                    flush=True,
+                )
+                _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": f"Missile Envy Give #{pick_me['card_id']}"})
+                time.sleep(0.55)
+                f_me = _capture_raw(hud_url)
+                if f_me is not None:
+                    me_right = ocr_roi(perceptor, f_me, [0.72, 0.25, 0.99, 0.65])
+                    me_btn = next(
+                        (
+                            (t, cxy)
+                            for t, _, cxy in me_right
+                            if any(k in t.lower() for k in ("give", "select", "confirm", "exchange", "trade"))
+                        ),
+                        None,
+                    )
+                    if me_btn is not None:
+                        print(f"[vs_ai_ussr] Confirming Missile Envy Give -> '{me_btn[0]}' {me_btn[1]}", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": float(me_btn[1][0]), "ny": float(me_btn[1][1]), "label": f"Confirm {me_btn[0]}"})
+                    elif has_modal_confirm_circle(f_me):
+                        mx, my = find_modal_confirm_xy(f_me)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Confirm Missile Envy Give"})
+                time.sleep(0.85)
+                waits = 0
+                continue
 
         # 5. Setup US AI Sync: USSR finished Setup -> shadow waits for US Setup (7 WE + 2 Extra)
         if shadow.get("phase") == "SETUP" and shadow.get("decision_player") == "US":
@@ -1468,6 +1573,26 @@ def run_ussr_vs_steam_ai(
                     waits = 0
                     time.sleep(0.75)
                     continue
+                # Guard: during simultaneous HEADLINE, NEVER attribute USSR's OWN `pending_ussr_hl_cid`
+                # (e.g. T2 Europe Scoring #2 cancelled/resolved against US Defectors #103!) to US as US's Headline!
+                if (
+                    shadow.get("phase") == "HEADLINE"
+                    and shadow.get("decision_player") == "US"
+                    and shadow.get("decision_type") == "SELECT_CARD"
+                    and pending_ussr_hl_cid is not None
+                    and pending_ussr_hl_turn == int(shadow["turn"])
+                    and modal_cid is not None
+                    and int(modal_cid) == int(pending_ussr_hl_cid)
+                ):
+                    mx, my = find_modal_confirm_xy(frame)
+                    print(
+                        f"[vs_ai_ussr] Ignoring own USSR Headline #{modal_cid} modal during US Headline wait -> dismissing ({mx:.3f}, {my:.3f})",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss Own Headline #{modal_cid}"})
+                    waits = 0
+                    time.sleep(0.85)
+                    continue
                 if modal_kind in (
                     "coup_result",
                     "realign_result",
@@ -1546,6 +1671,8 @@ def run_ussr_vs_steam_ai(
                 )
                 and "waitingforopponent" not in top_flat
                 and "selectacardtoheadline" not in top_flat
+                and "selectcardtogive" not in top_flat
+                and "cardtogive" not in top_flat
                 and any(
                     k in top_flat
                     for k in ("remove", "place", "select", "discard", "add", "choose", "coup", "realign")

@@ -5231,6 +5231,68 @@ def test_read_space_and_milops_scales_for_16_9_1920x1080():
     assert res["us_space"] == 4 and res["ussr_space"] == 2
 
 
+def test_sync_us_un_intervention_paired_card_commits_all_3_ops(monkeypatch):
+    """Exact Match-1 T3 AR5 cross-log diff regression: US plays UN Intervention (#32) Event paired with
+    De-Stalinization* (#33) for 3 Ops Influence in Cuba. `_sync_us_from_gamelog_lines` must choose EVENT
+    for #32, commit paired card #33, and apply all 3 Ops in Cuba (removing #33 from US hand)!"""
+    import scripts.play_ussr_vs_steam_ai as pvu
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 3,
+            "ar": 5,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": 3,
+            "defcon": 2,
+            "us_hand": [32, 33, 28, 103],
+            "ussr_hand": [27, 8, 9],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"71": [0, 0], "70": [1, 2], "14": [0, 3], "7": [4, 0]})
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(
+                payload["side"], payload["card_id"], force_from_opp=bool(payload.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        return {"ok": True}
+
+    def _fake_commit(_u, pred, _lbl):
+        for a in bridge.legal_actions():
+            if pred(a):
+                return bridge.commit_action(a["flat_action_id"])
+        return None
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    monkeypatch.setattr(pvu, "_commit_legal", _fake_commit)
+
+    lines = [
+        "UNIntervention",
+        "Event:UNIntervention",
+        "USplaysDe-Stalinization*",
+        "PlaceInfluence",
+        "(3Ops):",
+        "US+3inCuba[3][0]",
+    ]
+    ok = pvu._sync_us_from_gamelog_lines("http://mock", lines, bridge.summary())
+    assert ok is True
+    sh = bridge.summary()
+    assert sh["decision_player"] == "USSR"
+    assert sh["ar"] == 6
+    assert 33 not in bridge.get_hand_ids("US"), "Paired De-Stalinization (#33) should have been played!"
+    assert sh["countries"].get("71") == [3, 0], f"Expected Cuba=[3, 0], got {sh['countries'].get('71')}"
+
+
+
 
 
 
