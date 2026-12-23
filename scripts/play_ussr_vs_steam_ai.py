@@ -80,7 +80,6 @@ from scripts.play_vs_steam_ai import (
     _parse_trap_escape_outcome,
     _pick_legal,
     _req,
-    _resolve_unexpected_map_prompt,
     _restore_map_pan,
     _right_menu_ocr_ready,
     _safe_gamelog_header_click_x,
@@ -1419,18 +1418,6 @@ def run_ussr_vs_steam_ai(
                         waits = 0
                         time.sleep(0.9)
                         continue
-            # Self-heal: if an unclicked Playdek map-influence prompt (e.g. `Remove 3 Influence` from Socialist Governments)
-            # is blocking US's AR from finishing while shadow already advanced, resolve it on Steam & re-align the board!
-            if not has_modal_confirm_circle(frame) and is_map_influence_prompt(top_txt) and waits >= 2:
-                print(
-                    f"[vs_ai_ussr] Self-healing blocking map prompt during US AR ({top_txt[:50]!r})...",
-                    flush=True,
-                )
-                if _resolve_unexpected_map_prompt(hud_url, perceptor, countries, top_txt, initial_frame=frame):
-                    last_aligned_turn_ar = None
-                    waits = 0
-                    time.sleep(0.75)
-                    continue
             print(f"[vs_ai_ussr] Waiting for Steam US AR to finish before USSR SELECT_CARD ({top_txt[:50]!r})...", flush=True)
             waits += 1
             time.sleep(0.75)
