@@ -4682,6 +4682,68 @@ def test_shadow_cancel_unavailable_space_supports_ussr():
     assert "play_mode_space" not in sems
 
 
+def test_ussr_sync_us_triggered_war_event_injects_observed_die(monkeypatch):
+    """Exact T1 AR4 Arab-Israeli War regression: when US AI plays a USSR War card (#13) as
+    EVENT_FIRST and Playdek shows war_result with die=6, _sync_us_from_gamelog_lines must
+    immediately inject roller_die=6 even though waiting_for_die.actor == 'USSR'."""
+    import scripts.play_ussr_vs_steam_ai as pvu
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 1,
+            "ar": 4,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": -5,
+            "defcon": 3,
+            "countries": {"23": [1, 0], "29": [0, 2], "21": [0, 0], "22": [0, 1]},
+            "us_hand": [13, 23, 25, 27, 29],
+            "ussr_hand": [15, 14, 11, 10, 8],
+            "preserve_existing": False,
+        }
+    )
+    die_calls: list[tuple[int, int]] = []
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(
+                payload["side"], payload["card_id"], force_from_opp=bool(payload.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        if url.endswith("/commit_die_roll"):
+            die_calls.append((int(payload["roller_die"]), int(payload.get("opp_die", 0))))
+            return {"record": bridge.commit_die_roll(payload["roller_die"], payload.get("opp_die", 0))}
+        return {"ok": True}
+
+    def _fake_commit(_u, pred, _lbl):
+        for a in bridge.legal_actions():
+            if pred(a):
+                return bridge.commit_action(a["flat_action_id"])
+        return None
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    monkeypatch.setattr(pvu, "_commit_legal", _fake_commit)
+
+    ok = pvu._sync_us_from_gamelog_lines(
+        "http://fake",
+        ["ARAB-ISRAELI WAR", "Result Summary", "Israel", "VICTORY!"],
+        bridge.summary(),
+        modal_card_id=13,
+        modal_mode="event",
+        modal_country_id=23,
+        modal_die=6,
+    )
+    assert ok is True
+    assert die_calls and die_calls[0] == (6, 0)
+
+
+
 
 
 

@@ -657,15 +657,15 @@ def _sync_us_from_gamelog_lines(
                 f"US DEFCON={target_d}",
             )
 
-    # 6. Commit die roll if waiting (including 2-dice Olympic Games / Summit where USSR was the sponsor
-    # and US just chose Participate on the observed result modal!)
+    # 6. Commit die roll if waiting (including 2-dice Olympic Games / Summit or USSR War events
+    # triggered by US AI on an observed result modal where waiting_for_die.actor == "USSR"!)
     summary = _req(f"{engine_url}/summary")
     die_info = summary.get("waiting_for_die")
     if die_info and (
         die_info.get("actor") == "US"
         or (
             modal_die is not None
-            and str(die_info.get("roll_type", "")).upper() in ("OLYMPIC_GAMES", "SUMMIT")
+            and str(die_info.get("roll_type", "")).upper() in ("OLYMPIC_GAMES", "SUMMIT", "WAR_EVENT")
         )
     ):
         d1 = modal_die
