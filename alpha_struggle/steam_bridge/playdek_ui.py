@@ -159,8 +159,11 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
             interp_t = cv2.INTER_AREA if scale_t < 1.0 else cv2.INTER_CUBIC
             rs_t = cv2.resize(t_crop, None, fx=scale_t, fy=scale_t, interpolation=interp_t)
             pad_t = cv2.copyMakeBorder(rs_t, 12, 12, 16, 16, cv2.BORDER_REPLICATE)
-            ocr_fn = perceptor._get_ocr()
-            t_res, _ = ocr_fn(pad_t)
+            if hasattr(perceptor, "ocr_crop_cached"):
+                t_res = perceptor.ocr_crop_cached(pad_t, tag="turn48")
+            else:
+                ocr_fn = perceptor._get_ocr()
+                t_res, _ = ocr_fn(pad_t)
             if t_res:
                 for item in t_res:
                     t_norm = (
@@ -203,8 +206,11 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
             interp_v = cv2.INTER_AREA if scale_v < 1.0 else cv2.INTER_CUBIC
             rs_v = cv2.resize(vp_d_crop, None, fx=scale_v, fy=scale_v, interpolation=interp_v)
             pad_v = cv2.copyMakeBorder(rs_v, 12, 12, 16, 16, cv2.BORDER_REPLICATE)
-            ocr_fn_v = perceptor._get_ocr()
-            v_res, _ = ocr_fn_v(pad_v)
+            if hasattr(perceptor, "ocr_crop_cached"):
+                v_res = perceptor.ocr_crop_cached(pad_v, tag="vp48")
+            else:
+                ocr_fn_v = perceptor._get_ocr()
+                v_res, _ = ocr_fn_v(pad_v)
             if v_res:
                 best_vp: tuple[float, int] | None = None
                 for item in v_res:
@@ -263,7 +269,11 @@ def detect_camera_dy(frame: np.ndarray, reference_eu_flag_y: float | None = None
     k_len = max(6, int(round(12 * h / 768.0)))
     kernel = np.ones(k_len, dtype=np.float32) / float(k_len)
     sm = np.convolve(sat_row, kernel, mode="same")
-    if float(sm.max()) < 0.30:
+    sm_max = float(sm.max())
+    # During DEFCON<=3 'Select Coup Country', Playdek dims the locked Europe banner so its smoothed
+    # saturation drops to ~0.20..0.28 while surrounding ocean flanks stay near ~0.004 (50:1 SNR).
+    # Allow dimmed peaks down to 0.16 when flanks are ultra-clean (<0.08), otherwise require >= 0.30.
+    if sm_max < 0.16:
         return 0.0
     # A solid Turn Banner / Modal / Coup-restriction overlay overlapping the lower portion of the strip
     # (y=0.345..0.370) drives sat_row >> 0.45 all the way to the bottom edge — never confuse it with
@@ -274,7 +284,7 @@ def detect_camera_dy(frame: np.ndarray, reference_eu_flag_y: float | None = None
     peak_idx = int(np.argmax(sm))
     # Verify the peak is a thin isolated horizontal ribbon (contiguous width <= 0.065*h) rather than a
     # tall banner/modal overlay, and drops back to low-saturation ocean on at least one adjacent flank.
-    peak_thr = max(0.28, float(sm[peak_idx]) * 0.55)
+    peak_thr = max(0.14 if sm_max < 0.30 else 0.28, sm_max * 0.55)
     lo = peak_idx
     while lo > 0 and sm[lo - 1] >= peak_thr:
         lo -= 1
@@ -289,7 +299,7 @@ def detect_camera_dy(frame: np.ndarray, reference_eu_flag_y: float | None = None
         flank_vals.append(float(sm[peak_idx - flank_off]))
     if peak_idx + flank_off < len(sm):
         flank_vals.append(float(sm[peak_idx + flank_off]))
-    if flank_vals and min(flank_vals) > 0.25:
+    if flank_vals and min(flank_vals) > (0.08 if sm_max < 0.30 else 0.25):
         return 0.0
     best_y = (y0_px + peak_idx) / float(h)
     dy = best_y - reference_eu_flag_y

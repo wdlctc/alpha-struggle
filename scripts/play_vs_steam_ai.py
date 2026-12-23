@@ -2649,19 +2649,19 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> bool:
             prev_dy = cur_dy
             # Proportional step with tiny 0.006 floor (prevents oscillation); escalate only if deadzone ate prev drag
             if boost_mag and prev_mag is not None:
-                mag = min(0.22, max(0.10, prev_mag * 2.2))
+                mag = min(0.28, max(0.16, prev_mag * 3.0))
             else:
                 mag = max(0.006, min(0.060, (abs(cur_dy) / sens_est) * 0.85))
             prev_mag = mag
             if cur_dy > 0:
-                # Currently panned down (+dy, Nordics visible) -> drag UP to decrease dy back to 0
-                y0 = 0.56
-                y1 = max(0.28, y0 - mag)
+                # Currently panned down (+dy, Nordics visible) -> drag UP in Mid-Atlantic ocean (x=0.34)
+                y0 = 0.58
+                y1 = max(0.24, y0 - mag)
             else:
-                # Currently panned up (-dy, South visible) -> drag DOWN to increase dy back to 0
+                # Currently panned up (-dy, South visible) -> drag DOWN in Mid-Atlantic ocean (x=0.34)
                 y0 = 0.34
-                y1 = min(0.62, y0 + mag)
-            _drag_norm(hud_url, 0.30, y0, 0.30, y1, label=f"Restore Map Center #{attempt+1}", duration=0.38)
+                y1 = min(0.64, y0 + mag)
+            _drag_norm(hud_url, 0.34, y0, 0.34, y1, label=f"Restore Map Center #{attempt+1}", duration=0.38)
             time.sleep(0.36)
         f_end = _capture_raw(hud_url)
         if f_end is not None:

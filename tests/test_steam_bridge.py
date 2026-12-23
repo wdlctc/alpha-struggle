@@ -5099,6 +5099,81 @@ def test_sync_us_from_gamelog_finishes_leftover_blockade_select_card(monkeypatch
     assert bridge.summary()["ar"] == 3
 
 
+def test_detect_camera_dy_handles_dimmed_defcon3_europe_banner():
+    """Exact T3 AR1 Online regression: during DEFCON<=3 'Select Coup Country', Playdek dims the locked
+    Europe banner so smoothed saturation drops to ~0.23 while ocean flanks stay ~0.004.
+    `detect_camera_dy` must still recover the exact Nordics offset (+0.104) instead of returning 0.0!"""
+    from alpha_struggle.steam_bridge.playdek_ui import detect_camera_dy
+
+    # 16:9 1600x900 pale ocean background (low saturation ~20, gray ~140)
+    frame = np.full((900, 1600, 3), (150, 145, 130), dtype=np.uint8)
+    # Dimmed Europe ribbon at y=0.324 (dy = 0.324 - 0.220 = +0.104), 5px tall -> smoothed peak ~0.23..0.28
+    y_px = int(round(0.324 * 900))
+    frame[y_px - 2 : y_px + 3, int(0.316 * 1600) : int(0.365 * 1600)] = (145, 85, 65)  # dimmed blue-purple BGR (S~140, V~145)
+    dy = detect_camera_dy(frame)
+    assert abs(dy - 0.104) < 0.012, f"Expected ~+0.104 on dimmed DEFCON-3 Europe banner, got {dy}"
+
+    # Tall saturated modal/overlay (not an isolated thin ribbon) must still return 0.0!
+    modal = np.full((900, 1600, 3), (145, 85, 65), dtype=np.uint8)
+    assert detect_camera_dy(modal) == 0.0
+
+
+def test_classify_playdek_screen_shuttle_diplomacy_and_forfeit_with_summit_in_hand():
+    """Exact T4 AR2 & T5 AR2 Online regressions:
+    (1) Shuttle Diplomacy preview mentioning 'Final Scoring' with OCR typo 'Onponent' must stay `in_game`.
+    (2) 'GAME RESULTS: ... vanquishes ... You have Forfeited the Game!' with 'SUMMIT' in bottom hand tray
+        must ALWAYS classify as `game_over` (never masked by `is_card_preview` matching 'summit')!"""
+    from alpha_struggle.steam_bridge.playdek_menu import classify_playdek_screen
+
+    shuttle_lines = [
+        "AR2:US",
+        "33:23",
+        "WaitingforOnponenttodecide.",
+        "MIDWAR",
+        "SHUTTLE",
+        "DIPLOMACY",
+        "Play in front of US player. During the next Scoring of the Middle East or Asia (which may not be Final Scoring), subtract one Battleground.",
+    ]
+    assert classify_playdek_screen(shuttle_lines) == "in_game"
+
+    forfeit_with_summit_lines = [
+        "AR2:US",
+        "27:25",
+        "00:00",
+        "GAME",
+        "RESULTS:",
+        "american bot",
+        "through honor and courage, vanquishes the forces of",
+        "sovietunion_robot",
+        "You have Forfeited the Game!",
+        "PLAYER HAND",
+        "THE CHINA CARD",
+        "SUMMIT",
+        "BEAR TRAP*",
+    ]
+    assert classify_playdek_screen(forfeit_with_summit_lines) == "game_over"
+
+
+def test_ocr_crop_cached_deduplicates_identical_crops():
+    """`ScreenPerceptor.ocr_crop_cached` must run the underlying OCR callable only once per unique crop."""
+    from alpha_struggle.steam_bridge.perception import ScreenPerceptor
+
+    calls = {"n": 0}
+
+    def _fake_ocr(_img, use_cls=False):
+        calls["n"] += 1
+        return [([[0, 0], [10, 0], [10, 10], [0, 10]], "07", 0.99)], None
+
+    p = ScreenPerceptor()
+    p._ocr = _fake_ocr
+    crop = np.full((60, 80, 3), (30, 40, 180), dtype=np.uint8)
+    r1 = p.ocr_crop_cached(crop, tag="vp48")
+    r2 = p.ocr_crop_cached(crop.copy(), tag="vp48")
+    assert r1 == r2 and len(r1) == 1
+    assert calls["n"] == 1
+
+
+
 
 
 

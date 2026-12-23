@@ -134,19 +134,36 @@ def classify_playdek_screen(lines: list[str]) -> str:
             "nextproject",
             "gamelog",
             "waitingforopponent",
+            "waitingfor",
             "place7influence",
             "place7lnfluence",
+            "place6influence",
             "playyouraction",
         )
-    )
+    ) or bool(re.search(r"ar[1-7](?:ussr|us)", flat))
     is_card_preview = (
         any(k in flat for k in ("earlywar", "midwar", "latewar"))
-        and any(k in flat for k in ("influence", "opponentevent", "event", "coup", "spacerace"))
+        and any(
+            k in flat
+            for k in (
+                "influence",
+                "opponentevent",
+                "event",
+                "coup",
+                "spacerace",
+                "playinfront",
+                "battleground",
+                "discardthiscard",
+                "scoring",
+                "maynotbeheld",
+            )
+        )
     ) or any(
         k in flat
         for k in (
             "removefromplayifused",
             "subtract1fromthedieroll",
+            "shuttlediplomacy",
             "koreanwar",
             "arabisraeliwar",
             "indopakistaniwar",
@@ -172,12 +189,21 @@ def classify_playdek_screen(lines: list[str]) -> str:
                 "20victorypoints",
                 "europecontrol",
                 "gameover",
-                "finalscoring",
                 "victory",
                 "defeat",
             )
-        ):
+        ) or ("finalscoring" in flat and ("clickonaregion" in flat or "endofturn" in flat)):
             return "game_over"
+    # Unambiguous Playdek end-of-game modal ("GAME RESULTS:", "You have Forfeited the Game!",
+    # "...vanquishes the forces of...", "The game was ended by...") MUST ALWAYS classify as game_over
+    # even if cards like SUMMIT or Korean War remain visible in the bottom hand tray behind the dialog!
+    if "waitingforopponent" not in flat and (
+        ("gameresults" in flat and any(k in flat for k in ("vanquishes", "forfeited", "thegamewasendedby", "victory", "winner", "wins")))
+        or "youhaveforfeitedthegame" in flat
+        or "thegamewasendedby" in flat
+    ):
+        return "game_over"
+
     # Even if top bar remains visible behind an end-of-game banner (or Turn 10 Final Scoring summary modal),
     # require explicit terminal banner text without card preview or active waiting prompt.
     if (
