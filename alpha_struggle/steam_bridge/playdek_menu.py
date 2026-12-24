@@ -744,7 +744,8 @@ def accept_online_invite(
                 log_fn(f"[menu:online] Game Over -> clicking {hit}")
                 _click(hud_url, hit[0], hit[1], "Dismiss Online Game Over")
             else:
-                _click(hud_url, 0.50, 0.85, "Dismiss Online Game Over Fallback")
+                # Playdek's 'GAME RESULTS:' modal uses an icon-only checkmark circle on the right edge (0.878, 0.424)
+                _click(hud_url, 0.878, 0.424, "Dismiss Online Game Over Checkmark")
             time.sleep(1.5)
             continue
 
