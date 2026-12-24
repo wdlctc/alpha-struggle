@@ -5484,6 +5484,53 @@ def test_event_confirm_card_matches_missile_envy_give_and_exchange():
         assert hit is not None and hit[0] == lbl
 
 
+def test_accept_online_invite_switches_from_completed_and_clicks_accept(monkeypatch):
+    """accept_online_invite must switch COMPLETED GAME LIST -> Active GAME LIST, click the invite
+    row from the target opponent, click ACCEPT, and return True once in_game Setup is reached."""
+    from alpha_struggle.steam_bridge import playdek_menu as pm
+
+    dummy = np.zeros((1280, 2048, 3), dtype=np.uint8)
+    clicks: list[tuple[float, float, str]] = []
+    stages = iter(["completed", "invite_row", "accept_popup", "in_game"])
+    cur = {"stage": "completed"}
+
+    def _fake_capture(_u):
+        cur["stage"] = next(stages, "in_game")
+        return dummy
+
+    def _fake_click(_u, nx, ny, lbl):
+        clicks.append((nx, ny, lbl))
+        return {"ok": True}
+
+    def _fake_ocr(_p, _f, roi):
+        st = cur["stage"]
+        if roi[1] <= 0.02 and roi[3] <= 0.10:
+            return [("COMPLETED GAME LIST", 0.99, [0.70, 0.03])] if st == "completed" else [("GAME LIST", 0.99, [0.70, 0.03])]
+        if st == "completed":
+            return [("american bot", 0.99, [0.20, 0.22]), ("Rating: 1677", 0.99, [0.20, 0.26]), ("CREATE GAME", 0.99, [0.18, 0.78]), ("COMPLETED GAME LIST", 0.99, [0.70, 0.03])]
+        if st == "invite_row":
+            return [("american bot", 0.99, [0.20, 0.22]), ("Rating: 1677", 0.99, [0.20, 0.26]), ("CREATE GAME", 0.99, [0.18, 0.78]), ("GAME LIST", 0.99, [0.70, 0.03]), ("(#3447999) - INVITED", 0.99, [0.60, 0.14]), ("sovietunion_robot", 0.99, [0.78, 0.22])]
+        if st == "accept_popup":
+            return [("american bot", 0.99, [0.20, 0.22]), ("Rating: 1677", 0.99, [0.20, 0.26]), ("CREATE GAME", 0.99, [0.18, 0.78]), ("sovietunion_robot", 0.99, [0.55, 0.42]), ("ACCEPT", 0.99, [0.58, 0.56]), ("DECLINE", 0.99, [0.42, 0.56])]
+        return [("PLAYER HAND", 0.99, [0.12, 0.80]), ("Setup", 0.99, [0.50, 0.06]), ("Waiting for Player to decide...", 0.99, [0.50, 0.09])]
+
+    class _FakePerc:
+        def detect_hand_cards(self, _f, _roi):
+            return [object()] * 8
+
+    monkeypatch.setattr(pm, "_capture_raw", _fake_capture)
+    monkeypatch.setattr(pm, "_click", _fake_click)
+    monkeypatch.setattr(pm, "ocr_roi", _fake_ocr)
+    monkeypatch.setattr(pm.time, "sleep", lambda _s: None)
+
+    assert pm.accept_online_invite("http://fake", _FakePerc(), opponent="sovietunion_robot", wait_timeout_s=10.0) is True
+    labels = [c[2] for c in clicks]
+    assert "Switch To Active Game List" in labels
+    assert "Open Online Invite/Game Row" in labels
+    assert any("Accept Invite" in l for l in labels)
+
+
+
 def test_cambridge_five_scoring_parser_and_hidden_hand_sync(monkeypatch):
     """Offline Game 2 T3 AR4 regression: US plays #104 The Cambridge Five revealing MideastScoring."""
     from scripts import play_ussr_vs_steam_ai as pvu

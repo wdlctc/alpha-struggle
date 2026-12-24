@@ -316,6 +316,7 @@ def _sync_before_play(
     engine_url: str,
     allow_launch: bool = True,
     side: str = "US",
+    opponent: str | None = None,
 ) -> None:
     side_u = str(side or "US").upper()
     _dismiss_ts_crash_dialog_macos()
@@ -349,13 +350,34 @@ def _sync_before_play(
         return
 
     from alpha_struggle.steam_bridge.perception import ScreenPerceptor
-    from alpha_struggle.steam_bridge.playdek_menu import restart_fresh_game, sync_fresh_setup_to_shadow
+    from alpha_struggle.steam_bridge.playdek_menu import (
+        join_online_invite_and_sync,
+        restart_fresh_game,
+        sync_fresh_setup_to_shadow,
+    )
 
     perceptor = ScreenPerceptor()
     if mode == "new":
         print(f"[launch] Mode=new (side={side_u}) -> creating fresh Offline game & syncing Setup...", flush=True)
         res = restart_fresh_game(hud_url, engine_url, perceptor, side=side_u)
         print(f"[launch] Fresh game ready: phase={res.get('phase') if isinstance(res, dict) else res}", flush=True)
+    elif mode == "online_accept":
+        print(
+            f"[launch] Mode=online_accept (side={side_u}, opponent={opponent or 'any'}) -> waiting to accept Online invite & sync Setup...",
+            flush=True,
+        )
+        res = join_online_invite_and_sync(
+            hud_url,
+            engine_url,
+            perceptor,
+            side=side_u,
+            opponent=opponent,
+        )
+        print(
+            f"[launch] Online invite accepted & Setup synced: phase={res.get('phase')}, "
+            f"player={res.get('decision_player')}, remaining={res.get('remaining_steps')}",
+            flush=True,
+        )
     elif mode == "setup":
         print(f"[launch] Mode=setup (side={side_u}) -> syncing Setup from current Steam Setup screen...", flush=True)
         res = sync_fresh_setup_to_shadow(hud_url, engine_url, perceptor, side=side_u)
@@ -419,12 +441,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--mode",
-        choices=("auto", "startup", "setup", "resume", "attach", "new"),
+        choices=("auto", "startup", "setup", "resume", "attach", "new", "online_accept"),
         default="auto",
         help="auto: smart default (auto-launches Steam TS if closed; keeps open games; creates new game from menu); "
         "startup: explicit cold-start from closed Steam app (AppID 406290) -> Main Menu -> play; "
         "setup: sync current Steam Setup screen; resume: import open mid-game (Offline/Online); "
-        "attach: directly resume existing shadow state; new: force-exit current game & create new Offline game.",
+        "attach: directly resume existing shadow state; new: force-exit current game & create new Offline game; "
+        "online_accept: wait in Online GAME LIST, accept incoming invite, and sync Setup.",
+    )
+    p.add_argument(
+        "--opponent",
+        type=str,
+        default=None,
+        help="Optional opponent username filter for --mode online_accept (e.g. sovietunion_robot).",
     )
     p.add_argument(
         "--side",
@@ -508,7 +537,11 @@ def main(argv: list[str] | None = None) -> int:
         game_idx = 1
         force_startup_next = False
         while game_idx <= target_games:
-            cur_mode = "startup" if force_startup_next else (args.mode if game_idx == 1 else "new")
+            cur_mode = (
+                "startup"
+                if force_startup_next
+                else (args.mode if (game_idx == 1 or args.mode == "online_accept") else "new")
+            )
             force_startup_next = False
             if target_games > 1 or crash_recoveries > 0:
                 print(f"\n[launch] ========== Game {game_idx}/{target_games} (mode={cur_mode}) ==========", flush=True)
@@ -520,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
                     engine_url,
                     allow_launch=not args.no_launch_game,
                     side=args.side.upper(),
+                    opponent=args.opponent,
                 )
             except Exception as sync_exc:
                 if not args.no_launch_game and crash_recoveries < max(0, int(args.max_crash_recoveries)):

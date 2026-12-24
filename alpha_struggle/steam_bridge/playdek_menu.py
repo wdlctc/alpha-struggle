@@ -615,7 +615,7 @@ def sync_fresh_setup_to_shadow(
         cont_hit = next((cxy for t, _, cxy in bot_s if "continue" in t.lower()), None)
         if cont_hit is not None:
             log_fn(f"[menu:sync] Clicking Setup Continue banner {cont_hit}")
-            _click_norm(hud_url, float(cont_hit[0]), float(cont_hit[1]), "Setup Continue")
+            _click(hud_url, float(cont_hit[0]), float(cont_hit[1]), "Setup Continue")
             time.sleep(0.8)
         else:
             if wait_setup_polls % 5 == 0:
@@ -684,4 +684,183 @@ def restart_fresh_game(
         ok_create = create_new_offline_game(hud_url, perc, wait_for_us_setup=True, log_fn=log_fn, side=side)
     if not ok_create:
         raise RuntimeError("Failed to create and enter new Offline game")
+    return sync_fresh_setup_to_shadow(hud_url, engine_url, perc, seed=seed, log_fn=log_fn, side=side)
+
+
+def accept_online_invite(
+    hud_url: str,
+    perceptor: ScreenPerceptor | None = None,
+    opponent: str | None = None,
+    wait_timeout_s: float = 600.0,
+    log_fn: Any = print,
+) -> bool:
+    """Wait in Playdek's Online Lobby (`GAME LIST`), accept an incoming game invite (optionally
+    filtered by `opponent`, e.g. `'sovietunion_robot'`), and enter the live Online Setup screen.
+
+    Handles starting from `main_menu`, `game_over`, `online_menu` (`COMPLETED GAME LIST` or
+    `GAME LIST`), or already `in_game`.
+    """
+    perc = perceptor or ScreenPerceptor()
+    opp_flat = re.sub(r"[^a-z0-9]", "", opponent.lower()) if opponent else ""
+    deadline = time.time() + float(wait_timeout_s)
+    empty_polls = 0
+    step = 0
+
+    while time.time() < deadline:
+        step += 1
+        frame = _capture_raw(hud_url)
+        if frame is None:
+            time.sleep(1.0)
+            continue
+
+        items = ocr_roi(perc, frame, [0.02, 0.01, 0.99, 0.99])
+        lines = [t for t, _, _ in items]
+        scr = classify_playdek_screen(lines)
+        joined_low = " ".join(t.lower() for t in lines)
+        flat_all = re.sub(r"[^a-z0-9]", "", joined_low)
+
+        if scr == "in_game":
+            top_items = ocr_roi(perc, frame, [0.22, 0.05, 0.78, 0.14])
+            top_txt = " ".join(t.lower() for t, _, _ in top_items)
+            cards = perc.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])
+            log_fn(f"[menu:online] Entered Online game! top={top_txt!r}, visible_cards={len(cards)}")
+            if len(cards) >= 7 or any(k in top_txt for k in ("setup", "place", "waiting", "headline")):
+                time.sleep(0.8)
+                return True
+            time.sleep(1.0)
+            continue
+
+        if scr == "main_menu":
+            hit = _find_text_xy(items, ("play online", "online"))
+            if hit:
+                log_fn(f"[menu:online] Main Menu -> clicking PLAY ONLINE {hit}")
+                _click(hud_url, hit[0], hit[1], "Play Online")
+            time.sleep(1.5)
+            continue
+
+        if scr == "game_over":
+            hit = _find_text_xy(items, ("done", "exit", "continue", "ok", "main menu", "back"))
+            if hit:
+                log_fn(f"[menu:online] Game Over -> clicking {hit}")
+                _click(hud_url, hit[0], hit[1], "Dismiss Online Game Over")
+            else:
+                _click(hud_url, 0.50, 0.85, "Dismiss Online Game Over Fallback")
+            time.sleep(1.5)
+            continue
+
+        if scr == "paused":
+            hit = _find_text_xy(items, ("exit game", "main menu", "quit", "back"))
+            if hit:
+                log_fn(f"[menu:online] Paused -> clicking {hit}")
+                _click(hud_url, hit[0], hit[1], "Exit Paused Online Game")
+            time.sleep(1.5)
+            continue
+
+        # Check explicit ACCEPT / JOIN / YES confirmation button anywhere on screen (popup modal or invite row)
+        accept_btns = [
+            (t, cxy)
+            for t, _, cxy in items
+            if re.sub(r"[^a-z]", "", t.lower()) in ("accept", "acceptinvite", "acceptgame", "join", "joingame", "play", "yes")
+            and not (float(cxy[0]) < 0.35 and float(cxy[1]) > 0.58)  # skip left sidebar buttons (QUICK MATCH / FIND GAME)
+        ]
+        if accept_btns:
+            pick_acc = accept_btns[0]
+            if opp_flat:
+                opp_ys = [
+                    float(cxy[1])
+                    for t, _, cxy in items
+                    if opp_flat in re.sub(r"[^a-z0-9]", "", t.lower())
+                ]
+                if opp_ys:
+                    # Pick the ACCEPT button closest vertically to the matching opponent row
+                    pick_acc = min(accept_btns, key=lambda b: min(abs(float(b[1][1]) - oy) for oy in opp_ys))
+            log_fn(f"[menu:online] Clicking '{pick_acc[0]}' at {pick_acc[1]} to accept Online invite!")
+            _click(hud_url, float(pick_acc[1][0]), float(pick_acc[1][1]), f"Accept Invite ({pick_acc[0]})")
+            empty_polls = 0
+            time.sleep(1.8)
+            continue
+
+        # On Online Lobby (`online_menu`), verify we are on Active `GAME LIST` (not `COMPLETED GAME LIST`)
+        right_hdr = " ".join(t.lower() for t, _, _ in ocr_roi(perc, frame, [0.44, 0.00, 0.99, 0.09]))
+        if "completed" in right_hdr:
+            log_fn("[menu:online] Currently on COMPLETED GAME LIST -> switching to Active GAME LIST (0.178, 0.531)")
+            _click(hud_url, 0.178, 0.531, "Switch To Active Game List")
+            time.sleep(1.0)
+            continue
+
+        # Scan right-hand Active `GAME LIST` for an incoming invite or active game row
+        right_items = [
+            (t, sc, cxy)
+            for t, sc, cxy in items
+            if float(cxy[0]) >= 0.44 and 0.08 <= float(cxy[1]) <= 0.94
+        ]
+        right_flat = re.sub(r"[^a-z0-9]", "", " ".join(t.lower() for t, _, _ in right_items))
+        if "noactivegames" in right_flat or not right_items:
+            empty_polls += 1
+            if empty_polls == 1 or empty_polls % 10 == 0:
+                log_fn(
+                    f"[menu:online] Waiting in Online GAME LIST for invite"
+                    + (f" from {opponent!r}" if opponent else "")
+                    + f" (poll #{empty_polls})..."
+                )
+            # Periodically toggle Completed -> Active tab every 15 polls to force Playdek to refresh list
+            if empty_polls % 15 == 0:
+                _click(hud_url, 0.087, 0.531, "Refresh Toggle Completed")
+                time.sleep(0.55)
+                _click(hud_url, 0.178, 0.531, "Refresh Toggle Active")
+                time.sleep(0.85)
+            else:
+                time.sleep(1.5)
+            continue
+
+        # Found active/invited game row(s) in right-hand GAME LIST!
+        target_row_xy: tuple[float, float] | None = None
+        if opp_flat:
+            for t, _, cxy in right_items:
+                if opp_flat in re.sub(r"[^a-z0-9]", "", t.lower()):
+                    target_row_xy = (0.70, float(cxy[1]))
+                    break
+        if target_row_xy is None and not opp_flat:
+            for t, _, cxy in right_items:
+                tf = re.sub(r"[^a-z0-9#]", "", t.lower())
+                if (
+                    re.search(r"#\d{4,}", tf)
+                    or any(k in tf for k in ("invite", "yourturn", "waiting", "setup", "active", "newgame", "pending"))
+                ):
+                    target_row_xy = (0.70, float(cxy[1]))
+                    break
+            if target_row_xy is None:
+                # Click top-most non-header item in the right list
+                top_item = min(right_items, key=lambda it: float(it[2][1]))
+                target_row_xy = (0.70, float(top_item[2][1]))
+
+        if target_row_xy is not None:
+            log_fn(f"[menu:online] Clicking Online game/invite row at ({target_row_xy[0]:.3f}, {target_row_xy[1]:.3f}) (screen={scr})")
+            _click(hud_url, target_row_xy[0], target_row_xy[1], "Open Online Invite/Game Row")
+            empty_polls = 0
+            time.sleep(1.6)
+            continue
+
+        time.sleep(1.5)
+
+    log_fn(f"[menu:online] Timed out after {wait_timeout_s:.0f}s waiting for Online invite.")
+    return False
+
+
+def join_online_invite_and_sync(
+    hud_url: str,
+    engine_url: str,
+    perceptor: ScreenPerceptor | None = None,
+    side: str = "US",
+    opponent: str | None = None,
+    wait_timeout_s: float = 600.0,
+    seed: int = 2026,
+    log_fn: Any = print,
+) -> dict[str, Any]:
+    """Wait for & accept an Online invite, enter the game, and sync Setup into `:8771` shadow engine."""
+    perc = perceptor or ScreenPerceptor()
+    ensure_twilight_running(hud_url, log_fn=log_fn)
+    ok = accept_online_invite(hud_url, perc, opponent=opponent, wait_timeout_s=wait_timeout_s, log_fn=log_fn)
+    if not ok:
+        raise RuntimeError("Timed out waiting to accept Online game invite")
     return sync_fresh_setup_to_shadow(hud_url, engine_url, perc, seed=seed, log_fn=log_fn, side=side)
