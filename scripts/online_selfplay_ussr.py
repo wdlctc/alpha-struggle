@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from alpha_struggle.steam_bridge.perception import ScreenPerceptor
-from alpha_struggle.steam_bridge.playdek_ui import find_modal_confirm_xy, ocr_roi
+from alpha_struggle.steam_bridge.playdek_ui import ocr_roi
 from scripts.play_ussr_vs_steam_ai import run_ussr_vs_steam_ai
 from scripts.play_vs_steam_ai import _capture_raw, _req
 from scripts.record_steam_match import SteamWindowRecorder
@@ -56,10 +56,12 @@ def invite_friend_and_create_online_game(
             return True
 
         # 1. Dismiss Game Results modal if leftover from previous match
+        #    Playdek's GAME RESULTS checkmark sits at (0.840, 0.422) on 16:9 and (0.878, 0.424) on 16:10.
         if "gameresults" in all_flat:
-            mx, my = find_modal_confirm_xy(frame)
-            print(f"[online_invite] Dismissing previous GAME RESULTS modal -> ({mx:.3f}, {my:.3f})", flush=True)
-            _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Game Results"})
+            fh, fw = frame.shape[:2]
+            gx, gy = (0.840, 0.422) if (fw / max(1, fh)) >= 1.70 else (0.878, 0.424)
+            print(f"[online_invite] Dismissing previous GAME RESULTS modal -> ({gx:.3f}, {gy:.3f})", flush=True)
+            _req(f"{hud_url}/api/click_norm", {"nx": gx, "ny": gy, "label": "Dismiss Game Results"})
             time.sleep(2.0)
             continue
 
