@@ -5717,6 +5717,91 @@ def test_sync_us_cia_created_headline_coup_ignores_mismatched_country_card_id(mo
     assert sh_after["countries"].get("37") == [2, 0], f"Expected Vietnam=[2, 0] after 1-Op Coup die=5, got {sh_after['countries'].get('37')}"
 
 
+def test_accept_online_invite_confirm_modal_and_withdraw_guard(monkeypatch):
+    """Real Playdek Online Invite UI regression:
+    1. Accidental 'Are you sure you want to withdraw from this game?' modal -> ALWAYS clicks CANCEL.
+    2. Invite card header '(#3447742) - ACCEPT INVITE' + 'sovietunion_robot' -> clicks safe body (x=0.70, NOT header/X).
+    3. Center modal 'Do you want to accept the game invite?' -> clicks CONFIRM -> enters game!"""
+    from alpha_struggle.steam_bridge import playdek_menu as pm
+
+    dummy = np.zeros((1280, 2048, 3), dtype=np.uint8)
+    clicks: list[tuple[float, float, str]] = []
+    stages = iter(["withdraw", "invite_card", "confirm_modal", "in_game"])
+    cur = {"stage": "withdraw"}
+
+    def _fake_capture(_u):
+        cur["stage"] = next(stages, "in_game")
+        return dummy
+
+    def _fake_click(_u, nx, ny, lbl):
+        clicks.append((nx, ny, lbl))
+        return {"ok": True}
+
+    def _fake_ocr(_p, _f, roi):
+        st = cur["stage"]
+        if roi[1] <= 0.02 and roi[3] <= 0.10:
+            return [("GAME LIST", 0.99, [0.70, 0.03])]
+        if st == "withdraw":
+            return [
+                ("GAME LIST", 0.99, [0.70, 0.03]),
+                ("Are you sure you want to withdraw from this game?", 0.99, [0.50, 0.42]),
+                ("CONFIRM", 0.99, [0.50, 0.52]),
+                ("CANCEL", 0.99, [0.50, 0.60]),
+            ]
+        if st == "invite_card":
+            return [
+                ("GAME LIST", 0.99, [0.70, 0.03]),
+                ("american bot", 0.99, [0.20, 0.22]),
+                ("CREATE GAME", 0.99, [0.18, 0.78]),
+                ("(#3447742) - ACCEPT INVITE", 0.99, [0.58, 0.45]),
+                ("sovietunion_robot 1533", 0.99, [0.85, 0.59]),
+            ]
+        if st == "confirm_modal":
+            return [
+                ("GAME LIST", 0.99, [0.70, 0.03]),
+                ("Do you want to accept the game invite?", 0.99, [0.50, 0.42]),
+                ("CONFIRM", 0.99, [0.50, 0.525]),
+                ("CANCEL", 0.99, [0.50, 0.600]),
+            ]
+        return [("PLAYER HAND", 0.99, [0.12, 0.80]), ("Setup", 0.99, [0.50, 0.06])]
+
+    class _FakePerc:
+        def detect_hand_cards(self, _f, _roi):
+            return [object()] * 8
+
+    monkeypatch.setattr(pm, "_capture_raw", _fake_capture)
+    monkeypatch.setattr(pm, "_click", _fake_click)
+    monkeypatch.setattr(pm, "ocr_roi", _fake_ocr)
+    monkeypatch.setattr(pm.time, "sleep", lambda _s: None)
+
+    assert pm.accept_online_invite("http://fake", _FakePerc(), opponent="sovietunion_robot", wait_timeout_s=10.0) is True
+    assert [c[2] for c in clicks] == [
+        "Cancel Withdraw Dialog",
+        "Open Online Invite/Game Row",
+        "Confirm Accept Game Invite",
+    ]
+    assert clicks[1][0] == 0.70 and abs(clicks[1][1] - 0.545) < 0.005
+
+
+def test_steam_game_recorder_writes_valid_mp4(tmp_path, monkeypatch):
+    """SteamGameRecorder must capture window frames on a background thread and save a non-empty MP4."""
+    import time as _time
+    from alpha_struggle.steam_bridge import video_recorder as vr
+
+    frame = np.full((360, 640, 3), (40, 80, 120), dtype=np.uint8)
+    monkeypatch.setattr(vr, "find_twilight_window", lambda: {"left": 0, "top": 0, "width": 640, "height": 360})
+    monkeypatch.setattr(vr, "capture_rect_bgr", lambda _w: frame)
+
+    out_mp4 = tmp_path / "match_test.mp4"
+    rec = vr.SteamGameRecorder(out_mp4, fps=10.0, max_width=640, log_fn=lambda _m: None)
+    rec.start()
+    _time.sleep(0.55)
+    saved = rec.stop()
+    assert saved == out_mp4
+    assert out_mp4.exists() and out_mp4.stat().st_size > 0
+    assert rec.frame_count >= 2
+
+
 
 
 

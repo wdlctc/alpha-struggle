@@ -1,0 +1,218 @@
+"""Lightweight cross-platform (macOS + Windows) Twilight Struggle window MP4 recorder.
+
+Captures the live Playdek Twilight Struggle window directly via `window_io.capture_rect_bgr`
+in a low-overhead background thread (no mouse interference, no HUD HTTP lock contention) and
+streams frames into `ffmpeg` (H.264 `.mp4`, `+faststart`) with automatic `cv2.VideoWriter`
+fallback if `ffmpeg` is unavailable.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from alpha_struggle.steam_bridge.window_io import capture_rect_bgr, find_twilight_window
+
+
+def _even(n: int) -> int:
+    return max(2, int(n) - (int(n) % 2))
+
+
+def _fit_target_size(src_w: int, src_h: int, max_width: int = 1280) -> tuple[int, int]:
+    if src_w <= max_width:
+        return _even(src_w), _even(src_h)
+    scale = float(max_width) / float(src_w)
+    return _even(round(src_w * scale)), _even(round(src_h * scale))
+
+
+class SteamGameRecorder:
+    """Background window recorder that writes a compact H.264 MP4 for a single game."""
+
+    def __init__(
+        self,
+        output_path: str | Path,
+        fps: float = 5.0,
+        max_width: int = 1280,
+        log_fn: Any = print,
+    ) -> None:
+        self.output_path = Path(output_path)
+        self.fps = max(1.0, min(30.0, float(fps)))
+        self.max_width = max(320, int(max_width))
+        self.log_fn = log_fn
+        self._stop_evt = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._frame_count = 0
+        self._started_at = 0.0
+        self._backend = "none"
+
+    @property
+    def frame_count(self) -> int:
+        return self._frame_count
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        self._stop_evt.clear()
+        self._frame_count = 0
+        self._started_at = time.time()
+        self._thread = threading.Thread(target=self._run, name="SteamGameRecorder", daemon=True)
+        self._thread.start()
+        self.log_fn(f"[record] Started recording -> {self.output_path} ({self.fps:.1f} fps)")
+
+    def stop(self) -> Path | None:
+        self._stop_evt.set()
+        if self._thread is not None:
+            self._thread.join(timeout=10.0)
+            self._thread = None
+        dur = max(0.0, time.time() - self._started_at) if self._started_at else 0.0
+        if self.output_path.exists() and self.output_path.stat().st_size > 0:
+            mb = self.output_path.stat().st_size / (1024 * 1024)
+            self.log_fn(
+                f"[record] Saved video -> {self.output_path} "
+                f"({self._frame_count} frames, {dur:.1f}s, {mb:.2f} MB, backend={self._backend})"
+            )
+            return self.output_path
+        self.log_fn(f"[record] Stopped recorder with no output video ({self._frame_count} frames).")
+        return None
+
+    @staticmethod
+    def _working_ffmpeg() -> str | None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            return None
+        try:
+            probe = subprocess.run(
+                [ffmpeg_bin, "-version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+            if probe.returncode == 0:
+                return ffmpeg_bin
+        except Exception:
+            pass
+        return None
+
+    def _open_writer(self, out_w: int, out_h: int) -> tuple[str, Any]:
+        ffmpeg_bin = self._working_ffmpeg()
+        if ffmpeg_bin:
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-vcodec",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "-s",
+                f"{out_w}x{out_h}",
+                "-r",
+                f"{self.fps:.3f}",
+                "-i",
+                "-",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "24",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(self.output_path),
+            ]
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return "ffmpeg", proc
+
+        for codec in ("avc1", "mp4v"):
+            fourcc = cv2.VideoWriter_fourcc(*codec)
+            vw = cv2.VideoWriter(str(self.output_path), fourcc, self.fps, (out_w, out_h))
+            if vw.isOpened():
+                return f"cv2:{codec}", vw
+            vw.release()
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        vw = cv2.VideoWriter(str(self.output_path), fourcc, self.fps, (out_w, out_h))
+        return "cv2:mp4v", vw
+
+    def _write_frame(self, backend: str, writer: Any, frame: np.ndarray, out_w: int, out_h: int) -> bool:
+        if frame.shape[1] != out_w or frame.shape[0] != out_h:
+            frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
+        if backend == "ffmpeg":
+            if writer.stdin is None or writer.poll() is not None:
+                return False
+            try:
+                writer.stdin.write(frame.tobytes())
+                return True
+            except BrokenPipeError:
+                return False
+        writer.write(frame)
+        return True
+
+    def _close_writer(self, backend: str, writer: Any) -> None:
+        if writer is None:
+            return
+        if backend == "ffmpeg":
+            try:
+                if writer.stdin is not None:
+                    writer.stdin.flush()
+                    writer.stdin.close()
+            except Exception:
+                pass
+            try:
+                writer.wait(timeout=8.0)
+            except Exception:
+                try:
+                    writer.terminate()
+                except Exception:
+                    pass
+        else:
+            try:
+                writer.release()
+            except Exception:
+                pass
+
+    def _run(self) -> None:
+        period = 1.0 / self.fps
+        backend = "none"
+        writer: Any = None
+        out_w, out_h = 0, 0
+        win = None
+        last_win_refresh = 0.0
+        try:
+            while not self._stop_evt.is_set():
+                t0 = time.monotonic()
+                if win is None or (t0 - last_win_refresh) >= 5.0:
+                    win = find_twilight_window()
+                    last_win_refresh = t0
+                if win is not None:
+                    try:
+                        frame = capture_rect_bgr(win)
+                    except Exception:
+                        frame = None
+                        win = None
+                    if frame is not None and frame.size > 0:
+                        if writer is None:
+                            out_w, out_h = _fit_target_size(frame.shape[1], frame.shape[0], self.max_width)
+                            backend, writer = self._open_writer(out_w, out_h)
+                            self._backend = backend
+                        if self._write_frame(backend, writer, frame, out_w, out_h):
+                            self._frame_count += 1
+                elapsed = time.monotonic() - t0
+                rem = period - elapsed
+                if rem > 0:
+                    self._stop_evt.wait(rem)
+        finally:
+            self._close_writer(backend, writer)

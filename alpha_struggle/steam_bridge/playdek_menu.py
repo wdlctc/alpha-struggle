@@ -756,11 +756,30 @@ def accept_online_invite(
             time.sleep(1.5)
             continue
 
-        # Check explicit ACCEPT / JOIN / YES confirmation button anywhere on screen (popup modal or invite row)
+        # Safety: if a 'withdraw from this game' confirmation dialog ever popped up, ALWAYS click CANCEL!
+        if "withdraw" in flat_all and "cancel" in flat_all:
+            c_hit = _find_text_xy(items, ("cancel",))
+            if c_hit:
+                log_fn(f"[menu:online] Dismissing accidental Withdraw confirmation -> CANCEL {c_hit}")
+                _click(hud_url, c_hit[0], c_hit[1], "Cancel Withdraw Dialog")
+                time.sleep(1.0)
+                continue
+
+        # Handle Playdek's center modal: 'Do you want to accept the game invite?' -> CONFIRM!
+        if ("acceptthegameinvite" in flat_all or ("accept" in flat_all and "invite" in flat_all and "confirm" in flat_all)):
+            conf_hit = _find_text_xy(items, ("confirm", "accept", "yes"))
+            if conf_hit and 0.30 <= conf_hit[0] <= 0.70:
+                log_fn(f"[menu:online] Confirming 'Do you want to accept the game invite?' -> CONFIRM {conf_hit}")
+                _click(hud_url, conf_hit[0], conf_hit[1], "Confirm Accept Game Invite")
+                empty_polls = 0
+                time.sleep(2.0)
+                continue
+
+        # Check explicit standalone ACCEPT / JOIN / YES button (never matching header text like '(#3447742) - ACCEPT INVITE'!)
         accept_btns = [
             (t, cxy)
             for t, _, cxy in items
-            if re.sub(r"[^a-z]", "", t.lower()) in ("accept", "acceptinvite", "acceptgame", "join", "joingame", "play", "yes")
+            if re.sub(r"[^a-z]", "", t.lower()) in ("accept", "acceptgame", "join", "joingame", "play", "yes")
             and not (float(cxy[0]) < 0.35 and float(cxy[1]) > 0.58)  # skip left sidebar buttons (QUICK MATCH / FIND GAME)
         ]
         if accept_btns:
@@ -772,7 +791,6 @@ def accept_online_invite(
                     if opp_flat in re.sub(r"[^a-z0-9]", "", t.lower())
                 ]
                 if opp_ys:
-                    # Pick the ACCEPT button closest vertically to the matching opponent row
                     pick_acc = min(accept_btns, key=lambda b: min(abs(float(b[1][1]) - oy) for oy in opp_ys))
             log_fn(f"[menu:online] Clicking '{pick_acc[0]}' at {pick_acc[1]} to accept Online invite!")
             _click(hud_url, float(pick_acc[1][0]), float(pick_acc[1][1]), f"Accept Invite ({pick_acc[0]})")
@@ -788,7 +806,7 @@ def accept_online_invite(
             time.sleep(1.0)
             continue
 
-        # Scan right-hand Active `GAME LIST` for an incoming invite or active game row
+        # Scan right-hand Active `GAME LIST` for an incoming invite or active game card
         right_items = [
             (t, sc, cxy)
             for t, sc, cxy in items
@@ -813,26 +831,28 @@ def accept_online_invite(
                 time.sleep(1.5)
             continue
 
-        # Found active/invited game row(s) in right-hand GAME LIST!
+        # Found active/invited game card(s) in right-hand GAME LIST!
+        # Click the SAFE card body center (x=0.70, avoiding the far-right red [X] withdraw button at x~0.968!).
         target_row_xy: tuple[float, float] | None = None
         if opp_flat:
             for t, _, cxy in right_items:
                 if opp_flat in re.sub(r"[^a-z0-9]", "", t.lower()):
-                    target_row_xy = (0.70, float(cxy[1]))
+                    # Opponent name sits near the bottom strip of the card -> shift up 0.045 into card body center!
+                    target_row_xy = (0.70, max(0.12, float(cxy[1]) - 0.045))
                     break
         if target_row_xy is None and not opp_flat:
             for t, _, cxy in right_items:
                 tf = re.sub(r"[^a-z0-9#]", "", t.lower())
-                if (
-                    re.search(r"#\d{4,}", tf)
-                    or any(k in tf for k in ("invite", "yourturn", "waiting", "setup", "active", "newgame", "pending"))
-                ):
+                if "acceptinvite" in tf or re.search(r"#\d{4,}", tf):
+                    # Header bar sits at top of card -> shift down 0.095 into card body center!
+                    target_row_xy = (0.70, min(0.90, float(cxy[1]) + 0.095))
+                    break
+                if any(k in tf for k in ("invite", "yourturn", "waiting", "setup", "active", "newgame", "pending")):
                     target_row_xy = (0.70, float(cxy[1]))
                     break
             if target_row_xy is None:
-                # Click top-most non-header item in the right list
                 top_item = min(right_items, key=lambda it: float(it[2][1]))
-                target_row_xy = (0.70, float(top_item[2][1]))
+                target_row_xy = (0.70, min(0.90, float(top_item[2][1]) + 0.05))
 
         if target_row_xy is not None:
             log_fn(f"[menu:online] Clicking Online game/invite row at ({target_row_xy[0]:.3f}, {target_row_xy[1]:.3f}) (screen={scr})")
@@ -856,11 +876,15 @@ def join_online_invite_and_sync(
     wait_timeout_s: float = 600.0,
     seed: int = 2026,
     log_fn: Any = print,
+    on_game_entered: Any = None,
 ) -> dict[str, Any]:
-    """Wait for & accept an Online invite, enter the game, and sync Setup into `:8771` shadow engine."""
+    """Wait for & accept an Online invite, enter the game, optionally trigger `on_game_entered()`,
+    and sync Setup into `:8771` shadow engine."""
     perc = perceptor or ScreenPerceptor()
     ensure_twilight_running(hud_url, log_fn=log_fn)
     ok = accept_online_invite(hud_url, perc, opponent=opponent, wait_timeout_s=wait_timeout_s, log_fn=log_fn)
     if not ok:
         raise RuntimeError("Timed out waiting to accept Online game invite")
+    if callable(on_game_entered):
+        on_game_entered()
     return sync_fresh_setup_to_shadow(hud_url, engine_url, perc, seed=seed, log_fn=log_fn, side=side)

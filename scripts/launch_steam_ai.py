@@ -317,6 +317,7 @@ def _sync_before_play(
     allow_launch: bool = True,
     side: str = "US",
     opponent: str | None = None,
+    on_game_entered: Any = None,
 ) -> None:
     side_u = str(side or "US").upper()
     _dismiss_ts_crash_dialog_macos()
@@ -372,6 +373,7 @@ def _sync_before_play(
             perceptor,
             side=side_u,
             opponent=opponent,
+            on_game_entered=on_game_entered,
         )
         print(
             f"[launch] Online invite accepted & Setup synced: phase={res.get('phase')}, "
@@ -495,6 +497,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log", type=str, default=None, help="Optional file path to tee live driver logs (default: auto logs/steam_ai_<timestamp>.log).")
     p.add_argument("--no-log", action="store_true", help="Disable automatic file logging under logs/.")
     p.add_argument("--keep-daemons", action="store_true", help="Leave newly spawned :8771/:8770 daemons running after exit.")
+    p.add_argument(
+        "--record",
+        action="store_true",
+        help="Automatically record each game (starting right after invite acceptance / Setup sync) to an H.264 MP4.",
+    )
+    p.add_argument("--record-fps", type=float, default=5.0, help="Recording framerate for --record (default: 5.0 fps).")
+    p.add_argument(
+        "--record-dir",
+        type=str,
+        default=str(ROOT / "recordings"),
+        help="Output directory for --record MP4 videos (default: recordings/).",
+    )
     return p
 
 
@@ -545,38 +559,59 @@ def main(argv: list[str] | None = None) -> int:
             force_startup_next = False
             if target_games > 1 or crash_recoveries > 0:
                 print(f"\n[launch] ========== Game {game_idx}/{target_games} (mode={cur_mode}) ==========", flush=True)
+            recorder = None
+            recorder_started = False
+
+            def _ensure_recorder_started() -> None:
+                nonlocal recorder, recorder_started
+                if not args.record or recorder_started:
+                    return
+                from alpha_struggle.steam_bridge.video_recorder import SteamGameRecorder
+
+                rec_ts = time.strftime("%Y%m%d_%H%M%S")
+                rec_path = Path(args.record_dir).expanduser() / f"game_{args.side.upper()}_g{game_idx}_{rec_ts}.mp4"
+                recorder = SteamGameRecorder(rec_path, fps=args.record_fps)
+                recorder.start()
+                recorder_started = True
+
             try:
-                _sync_before_play(
-                    cur_mode,
+                try:
+                    _sync_before_play(
+                        cur_mode,
+                        py_exe,
+                        hud_url,
+                        engine_url,
+                        allow_launch=not args.no_launch_game,
+                        side=args.side.upper(),
+                        opponent=args.opponent,
+                        on_game_entered=_ensure_recorder_started if args.record else None,
+                    )
+                except Exception as sync_exc:
+                    if not args.no_launch_game and crash_recoveries < max(0, int(args.max_crash_recoveries)):
+                        crash_recoveries += 1
+                        print(
+                            f"[launch] Startup/menu sync failed ({sync_exc}, recovery {crash_recoveries}/{args.max_crash_recoveries}) -> "
+                            f"retrying Game {game_idx}/{target_games} in 6s...",
+                            flush=True,
+                        )
+                        time.sleep(6.0)
+                        _dismiss_ts_crash_dialog_macos()
+                        force_startup_next = True
+                        continue
+                    raise
+                _ensure_recorder_started()
+                rc = _run_driver(
                     py_exe,
                     hud_url,
                     engine_url,
-                    allow_launch=not args.no_launch_game,
+                    args.max_steps,
+                    args.profile,
+                    log_path,
                     side=args.side.upper(),
-                    opponent=args.opponent,
                 )
-            except Exception as sync_exc:
-                if not args.no_launch_game and crash_recoveries < max(0, int(args.max_crash_recoveries)):
-                    crash_recoveries += 1
-                    print(
-                        f"[launch] Startup/menu sync failed ({sync_exc}, recovery {crash_recoveries}/{args.max_crash_recoveries}) -> "
-                        f"retrying Game {game_idx}/{target_games} in 6s...",
-                        flush=True,
-                    )
-                    time.sleep(6.0)
-                    _dismiss_ts_crash_dialog_macos()
-                    force_startup_next = True
-                    continue
-                raise
-            rc = _run_driver(
-                py_exe,
-                hud_url,
-                engine_url,
-                args.max_steps,
-                args.profile,
-                log_path,
-                side=args.side.upper(),
-            )
+            finally:
+                if recorder is not None:
+                    recorder.stop()
             print(f"[launch] Game {game_idx}/{target_games} finished (exit_code={rc}).", flush=True)
             if rc == 0:
                 game_idx += 1
