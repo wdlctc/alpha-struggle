@@ -16,7 +16,7 @@ import json
 import sys
 import threading
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -171,7 +171,13 @@ def main() -> None:
         autosave_path=args.state_file or None,
     )
     lock = threading.Lock()
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(bridge, lock))
+    # Use single-threaded HTTPServer (NOT ThreadingHTTPServer): every handler already serializes on `lock`,
+    # and spawning a fresh OS thread per HTTP request into PyTorch CPU (Intel MKL / oneDNN) leaks ~80 MB of
+    # per-thread scratchpad commit memory per call on Windows (>50 GB over 6 games -> OOM ArrayMemoryError)!
+    class _SingleThreadEngineServer(HTTPServer):
+        allow_reuse_address = True
+
+    server = _SingleThreadEngineServer((args.host, args.port), make_handler(bridge, lock))
     print(
         f"[shadow_engine_server] Serving {bridge.model_label} at http://{args.host}:{args.port} (device={bridge.device})",
         flush=True,
