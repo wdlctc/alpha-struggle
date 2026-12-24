@@ -936,8 +936,36 @@ def run_ussr_vs_steam_ai(
                 )
                 return True
 
-        # Phantom terminal recovery if shadow ended while Steam is still active in-game
+        # Phantom terminal recovery if shadow ended while Steam is still active in-game.
+        # First let Playdek commit/animate a genuine winning move (e.g. Cultural Revolution #58 -> -20 VP,
+        # which still asks 'Commit Your Decision' and takes ~1.5s before 'GAME RESULTS:' pops up!).
         if shadow.get("is_terminal"):
+            term_top_items = ocr_roi(perceptor, frame, [0.22, 0.06, 0.78, 0.14])
+            term_top_flat = re.sub(r"[^a-z0-9]", "", " ".join(t.lower() for t, _, _ in term_top_items))
+            if any(k in term_top_flat for k in ("commityourdecision", "commitdecision", "cammit", "docicion", "decieicn")):
+                mx, my = find_modal_confirm_xy(frame)
+                print(f"[vs_ai_ussr] Terminal 'Commit Your Decision' -> clicking ({mx:.3f}, {my:.3f})", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Commit Terminal Decision"})
+                time.sleep(1.0)
+                continue
+            cont_term = _find_continue_banner_xy(perceptor, frame)
+            if cont_term is not None:
+                print(f"[vs_ai_ussr] Terminal Banner Continue -> clicking {cont_term}", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": cont_term[0], "ny": cont_term[1], "label": "Terminal Banner Continue"})
+                time.sleep(0.85)
+                continue
+            if has_center_card_preview(frame):
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Clear Preview Before Terminal Check"})
+                time.sleep(0.55)
+                continue
+            if waits < 5:
+                print(
+                    f"[vs_ai_ussr] Shadow terminal ({shadow.get('ending_reason')}, VP={shadow.get('vp')}) — waiting for Steam Game Over modal ({waits + 1}/5)...",
+                    flush=True,
+                )
+                waits += 1
+                time.sleep(0.75)
+                continue
             print(
                 f"[vs_ai_ussr] Shadow hit phantom terminal ({shadow.get('ending_reason')}, VP={shadow.get('vp')}) "
                 f"while Steam is still in_game -> re-importing live Steam board (my_side=USSR)!",
