@@ -215,6 +215,61 @@ def _inspect_modal(
     return kind, lines, cid, country_id, die1, die2
 
 
+def _extract_cambridge_five_scoring_ids(lines: list[str]) -> list[int]:
+    """Extract revealed US Scoring card IDs from Playdek's The Cambridge Five (#104) Game Log lines.
+
+    Playdek prints e.g. `USrevealsMideastScoring`, `US reveals Europe Scoring`, `US reveals Asia Scoring`,
+    `US reveals Central America Scoring`, `US reveals South America Scoring`, `US reveals Africa Scoring`,
+    or `US reveals Southeast Asia Scoring`.
+    """
+    joined = re.sub(r"[^a-z]", "", " ".join(lines).lower())
+    if not joined:
+        return []
+    found: list[int] = []
+    # Check Southeast Asia BEFORE Asia so `southeastasiascoring` never falsely triggers `#1 Asia Scoring`!
+    if "southeastasiascoring" in joined or "seascoring" in joined:
+        found.append(38)
+        joined = joined.replace("southeastasiascoring", "").replace("seascoring", "")
+    if "centralamericascoring" in joined:
+        found.append(37)
+        joined = joined.replace("centralamericascoring", "")
+    if "southamericascoring" in joined:
+        found.append(81)
+        joined = joined.replace("southamericascoring", "")
+    if "middleeastscoring" in joined or "mideastscoring" in joined:
+        found.append(3)
+    if "europescoring" in joined:
+        found.append(2)
+    if "asiascoring" in joined:
+        found.append(1)
+    if "africascoring" in joined:
+        found.append(79)
+    return sorted(set(found))
+
+
+def _countries_for_scoring_cards(scoring_ids: list[int]) -> set[int]:
+    """Return the union of country IDs belonging to the regions named on `scoring_ids`."""
+    se_asia_ids = {34, 35, 36, 37, 38, 39, 40}
+    region_map = {
+        1: "Asia",
+        2: "Europe",
+        3: "Middle East",
+        37: "Central America",
+        79: "Africa",
+        81: "South America",
+    }
+    allowed: set[int] = set()
+    for sc in scoring_ids:
+        if sc == 38:
+            allowed.update(se_asia_ids)
+        elif sc in region_map:
+            want_reg = region_map[sc]
+            for cid, info in COUNTRIES_BY_ID.items():
+                if info.get("region") == want_reg:
+                    allowed.add(int(cid))
+    return allowed
+
+
 def _detect_revealed_headline_pair(
     perceptor: ScreenPerceptor,
     frame: np.ndarray,
@@ -854,6 +909,7 @@ def run_ussr_vs_steam_ai(
     pending_ussr_hl_cid: int | None = None
     pending_ussr_hl_turn: int = 0
     last_eot_gamelog_key: tuple[int, int] | None = None
+    cambridge5_allowed_cids: set[int] = set()
 
     while steps < max_steps:
         frame = _capture_raw(hud_url)
@@ -1553,6 +1609,25 @@ def run_ussr_vs_steam_ai(
                             f"[vs_ai_ussr] US-triggered USSR map/event prompt ({top_txt[:50]!r}, card=#{flt_cid}) -> handing off to USSR!",
                             flush=True,
                         )
+                        if int(flt_cid) == 104:
+                            # The Cambridge Five (#104): ts_engine only prompts USSR `Place 1 Influence` if shadow's
+                            # hidden `us_hand` contains the real Scoring card(s) US revealed! Read Playdek's Game Log
+                            # first (e.g. `USrevealsMideastScoring`) and sync them into `us_hand` BEFORE committing #104!
+                            gl_c5 = _read_latest_us_gamelog(
+                                hud_url, perceptor, frame, int(shadow["turn"]), int(shadow["ar"]), retries=2
+                            )
+                            rev_sc = _extract_cambridge_five_scoring_ids(gl_c5)
+                            if rev_sc:
+                                cambridge5_allowed_cids = _countries_for_scoring_cards(rev_sc)
+                                for sc_id in rev_sc:
+                                    _req(
+                                        f"{engine_url}/ensure_card_in_hand",
+                                        {"side": "US", "card_id": int(sc_id), "force_from_opp": False},
+                                    )
+                                print(
+                                    f"[vs_ai_ussr] Cambridge Five revealed US scoring card(s) {rev_sc} -> synced into shadow US hand!",
+                                    flush=True,
+                                )
                         _sync_us_from_gamelog_lines(
                             engine_url,
                             [t for t, _, _ in flt_items],
@@ -1563,6 +1638,42 @@ def run_ussr_vs_steam_ai(
                         )
                         waits = 0
                         continue
+
+                # Safety-net recovery if shadow already fizzled/skipped USSR's own #104 The Cambridge Five
+                # (e.g. USSR played #104 as Event/Headline when US's hidden Scoring card wasn't in shadow's us_hand):
+                if (
+                    waits >= 2
+                    and "waitingforopponent" not in top_flat
+                    and "place1influence" in top_flat
+                ):
+                    excl_c5 = _era_excluded_card_ids(int(shadow["turn"]))
+                    flt_c5_items = ocr_roi(perceptor, frame, [0.66, 0.67, 0.78, 0.82])
+                    flt_c5_txt = " ".join(t for t, _, _ in flt_c5_items)
+                    if flt_c5_txt and _match_card_id(flt_c5_txt, excluded_ids=excl_c5, min_score=0.72) == 104:
+                        gl_c5 = _read_latest_us_gamelog(
+                            hud_url, perceptor, frame, int(shadow["turn"]), int(shadow["ar"]), retries=2
+                        )
+                        rev_sc = _extract_cambridge_five_scoring_ids(gl_c5)
+                        allowed_c5 = _countries_for_scoring_cards(rev_sc) if rev_sc else _countries_for_scoring_cards([1, 2, 3])
+                        c5_pick = next(
+                            (c for c in sorted(allowed_c5) if COUNTRIES_BY_ID.get(c, {}).get("battleground") and str(c) in countries),
+                            next((c for c in sorted(allowed_c5) if str(c) in countries), None),
+                        )
+                        if c5_pick is not None:
+                            rx, ry = countries[str(c5_pick)]
+                            c_dy = detect_camera_dy(frame)
+                            c_dy, p_d = _pan_map_for_country(hud_url, ry, c_dy)
+                            ry_adj = max(0.08, min(0.77, ry + c_dy))
+                            print(
+                                f"[vs_ai_ussr] Recovering fizzled Cambridge Five (#104, revealed={rev_sc}) -> clicking #{c5_pick} ({COUNTRIES_BY_ID[c5_pick]['name']}) ({rx:.3f}, {ry_adj:.3f})",
+                                flush=True,
+                            )
+                            _req(f"{hud_url}/api/click_norm", {"nx": rx, "ny": ry_adj, "label": f"Cambridge Five #{c5_pick}"})
+                            if p_d is not None:
+                                _restore_map_pan(hud_url, p_d)
+                            waits = 0
+                            time.sleep(0.75)
+                            continue
 
             # Dismiss center card preview if covering modal/board
             if has_center_card_preview(frame) and not has_modal_confirm_circle(frame):
@@ -1905,6 +2016,37 @@ def run_ussr_vs_steam_ai(
                 waits = 0
                 time.sleep(0.85)
                 continue
+            # Recovery if shadow already skipped a US-triggered #104 The Cambridge Five `Place 1 Influence`
+            # (e.g. shadow didn't know US held a Scoring card and advanced to USSR AR+1 SELECT_CARD!):
+            if "waitingforopponent" not in top_flat and "place1influence" in top_flat and waits >= 1:
+                excl_c5 = _era_excluded_card_ids(int(shadow["turn"]))
+                flt_c5_items = ocr_roi(perceptor, frame, [0.66, 0.67, 0.78, 0.82])
+                flt_c5_txt = " ".join(t for t, _, _ in flt_c5_items)
+                if flt_c5_txt and _match_card_id(flt_c5_txt, excluded_ids=excl_c5, min_score=0.72) == 104:
+                    gl_c5 = _read_latest_us_gamelog(
+                        hud_url, perceptor, frame, int(shadow["turn"]), max(1, int(shadow["ar"]) - 1), retries=2
+                    )
+                    rev_sc = _extract_cambridge_five_scoring_ids(gl_c5)
+                    allowed_c5 = _countries_for_scoring_cards(rev_sc) if rev_sc else _countries_for_scoring_cards([1, 2, 3])
+                    c5_pick = next(
+                        (c for c in sorted(allowed_c5) if COUNTRIES_BY_ID.get(c, {}).get("battleground") and str(c) in countries),
+                        next((c for c in sorted(allowed_c5) if str(c) in countries), None),
+                    )
+                    if c5_pick is not None:
+                        rx, ry = countries[str(c5_pick)]
+                        c_dy = detect_camera_dy(frame)
+                        c_dy, p_d = _pan_map_for_country(hud_url, ry, c_dy)
+                        ry_adj = max(0.08, min(0.77, ry + c_dy))
+                        print(
+                            f"[vs_ai_ussr] Recovering skipped Cambridge Five (#104, revealed={rev_sc}) -> clicking #{c5_pick} ({COUNTRIES_BY_ID[c5_pick]['name']}) ({rx:.3f}, {ry_adj:.3f})",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": rx, "ny": ry_adj, "label": f"Cambridge Five #{c5_pick}"})
+                        if p_d is not None:
+                            _restore_map_pan(hud_url, p_d)
+                        waits = 0
+                        time.sleep(0.75)
+                        continue
             print(f"[vs_ai_ussr] Waiting for Steam US AR to finish before USSR SELECT_CARD ({top_txt[:50]!r})...", flush=True)
             waits += 1
             time.sleep(0.75)
@@ -2424,6 +2566,53 @@ def run_ussr_vs_steam_ai(
                     )
                     _req(f"{engine_url}/sync_scalars", {"defcon": int(live_d)})
                     continue
+
+            # Cambridge Five (#104) region guard: if shadow had an extra unrevealed phantom Scoring card in
+            # `us_hand` and proposed a country outside Playdek's revealed Scoring region(s), restrict to the
+            # highest-ranked legal country inside `cambridge5_allowed_cids`!
+            if (
+                int(shadow.get("resolving_card_id") or 0) == 104
+                and cambridge5_allowed_cids
+                and prop.get("target_country_id") is not None
+                and int(prop["target_country_id"]) not in cambridge5_allowed_cids
+            ):
+                legal_c5 = _req(f"{engine_url}/legal_actions")["actions"]
+                c5_top = next(
+                    (
+                        a
+                        for a in (prop.get("top_actions") or [])
+                        if a.get("target_country_id") is not None and int(a["target_country_id"]) in cambridge5_allowed_cids
+                    ),
+                    None,
+                )
+                if c5_top is not None:
+                    c5_legal = next((a for a in legal_c5 if a.get("flat_action_id") == c5_top.get("flat_action_id")), None)
+                else:
+                    c5_legal = next(
+                        (
+                            a
+                            for a in legal_c5
+                            if a.get("target_country_id") is not None
+                            and int(a["target_country_id"]) in cambridge5_allowed_cids
+                            and COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground")
+                        ),
+                        next(
+                            (
+                                a
+                                for a in legal_c5
+                                if a.get("target_country_id") is not None and int(a["target_country_id"]) in cambridge5_allowed_cids
+                            ),
+                            None,
+                        ),
+                    )
+                if c5_legal is not None:
+                    print(
+                        f"[vs_ai_ussr] Cambridge Five (#104) region filter: #{prop['target_country_id']} outside revealed region -> using {c5_legal['action_name']}",
+                        flush=True,
+                    )
+                    prop = {**prop, **c5_legal}
+            if int(shadow.get("resolving_card_id") or 0) != 104 and cambridge5_allowed_cids:
+                cambridge5_allowed_cids = set()
 
             cam_dy = detect_camera_dy(frame)
             if abs(cam_dy) >= 0.075:

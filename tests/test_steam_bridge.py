@@ -5484,6 +5484,54 @@ def test_event_confirm_card_matches_missile_envy_give_and_exchange():
         assert hit is not None and hit[0] == lbl
 
 
+def test_cambridge_five_scoring_parser_and_hidden_hand_sync(monkeypatch):
+    """Offline Game 2 T3 AR4 regression: US plays #104 The Cambridge Five revealing MideastScoring."""
+    from scripts import play_ussr_vs_steam_ai as pvu
+
+    assert pvu._extract_cambridge_five_scoring_ids(
+        ["TheCambridgeFive", "Event:TheCambridgeFive", "USrevealsMideastScoring"]
+    ) == [3]
+    assert pvu._extract_cambridge_five_scoring_ids(
+        ["Event:TheCambridgeFive", "US reveals Southeast Asia Scoring", "US reveals Europe Scoring"]
+    ) == [2, 38]
+    assert pvu._extract_cambridge_five_scoring_ids(["US has no scoring cards to reveal"]) == []
+    assert 25 in pvu._countries_for_scoring_cards([3]) and 7 not in pvu._countries_for_scoring_cards([3])
+    assert pvu._countries_for_scoring_cards([38]) == {34, 35, 36, 37, 38, 39, 40}
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 3,
+            "ar": 4,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": -11,
+            "defcon": 2,
+            "us_hand": [104, 21, 22],
+            "ussr_hand": [7, 19, 35],
+            "preserve_existing": False,
+        }
+    )
+
+    # Sync revealed Mideast Scoring (#3) into shadow US hand BEFORE committing #104 Event!
+    ens = bridge.ensure_card_in_hand("US", 3, force_from_opp=False)
+    assert ens["ok"] is True
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_card_id") == 104)["flat_action_id"])
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("semantic_button") == "play_mode_event")["flat_action_id"])
+    sh = bridge.summary()
+    assert sh["decision_player"] == "USSR"
+    assert sh["decision_type"] == "POINT_NODE"
+    assert sh["resolving_card_id"] == 104
+    legal_cids = {a["target_country_id"] for a in bridge.legal_actions() if a.get("target_country_id") is not None}
+    assert legal_cids == pvu._countries_for_scoring_cards([3])
+    # After USSR places +1 in Iran (#25), shadow cleanly returns to US SELECT_OP_MODE for #104's 2 Ops!
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_country_id") == 25)["flat_action_id"])
+    sh2 = bridge.summary()
+    assert sh2["decision_player"] == "US"
+    assert sh2["decision_type"] == "SELECT_OP_MODE"
+    assert sh2["pending_op_card_id"] == 104
+
+
 
 
 
