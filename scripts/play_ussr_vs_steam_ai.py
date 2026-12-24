@@ -950,6 +950,44 @@ def _sync_us_from_gamelog_lines(
     return True
 
 
+def _should_reimport_before_ar_pass(
+    shadow: dict[str, Any],
+    top_flat: str,
+    done_items: list[tuple[str, float, list[float]]],
+    already_reimported_key: tuple[int, int] | None,
+    has_playable_hand_card: bool = False,
+) -> bool:
+    """Decide whether to re-import live USSR hand before clicking/committing an AR PASS (`confirm_done`).
+
+    Shadow may propose `PASS` during `ACTION_ROUND / SELECT_CARD` either:
+    1. Genuinely, because USSR has 0 playable cards left (e.g. UN Intervention + Five Year Plan
+       emptied the hand while The China Card is face-down), in which case Playdek displays the
+       bottom-right `Pass` button (`x >= 0.84`); OR
+    2. Spurious drift, because shadow lost track of a live playable card still in USSR's hand tray.
+
+    Never loop indefinitely:
+    - Re-import at most ONCE per `(turn, ar)` (`already_reimported_key == (turn, ar)` -> False).
+    - If Playdek already shows a `Pass` button AND no playable card is visible in USSR's hand tray,
+      return False immediately so Block 8D clicks `Pass` instead of timing out!
+    """
+    if (
+        shadow.get("phase") != "ACTION_ROUND"
+        or shadow.get("decision_type") != "SELECT_CARD"
+        or "playyouraction" not in top_flat
+    ):
+        return False
+    cur_key = (int(shadow.get("turn", 0)), int(shadow.get("ar", 0)))
+    if already_reimported_key == cur_key:
+        return False
+    has_pass_btn = any(
+        float(cxy[0]) >= 0.84 and "pass" in re.sub(r"[^a-z]", "", t.lower())
+        for t, _, cxy in done_items
+    )
+    if has_pass_btn and not has_playable_hand_card:
+        return False
+    return True
+
+
 def run_ussr_vs_steam_ai(
     hud_url: str,
     engine_url: str,
@@ -977,6 +1015,7 @@ def run_ussr_vs_steam_ai(
     pending_ussr_hl_cid: int | None = None
     pending_ussr_hl_turn: int = 0
     last_eot_gamelog_key: tuple[int, int] | None = None
+    last_pass_reimport_key: tuple[int, int] | None = None
     cambridge5_allowed_cids: set[int] = set()
 
     while steps < max_steps:
@@ -2816,27 +2855,44 @@ def run_ussr_vs_steam_ai(
 
         # 8D. CONFIRM_DONE / PASS
         if intent == "confirm_done":
-            # Never blindly PASS an Action Round when shadow thinks USSR has 0 cards left (`ACTION_ROUND` + `SELECT_CARD`)
-            # while Steam explicitly asks USSR to 'Play Your Action Round' (e.g. China Card or returned Grain Sales card)!
+            done_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
+            # Guard against spurious AR PASS when shadow drifted and USSR still holds a playable card,
+            # while NEVER looping when USSR genuinely has 0 playable cards (Playdek shows bottom-right 'Pass')!
             if (
                 shadow.get("phase") == "ACTION_ROUND"
                 and shadow.get("decision_type") == "SELECT_CARD"
                 and "playyouraction" in top_flat
             ):
-                print(
-                    f"[vs_ai_ussr] Shadow proposed AR{shadow['ar']} PASS (0 cards) while Steam prompts '{top_txt[:45]}' -> re-importing live USSR hand!",
-                    flush=True,
+                pass_tray_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])])
+                china_playable_now = (
+                    str(shadow.get("china_card_holder") or "").upper() == "USSR"
+                    and bool(shadow.get("china_card_playable", False))
                 )
-                import_live_steam_state(
-                    hud_url,
-                    engine_url,
-                    allow_turn_regression=False,
-                    full_scan=False,
-                    my_side="USSR",
+                has_playable_card = any(
+                    int(c["card_id"]) != 6 or china_playable_now for c in pass_tray_cards
                 )
-                waits = 0
-                time.sleep(0.5)
-                continue
+                if _should_reimport_before_ar_pass(
+                    shadow,
+                    top_flat,
+                    done_items,
+                    last_pass_reimport_key,
+                    has_playable_hand_card=has_playable_card,
+                ):
+                    last_pass_reimport_key = (int(shadow["turn"]), int(shadow.get("ar", 0)))
+                    print(
+                        f"[vs_ai_ussr] Shadow proposed AR{shadow['ar']} PASS (0 cards) while Steam prompts '{top_txt[:45]}' -> re-importing live USSR hand (once for T{shadow['turn']} AR{shadow['ar']})!",
+                        flush=True,
+                    )
+                    import_live_steam_state(
+                        hud_url,
+                        engine_url,
+                        allow_turn_regression=False,
+                        full_scan=False,
+                        my_side="USSR",
+                    )
+                    waits = 0
+                    time.sleep(0.5)
+                    continue
             rcid_done = int(shadow.get("resolving_card_id") or 0)
             done_kws = (
                 "donotdiscard",
@@ -2857,7 +2913,6 @@ def run_ussr_vs_steam_ai(
                 done_kws = ("donotdiscard", "discard", "donot", "return", "done", "confirm", "continue", "finish")
             elif rcid_done == 67:
                 done_kws = ("returnit", "returncard", "return", "done", "decline", "skip", "pass")
-            done_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
             done_hit = next(
                 (
                     cxy

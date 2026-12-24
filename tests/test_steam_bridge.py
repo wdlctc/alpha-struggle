@@ -5795,11 +5795,69 @@ def test_steam_game_recorder_writes_valid_mp4(tmp_path, monkeypatch):
     out_mp4 = tmp_path / "match_test.mp4"
     rec = vr.SteamGameRecorder(out_mp4, fps=10.0, max_width=640, log_fn=lambda _m: None)
     rec.start()
-    _time.sleep(0.55)
+    deadline = _time.time() + 2.5
+    while rec.frame_count < 3 and _time.time() < deadline:
+        _time.sleep(0.05)
     saved = rec.stop()
     assert saved == out_mp4
     assert out_mp4.exists() and out_mp4.stat().st_size > 0
     assert rec.frame_count >= 2
+
+
+def test_ussr_ar_pass_guard_allows_genuine_zero_card_pass_without_looping():
+    """Regression for Match 3 T2 AR6 timeout: USSR genuinely had 0 playable cards (Five Year Plan
+    discarded the last card and China Card was face-down) while Playdek showed 'Play Your Action Round'
+    + red 'Pass' button at (0.942, 0.728). Block 8D must NOT re-import in an infinite loop!"""
+    from scripts.play_ussr_vs_steam_ai import _should_reimport_before_ar_pass
+
+    sh_t2_ar6 = {"phase": "ACTION_ROUND", "decision_type": "SELECT_CARD", "turn": 2, "ar": 6}
+    top_flat = "ar6ussrplayyouractionround"
+    pass_btn_items = [("Pass", 0.99, [0.942, 0.728])]
+
+    # 1. Genuine 0-card AR6 with Playdek's red 'Pass' button visible -> do NOT re-import, click Pass immediately!
+    assert (
+        _should_reimport_before_ar_pass(
+            sh_t2_ar6, top_flat, pass_btn_items, already_reimported_key=None, has_playable_hand_card=False
+        )
+        is False
+    )
+
+    # 2. If 'Pass' button OCR missed (empty done_items), allow AT MOST ONE re-import for (T2, AR6), then click Pass!
+    assert (
+        _should_reimport_before_ar_pass(
+            sh_t2_ar6, top_flat, [], already_reimported_key=None, has_playable_hand_card=False
+        )
+        is True
+    )
+    assert (
+        _should_reimport_before_ar_pass(
+            sh_t2_ar6, top_flat, [], already_reimported_key=(2, 6), has_playable_hand_card=False
+        )
+        is False
+    )
+
+    # 3. Genuine hand drift (shadow thinks 0 cards, but a playable card IS visible in hand tray) -> re-import ONCE!
+    assert (
+        _should_reimport_before_ar_pass(
+            sh_t2_ar6, top_flat, pass_btn_items, already_reimported_key=None, has_playable_hand_card=True
+        )
+        is True
+    )
+    assert (
+        _should_reimport_before_ar_pass(
+            sh_t2_ar6, top_flat, pass_btn_items, already_reimported_key=(2, 6), has_playable_hand_card=True
+        )
+        is False
+    )
+
+    # 4. Next turn resets the per-(turn, ar) allowance.
+    sh_t3_ar6 = {"phase": "ACTION_ROUND", "decision_type": "SELECT_CARD", "turn": 3, "ar": 6}
+    assert (
+        _should_reimport_before_ar_pass(
+            sh_t3_ar6, top_flat, [], already_reimported_key=(2, 6), has_playable_hand_card=False
+        )
+        is True
+    )
 
 
 

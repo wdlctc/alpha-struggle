@@ -142,6 +142,13 @@ class SteamGameRecorder:
     def _working_ffmpeg() -> str | None:
         ffmpeg_bin = shutil.which("ffmpeg")
         if not ffmpeg_bin:
+            try:
+                import imageio_ffmpeg
+
+                ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+            except Exception:
+                ffmpeg_bin = None
+        if not ffmpeg_bin:
             return None
         try:
             probe = subprocess.run(
