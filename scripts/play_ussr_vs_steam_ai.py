@@ -1811,7 +1811,7 @@ def run_ussr_vs_steam_ai(
                             "coup_result": "coup",
                             "realign_result": "realign",
                             "war_result": "event",
-                            "space_result": "space",
+                            "space_result": "event" if (modal_cid in (18, 48) or modal_die is None) else "space",
                             "scoring_result": "event",
                             "olympic_result": "event",
                             "summit_result": "event",

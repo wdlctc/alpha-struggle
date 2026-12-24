@@ -238,6 +238,9 @@ def parse_die_rolls_from_text(lines: list[str], needs_two_dice: bool = False) ->
     )
 
 
+_SHARED_RAPID_OCR: Any = None
+
+
 class ScreenPerceptor:
     """RapidOCR-backed screen perception for Twilight Struggle Pass & Play."""
 
@@ -248,7 +251,11 @@ class ScreenPerceptor:
         self._roi_cache: OrderedDict[tuple[Any, ...], list[Any]] = OrderedDict()
 
     def _get_ocr(self) -> Any:
+        global _SHARED_RAPID_OCR
         if self._ocr is None:
+            if _SHARED_RAPID_OCR is not None:
+                self._ocr = _SHARED_RAPID_OCR
+                return self._ocr
             from rapidocr_onnxruntime import RapidOCR
 
             n_thr = min(6, max(4, (os.cpu_count() or 4)))
@@ -271,6 +278,7 @@ class ScreenPerceptor:
             ):
                 try:
                     self._ocr = RapidOCR(**kwargs)
+                    _SHARED_RAPID_OCR = self._ocr
                     break
                 except Exception:
                     continue
