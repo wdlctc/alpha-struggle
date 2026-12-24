@@ -118,6 +118,7 @@ def _inspect_modal(
     frame: np.ndarray,
     turn: int,
     roller_side: str = "US",
+    extra_excluded_ids: set[int] | None = None,
 ) -> tuple[str | None, list[str], int | None, int | None, int | None, int | None]:
     """Read and classify an open Playdek modal: `(kind, lines, card_id, country_id, die1, die2)`."""
     items = ocr_roi(perceptor, frame, [0.18, 0.14, 0.96, 0.76])
@@ -126,6 +127,8 @@ def _inspect_modal(
     if kind is None:
         return None, lines, None, None, None, None
     excl = _era_excluded_card_ids(turn)
+    if extra_excluded_ids:
+        excl = excl | set(extra_excluded_ids)
     cid: int | None = None
     country_id: int | None = None
     if kind == "scoring_result":
@@ -627,6 +630,20 @@ def _sync_us_from_gamelog_lines(
                     if m_c2 is not None:
                         cid = m_c2
                         break
+
+    # Guard: periodic Game Log reads can catch an IN-PROGRESS US Realignment popup (e.g.
+    # `['FormosanResolution*', 'Realignment(2Ops):']` with 0 `Target:` / `rolls` lines yet) BEFORE Playdek
+    # shows the first `realign_result` modal! Never commit an empty Realignment and prematurely PASS!
+    if (
+        modal_mode is None
+        and not allow_card_fallback
+        and "realign" in flat
+        and "target" not in flat
+        and "rolls" not in flat
+        and "placeinfluence" not in flat
+        and "event:" not in low
+    ):
+        return False
 
     # 2. Commit US SELECT_CARD if needed (first finish any leftover USSR-triggered US event substeps like
     # CIA Created SELECT_OP_MODE or Blockade #10 discard SELECT_CARD where resolving_card_id != 0 and != cid!)
@@ -1814,8 +1831,18 @@ def run_ussr_vs_steam_ai(
                     waits = 0
                     time.sleep(1.1)
                     continue
+                us_modal_excl = {
+                    int(c["id"])
+                    for c in shadow.get("ussr_hand", [])
+                    if int(c["id"]) != 6
+                    and not (
+                        shadow.get("phase") == "HEADLINE"
+                        and pending_ussr_hl_cid is not None
+                        and int(c["id"]) == int(pending_ussr_hl_cid)
+                    )
+                }
                 modal_kind, modal_lines, modal_cid, modal_country, modal_die, modal_opp_die = _inspect_modal(
-                    perceptor, frame, int(shadow["turn"]), roller_side="US"
+                    perceptor, frame, int(shadow["turn"]), roller_side="US", extra_excluded_ids=us_modal_excl
                 )
                 if modal_kind == "view_hand":
                     mx, my = find_modal_confirm_xy(frame)
