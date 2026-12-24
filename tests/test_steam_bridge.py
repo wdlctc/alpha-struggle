@@ -5598,6 +5598,79 @@ def test_sync_us_blockade_headline_discard_from_gamelog(monkeypatch):
     assert 14 in bridge.get_hand_ids("US")
 
 
+def test_sync_us_cia_created_headline_coup_ignores_mismatched_country_card_id(monkeypatch):
+    """Match-2 T2 Headline regression: US plays #26 CIA Created and coups Vietnam (#37) with die=5;
+    even if modal OCR mis-matches 'Vietnam' -> #9 Vietnam Revolts, shadow must commit Coup Vietnam die=5
+    instead of draining CIA Created into Canada!"""
+    from scripts import play_ussr_vs_steam_ai as pvu
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 2,
+            "ar": 0,
+            "phase": "HEADLINE",
+            "decision_player": "US",
+            "vp": 4,
+            "defcon": 4,
+            "us_hand": [26, 106, 2, 24],
+            "ussr_hand": [7, 27, 6, 28],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"0": [2, 0], "7": [2, 0], "8": [3, 0], "37": [0, 2]})
+    # US #26 CIA Created vs USSR #7 Socialist Governments -> USSR removes 3 inf (France x2, WG x1) -> US SELECT_OP_MODE (#26)!
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_card_id") == 26)["flat_action_id"])
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_card_id") == 7)["flat_action_id"])
+    for c_rm in (8, 8, 7):
+        bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_country_id") == c_rm)["flat_action_id"])
+    sh_cia = bridge.summary()
+    assert sh_cia["decision_player"] == "US"
+    assert sh_cia["decision_type"] == "SELECT_OP_MODE"
+    assert sh_cia["pending_op_card_id"] == 26 or sh_cia["resolving_card_id"] == 26
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(
+                payload["side"], payload["card_id"], force_from_opp=bool(payload.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        if url.endswith("/commit_die_roll"):
+            return {"record": bridge.commit_die_roll(int(payload["roller_die"]), int(payload.get("opp_die", 0)))}
+        return {"ok": True}
+
+    def _fake_commit(_u, pred, _lbl):
+        for a in bridge.legal_actions():
+            if pred(a):
+                return bridge.commit_action(a["flat_action_id"])
+        return None
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    monkeypatch.setattr(pvu, "_commit_legal", _fake_commit)
+
+    # Modal OCR wrongly matched 'Vietnam' -> card=#9, while country=#37 (Vietnam) and die=5 are exact!
+    assert pvu._sync_us_from_gamelog_lines(
+        "http://mock",
+        ["COUP RESULT", "Vietnam", "SUCCESS"],
+        sh_cia,
+        modal_card_id=9,
+        modal_mode="coup",
+        modal_country_id=37,
+        modal_die=5,
+    )
+    sh_after = bridge.summary()
+    assert sh_after["phase"] == "ACTION_ROUND"
+    assert sh_after["decision_player"] == "USSR"
+    assert sh_after["countries"].get("0") == [2, 0], "Canada must NOT receive drained CIA Created Ops!"
+    assert sh_after["countries"].get("37") == [2, 0], f"Expected Vietnam=[2, 0] after 1-Op Coup die=5, got {sh_after['countries'].get('37')}"
+
+
+
 
 
 

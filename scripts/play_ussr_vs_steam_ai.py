@@ -650,6 +650,17 @@ def _sync_us_from_gamelog_lines(
     summary = _req(f"{engine_url}/summary")
     cur_rcid = int(summary.get("resolving_card_id") or 0)
     cur_pcid = int(summary.get("pending_op_card_id") or 0)
+    # Match-2 T2 Headline regression: when US is executing a pending Ops action (`SELECT_OP_MODE`, e.g.
+    # CIA Created #26 / Lone Gunman #62 / ABM Treaty #57 / opponent-event Ops), a `coup_result`/`realign_result`
+    # modal's country text (e.g. 'Vietnam') can fuzzy-match another card (`#9 Vietnam Revolts`)!
+    # Lock `cid` to the active op card (`cur_pcid` / `cur_rcid`) so we commit Coup/Realign instead of draining!
+    if (
+        summary.get("decision_player") == "US"
+        and summary.get("decision_type") == "SELECT_OP_MODE"
+        and (cur_pcid != 0 or cur_rcid != 0)
+        and modal_mode in ("coup", "realign")
+    ):
+        cid = cur_pcid or cur_rcid
     if (
         summary.get("decision_player") == "US"
         and cid is not None
@@ -1050,6 +1061,27 @@ def run_ussr_vs_steam_ai(
                         f"{rec_tr['action_name']} (VP={rec_tr['vp']}, DEFCON={rec_tr['defcon']})",
                         flush=True,
                     )
+            # Match-2 T2 AR6 regression: when US finishes its final AR6/AR7 card, Playdek shows 'End of Turn'
+            # Banner Continue BEFORE collapsing Turn T's bottom Game Log into 'TURN T Click to Expand'.
+            # Read US's final AR Game Log ONCE while Turn T's tabs are still expanded!
+            if (
+                shadow.get("phase") == "ACTION_ROUND"
+                and int(shadow.get("ar", 0)) >= 6
+                and shadow.get("decision_player") == "US"
+                and shadow.get("decision_type") in ("SELECT_CARD", "SELECT_OP_MODE", "POINT_NODE")
+            ):
+                eot_b_key = (int(shadow["turn"]), int(shadow.get("ar", 0)))
+                if last_eot_gamelog_key != eot_b_key:
+                    top_b_flat = re.sub(
+                        r"[^a-z0-9]", "", " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.22, 0.06, 0.78, 0.14]))
+                    )
+                    if "endofturn" in top_b_flat:
+                        last_eot_gamelog_key = eot_b_key
+                        gl_eot_b = _read_latest_us_gamelog(hud_url, perceptor, frame, eot_b_key[0], eot_b_key[1], retries=1)
+                        if gl_eot_b:
+                            _sync_us_from_gamelog_lines(
+                                engine_url, gl_eot_b, shadow, live_defcon=detect_defcon_from_top_bar(frame), allow_card_fallback=False
+                            )
             print(f"[vs_ai_ussr] Banner Continue -> clicking {cont_xy}", flush=True)
             _req(f"{hud_url}/api/click_norm", {"nx": cont_xy[0], "ny": cont_xy[1], "label": "Banner Continue"})
             time.sleep(0.75)
