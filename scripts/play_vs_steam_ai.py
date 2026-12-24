@@ -2704,6 +2704,8 @@ def _resolve_unexpected_map_prompt(
     f0 = initial_frame if initial_frame is not None else _capture_raw(hud_url)
     if f0 is None:
         return False
+    if "setup" in re.sub(r"[^a-z]", "", top_txt.lower()):
+        return False
 
     floating = read_floating_event_card(perceptor, f0)
     event_cid = floating[0] if floating is not None else None
@@ -4563,6 +4565,25 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             # Check if an event interrupted USSR turn for a US decision (Marshall Plan, East European Unrest, Independent Reds, Blockade, Olympic Games, Wargames, Summit)!
             # ALWAYS align shadow to US's event decision FIRST so DeepStruggle 1573 Elo itself makes the move (only fall back if alignment fails)!
             if is_map_influence_prompt(top_txt):
+                if shadow.get("phase") == "SETUP" or "setup" in top_flat:
+                    # USSR AI already finished Setup on Steam and Playdek is prompting US to place its 7 WE
+                    # Setup influence: advance shadow past USSR's 6 EE Setup points & sync USSR's live board
+                    # so AlphaStruggle itself places US's Setup (NEVER hijack Setup as UnknownEvent!).
+                    print("[vs_ai] Steam finished USSR Setup -> advancing shadow to US SETUP & aligning live board!", flush=True)
+                    _finish_current_ussr_card_substeps(engine_url)
+                    sh_su = _req(f"{engine_url}/summary")
+                    _, _, last_effect_sigs = _align_live_board_in_place(
+                        hud_url,
+                        engine_url,
+                        perceptor,
+                        countries,
+                        sh_su,
+                        effect_icon_cache,
+                        last_effect_sigs,
+                        label="Post-USSR-Setup",
+                    )
+                    waits = 0
+                    continue
                 if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
                     waits = 0
                     continue
