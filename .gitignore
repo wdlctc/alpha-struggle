@@ -8,6 +8,7 @@ __pycache__/
 runs/
 cache/
 logs/
+recordings/
 external/DeepStruggle/build/
 *.pt
 *.onnx
