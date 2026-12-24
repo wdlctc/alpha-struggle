@@ -567,6 +567,43 @@ def _sync_us_from_gamelog_lines(
 
     # 1. Determine US card ID
     cid = modal_card_id
+    if (
+        cid is None
+        and summary.get("decision_player") == "US"
+        and summary.get("decision_type") == "SELECT_CARD"
+        and int(summary.get("resolving_card_id") or 0) == 10
+    ):
+        # Blockade (#10) discard substep: extract the exact card US discarded (e.g. 'USdiscardsNuclearTestBan')
+        # instead of re-matching Blockade (#10) itself from the Headline header!
+        disc_cid: int | None = None
+        for d_idx, d_ln in enumerate(lines):
+            d_low = d_ln.lower()
+            if "discards" in d_low:
+                after_d = re.sub(r"^.*?discards\s*", "", d_ln, flags=re.IGNORECASE).strip()
+                cands = [after_d]
+                if d_idx + 1 < len(lines):
+                    cands.append(f"{after_d} {lines[d_idx + 1]}".strip())
+                for ct in cands:
+                    dm = _match_card_id(ct, excluded_ids=excl | {10}, min_score=0.72)
+                    if dm is not None:
+                        disc_cid = dm
+                        break
+                if disc_cid is not None:
+                    break
+        if disc_cid is not None:
+            _req(f"{engine_url}/ensure_card_in_hand", {"side": "US", "card_id": int(disc_cid), "force_from_opp": False})
+            _commit_legal(
+                engine_url,
+                lambda a, tc=int(disc_cid): a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
+                f"US Blockade Discard #{disc_cid}",
+            )
+            _finish_current_us_card_substeps(engine_url)
+            return True
+        if "westgermany" in flat or "removesall" in flat:
+            _commit_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done", "US Blockade Decline Discard")
+            _finish_current_us_card_substeps(engine_url)
+            return True
+
     if cid is None:
         if summary.get("phase") == "HEADLINE":
             # Exclude USSR's own headline card too

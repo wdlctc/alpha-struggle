@@ -5532,6 +5532,73 @@ def test_cambridge_five_scoring_parser_and_hidden_hand_sync(monkeypatch):
     assert sh2["pending_op_card_id"] == 104
 
 
+def test_sync_us_blockade_headline_discard_from_gamelog(monkeypatch):
+    """Offline Game 4 T2 Headline regression: US Headlines Blockade (#10) and discards #34 Nuclear Test Ban."""
+    from scripts import play_ussr_vs_steam_ai as pvu
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 2,
+            "ar": 0,
+            "phase": "HEADLINE",
+            "decision_player": "US",
+            "vp": -3,
+            "defcon": 3,
+            "us_hand": [10, 34, 14, 21],
+            "ussr_hand": [12, 35, 5, 30],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"7": [4, 0], "14": [0, 3], "15": [0, 4]})
+    # Both Headline cards committed: US #10 Blockade vs USSR #12 Romanian Abdication -> shadow waits on US Blockade discard!
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_card_id") == 10)["flat_action_id"])
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_card_id") == 12)["flat_action_id"])
+    assert bridge.summary()["decision_player"] == "US"
+    assert bridge.summary()["decision_type"] == "SELECT_CARD"
+    assert bridge.summary()["resolving_card_id"] == 10
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(
+                payload["side"], payload["card_id"], force_from_opp=bool(payload.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(payload["flat_action_id"])}
+        return {"ok": True}
+
+    def _fake_commit(_u, pred, _lbl):
+        for a in bridge.legal_actions():
+            if pred(a):
+                return bridge.commit_action(a["flat_action_id"])
+        return None
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    monkeypatch.setattr(pvu, "_commit_legal", _fake_commit)
+
+    gl = [
+        "RomanianAbdication*&Blockade*",
+        "DEFCONimprovesto3",
+        "USSRHeadlinesRomanian",
+        "Abdication*",
+        "USHeadlinesBlockade*",
+        "Event:Blockade*",
+        "USdiscardsNuclearTestBan",
+        "Event:RomanianAbdication*",
+    ]
+    assert pvu._sync_us_from_gamelog_lines("http://mock", gl, bridge.summary(), allow_card_fallback=False) is True
+    sh = bridge.summary()
+    assert sh["phase"] == "ACTION_ROUND"
+    assert sh["decision_player"] == "USSR"
+    assert 34 not in bridge.get_hand_ids("US"), "US should have discarded #34 Nuclear Test Ban, not fallback #14!"
+    assert 14 in bridge.get_hand_ids("US")
+
+
+
 
 
 
