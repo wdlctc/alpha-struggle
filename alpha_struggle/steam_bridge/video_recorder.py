@@ -9,7 +9,9 @@ fallback if `ffmpeg` is unavailable.
 from __future__ import annotations
 
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -18,7 +20,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from alpha_struggle.steam_bridge.window_io import capture_rect_bgr, find_twilight_window
+from alpha_struggle.steam_bridge.window_io import WindowRect, capture_rect_bgr, find_twilight_window
 
 
 def _even(n: int) -> int:
@@ -48,6 +50,7 @@ class SteamGameRecorder:
         self.log_fn = log_fn
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
+        self._sc_proc: subprocess.Popen[bytes] | None = None
         self._frame_count = 0
         self._started_at = 0.0
         self._backend = "none"
@@ -56,28 +59,80 @@ class SteamGameRecorder:
     def frame_count(self) -> int:
         return self._frame_count
 
+    def _try_start_macos_screencapture(self) -> bool:
+        """On macOS, prefer native `/usr/sbin/screencapture -v -R x,y,w,h` (VideoToolbox H.264).
+
+        Avoids concurrent Quartz `CGWindowListCreateImage` calls from a background thread,
+        which starve/deadlock macOS WindowServer alongside `:8770 /api/capture`.
+        """
+        if sys.platform != "darwin":
+            return False
+        sc_bin = "/usr/sbin/screencapture"
+        if not Path(sc_bin).exists():
+            return False
+        win = find_twilight_window()
+        if not isinstance(win, WindowRect) or win.width < 100 or win.height < 100:
+            return False
+        if self.output_path.suffix.lower() == ".mp4":
+            self.output_path = self.output_path.with_suffix(".mov")
+        if self.output_path.exists():
+            try:
+                self.output_path.unlink()
+            except Exception:
+                pass
+        rect_arg = f"{int(win.x)},{int(win.y)},{int(win.width)},{int(win.height)}"
+        cmd = [sc_bin, "-v", "-x", "-R", rect_arg, str(self.output_path)]
+        try:
+            self._sc_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._backend = "macos:screencapture"
+            self.log_fn(
+                f"[record] Started macOS native recording -> {self.output_path} "
+                f"(region={rect_arg}, backend={self._backend})"
+            )
+            return True
+        except Exception:
+            self._sc_proc = None
+            return False
+
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
+        if (self._thread is not None and self._thread.is_alive()) or (
+            self._sc_proc is not None and self._sc_proc.poll() is None
+        ):
             return
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
         self._stop_evt.clear()
         self._frame_count = 0
         self._started_at = time.time()
+        if self._try_start_macos_screencapture():
+            return
         self._thread = threading.Thread(target=self._run, name="SteamGameRecorder", daemon=True)
         self._thread.start()
         self.log_fn(f"[record] Started recording -> {self.output_path} ({self.fps:.1f} fps)")
 
     def stop(self) -> Path | None:
         self._stop_evt.set()
+        if self._sc_proc is not None:
+            try:
+                if self._sc_proc.poll() is None:
+                    self._sc_proc.send_signal(signal.SIGINT)
+                    self._sc_proc.wait(timeout=10.0)
+            except Exception:
+                try:
+                    self._sc_proc.terminate()
+                    self._sc_proc.wait(timeout=4.0)
+                except Exception:
+                    pass
+            self._sc_proc = None
         if self._thread is not None:
             self._thread.join(timeout=10.0)
             self._thread = None
         dur = max(0.0, time.time() - self._started_at) if self._started_at else 0.0
         if self.output_path.exists() and self.output_path.stat().st_size > 0:
             mb = self.output_path.stat().st_size / (1024 * 1024)
+            frames_info = f"{self._frame_count} frames, " if self._backend != "macos:screencapture" else ""
             self.log_fn(
                 f"[record] Saved video -> {self.output_path} "
-                f"({self._frame_count} frames, {dur:.1f}s, {mb:.2f} MB, backend={self._backend})"
+                f"({frames_info}{dur:.1f}s, {mb:.2f} MB, backend={self._backend})"
             )
             return self.output_path
         self.log_fn(f"[record] Stopped recorder with no output video ({self._frame_count} frames).")
