@@ -131,10 +131,20 @@ def invite_friend_and_create_online_game(
                 time.sleep(0.9)
                 continue
 
-            # 3C. Friend is invited & sides are set -> click CREATE GAME (left half x=0.790 avoids Steam overlay toast!)
-            print(f"[online_invite] Invited '{friend_name}' as opponent -> clicking CREATE GAME (0.790, 0.930)", flush=True)
-            _req(f"{hud_url}/api/click_norm", {"nx": 0.790, "ny": 0.930, "label": "Create Online Game"})
-            time.sleep(2.2)
+            # 3C. Friend is invited & sides are set -> click CREATE GAME (left half x=0.770 avoids Steam overlay toast!)
+            #     and verify we actually left ONLINE CREATE GAME onto GAME LIST!
+            for cx_create in (0.770, 0.790, 0.820):
+                print(
+                    f"[online_invite] Invited '{friend_name}' as opponent -> clicking CREATE GAME ({cx_create:.3f}, 0.930)",
+                    flush=True,
+                )
+                _req(f"{hud_url}/api/click_norm", {"nx": cx_create, "ny": 0.930, "label": "Create Online Game"})
+                time.sleep(2.2)
+                f_chk = _capture_raw(hud_url)
+                if f_chk is not None:
+                    chk_flat = _flat(" ".join(t for t, _, _ in ocr_roi(perceptor, f_chk, [0.02, 0.01, 0.60, 0.12])))
+                    if "onlinecreategame" not in chk_flat:
+                        return True
             return True
 
         # 4. Online Game List -> click CREATE GAME (make sure Active Games tab is shown or click CREATE GAME directly)
