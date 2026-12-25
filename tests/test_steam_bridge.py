@@ -6176,6 +6176,61 @@ def test_online_player_ratings_screen_classified_as_game_over_and_clicks_end_gam
     assert clicks[0][0] == 0.38 and clicks[0][1] == 0.65 and clicks[0][2] == "Dismiss Online Game Over"
 
 
+def test_sync_ussr_missile_envy_ar_event_grants_3_ops_and_locks_us_to_card_49(monkeypatch):
+    """Match 5 T4 AR1 regression: USSR plays #49 Missile Envy as Event -> steals US #44 Bear Trap (3 Ops)
+    -> places 3 Influence -> US MUST be locked to playing #49 Missile Envy on US T4 AR1!"""
+    from scripts import play_vs_steam_ai as pvs
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 4,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "vp": -7,
+            "defcon": 2,
+            "us_hand": [18, 22, 30, 37, 44, 68, 69, 79],
+            "ussr_hand": [49, 1, 2, 3],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"81": [0, 2], "79": [1, 2], "64": [0, 2]})
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(body["side"], int(body["card_id"]))
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(int(body["flat_action_id"]))}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    gl = [
+        "Turn4,USSRAR1",
+        "MissileEnvy",
+        "Event:MissileEnvy",
+        "USrevealsBearTrap*",
+        "Place Influence (3 Ops):",
+        "USSR +1 in Chile [0][3]",
+        "USSR +1 in Brazil [1][3]",
+        "USSR+1 inMexico[0][3]",
+    ]
+    assert pvs._sync_ussr_from_gamelog_lines("http://mock", gl, bridge.summary()) is True
+    sh = bridge.summary()
+    assert sh["decision_player"] == "US"
+    assert sh["decision_type"] == "SELECT_CARD"
+    # US MUST have received #49 Missile Envy and be forced to play ONLY #49 on T4 AR1!
+    legal_cids = [int(a["target_card_id"]) for a in bridge.legal_actions() if a.get("target_card_id") is not None]
+    assert legal_cids == [49], f"Expected US locked to [#49 Missile Envy], got {legal_cids}"
+    assert sh["countries"].get("81") == [0, 3]
+    assert sh["countries"].get("79") == [1, 3]
+    assert sh["countries"].get("64") == [0, 3]
+
+
 
 
 

@@ -1022,12 +1022,39 @@ def _sync_ussr_from_gamelog_lines(
         "influence": ("play_mode_ops_influence", "op_mode_influence"),
         "event": ("play_mode_event", "play_mode_event_first"),
     }
-    for _ in range(5):
+    _EVENT_GRANTS_OPS_CARDS: frozenset[int] = frozenset({26, 32, 47, 49, 57, 62, 107})
+    for _ in range(6):
         summary = _req(f"{engine_url}/summary")
-        if summary["decision_player"] != "USSR":
-            break
         dt = str(summary["decision_type"])
         cur_rcid = int(summary.get("resolving_card_id", 0))
+        # Missile Envy (#49) played by USSR on an Action Round when US had tied highest-Op cards:
+        # Steam ALREADY finished the exchange ('USrevealsBearTrap*') and USSR's follow-up Ops in `lines`,
+        # so commit US's revealed given card here to hand control straight back to USSR SELECT_OP_MODE!
+        if summary["decision_player"] == "US" and dt == "SELECT_CARD" and cur_rcid == 49:
+            rev_cids = _extract_revealed_ussr_cards(lines, excluded_ids={49})
+            rev_cid = rev_cids[0] if rev_cids else None
+            if rev_cid is None:
+                for r_idx, r_ln in enumerate(lines):
+                    if "reveals" in r_ln.lower():
+                        after_r = re.sub(r"^.*?reveals\s*", "", r_ln, flags=re.IGNORECASE).strip()
+                        cands_r = [after_r] + ([f"{after_r} {lines[r_idx + 1]}".strip()] if r_idx + 1 < len(lines) else [])
+                        for ct_r in cands_r:
+                            mr = _safe_match_card(ct_r, min_score=0.72, excluded_ids={49})
+                            if mr is not None:
+                                rev_cid = int(mr[0])
+                                break
+                        if rev_cid is not None:
+                            break
+            if rev_cid is not None:
+                _req(f"{engine_url}/ensure_card_in_hand", {"side": "US", "card_id": rev_cid})
+                rec_me_us = _commit_legal(
+                    engine_url, lambda a, tc=rev_cid: a.get("target_card_id") == tc, f"US MissileEnvy Give #{rev_cid}"
+                )
+                if rec_me_us is not None:
+                    continue
+            break
+        if summary["decision_player"] != "USSR":
+            break
         if dt == "SELECT_CARD" and cur_rcid != 0:
             # Multi-card USSR event (e.g. UN Intervention #32 pairing with a US-event card like NORAD* #106!)
             paired_cid = _extract_paired_card_from_gamelog(lines, us_hand_ids | {cur_rcid})
@@ -1041,16 +1068,17 @@ def _sync_ussr_from_gamelog_lines(
                 break
             continue
         if dt in ("SELECT_PLAY_MODE", "SELECT_OP_MODE"):
-            # For UN Intervention (#32) played as Event + paired Ops card, SELECT_PLAY_MODE must choose EVENT first,
-            # while the subsequent SELECT_OP_MODE (for the paired card's Ops) chooses `mode` (influence/coup/realign)!
-            # Likewise for ABM Treaty (#57) played at DEFCON <= 2 to coup a battleground: USSR MUST have played
-            # ABM Treaty as EVENT (+1 DEFCON -> 3, then 4 Ops coup) rather than pure OPS_COUP (which would be DEFCON 1 suicide!).
+            # For Event-grants-Ops cards (#32 UN Intervention, #49 Missile Envy, #47 Junta, #57 ABM Treaty,
+            # #26 CIA Created, #62 Lone Gunman, #107 Che), Playdek's Game Log prints `Event: <Card>` followed by
+            # the event-granted `Place Influence / Coup / Realignment`. SELECT_PLAY_MODE MUST pick EVENT first
+            # (so e.g. Missile Envy steals US's highest-Op card and locks US to play #49 next AR!), and then the
+            # subsequent SELECT_OP_MODE picks `mode` (`influence` / `coup` / `realign`)!
             cur_mode = mode
             pend_cid = int(summary.get("pending_op_card_id", 0))
-            if (
-                dt == "SELECT_PLAY_MODE"
-                and pend_cid == 32
-                and ("event:" in low_ns or ("unintervention" in low_ns and "plays" in low_ns))
+            if dt == "SELECT_PLAY_MODE" and pend_cid in _EVENT_GRANTS_OPS_CARDS and (
+                "event:" in low_ns
+                or (pend_cid == 32 and "unintervention" in low_ns and "plays" in low_ns)
+                or (pend_cid == 49 and "reveals" in low_ns)
             ):
                 cur_mode = "event"
             elif (

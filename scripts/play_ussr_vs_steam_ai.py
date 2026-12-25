@@ -753,8 +753,11 @@ def _sync_us_from_gamelog_lines(
                 "US SelectCard NonScoring Fallback",
             ) or _commit_legal(engine_url, lambda a: a.get("ui_intent") == "select_card", "US SelectCard Fallback")
 
-    # 3. Determine Play Mode / Op Mode (handle UN Intervention #32 paired-card Event BEFORE bare Ops!)
+    # 3. Determine Play Mode / Op Mode (handle Event-grants-Ops cards like #32 UN Intervention, #49 Missile Envy,
+    #    #47 Junta, #57 ABM Treaty, #26 CIA Created, #62 Lone Gunman, #67 Grain Sales, #107 Che BEFORE bare Ops!)
+    _EVENT_GRANTS_OPS_CARDS: frozenset[int] = frozenset({26, 32, 47, 49, 57, 62, 67, 107})
     un_paired_mode: str | None = None
+    event_followup_mode: str | None = None
     if cid == 32 and "eventunintervention" in flat:
         mode = "event"
         if "coup" in flat:
@@ -778,6 +781,14 @@ def _sync_us_from_gamelog_lines(
                 mode = "event"
             else:
                 mode = "influence"
+        if (
+            cid in _EVENT_GRANTS_OPS_CARDS
+            and cid != 32
+            and mode in ("influence", "coup", "realign")
+            and ("event:" in low or "event:" in flat or (cid == 49 and "reveals" in flat))
+        ):
+            event_followup_mode = mode
+            mode = "event"
 
     summary = _req(f"{engine_url}/summary")
     # Grain Sales to Soviets (#67): when Playdek's modal shows US playing card #67 itself (not a stolen USSR card)
@@ -802,20 +813,57 @@ def _sync_us_from_gamelog_lines(
             "realign": ("play_mode_ops_realign", "op_mode_realign"),
             "space": ("play_mode_space",),
         }
-        want_sems = sem_map.get(mode, ("play_mode_ops_influence", "op_mode_influence"))
+        want_mode = event_followup_mode if (event_followup_mode and summary.get("decision_type") == "SELECT_OP_MODE") else mode
+        want_sems = sem_map.get(want_mode, ("play_mode_ops_influence", "op_mode_influence"))
         hit = _commit_legal(
             engine_url,
             lambda a, ws=want_sems: a.get("semantic_button") in ws,
-            f"US Mode={mode}",
+            f"US Mode={want_mode}",
         )
         if hit is None:
             hit = _commit_legal(
                 engine_url,
                 lambda a: a.get("semantic_button") in ("play_mode_ops_influence", "op_mode_influence"),
-                f"US ModeFallback({mode})",
+                f"US ModeFallback({want_mode})",
             )
         if hit is None:
-            _commit_legal(engine_url, lambda a: True, f"US ModeFallback({mode})")
+            _commit_legal(engine_url, lambda a: True, f"US ModeFallback({want_mode})")
+        # If Event-grants-Ops (e.g. Missile Envy #49 / Junta #47 / ABM Treaty #57) transitioned into
+        # USSR tied-card give or US SELECT_OP_MODE, advance straight into US's follow-up Ops mode!
+        if event_followup_mode is not None:
+            sh_ef = _req(f"{engine_url}/summary")
+            if (
+                sh_ef.get("decision_player") == "USSR"
+                and sh_ef.get("decision_type") == "SELECT_CARD"
+                and int(sh_ef.get("resolving_card_id") or 0) == 49
+            ):
+                rev_u_cid: int | None = None
+                for r_idx, r_ln in enumerate(lines):
+                    if "reveals" in r_ln.lower():
+                        after_r = re.sub(r"^.*?reveals\s*", "", r_ln, flags=re.IGNORECASE).strip()
+                        cands_r = [after_r] + ([f"{after_r} {lines[r_idx + 1]}".strip()] if r_idx + 1 < len(lines) else [])
+                        for ct_r in cands_r:
+                            mr = _match_card_id(ct_r, excluded_ids=era_excl | {49}, min_score=0.72)
+                            if mr is not None:
+                                rev_u_cid = int(mr)
+                                break
+                        if rev_u_cid is not None:
+                            break
+                if rev_u_cid is not None:
+                    _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": rev_u_cid})
+                    _commit_legal(
+                        engine_url,
+                        lambda a, tc=rev_u_cid: a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
+                        f"USSR MissileEnvy Give #{rev_u_cid}",
+                    )
+                    sh_ef = _req(f"{engine_url}/summary")
+            if sh_ef.get("decision_player") == "US" and sh_ef.get("decision_type") == "SELECT_OP_MODE":
+                ef_sems = sem_map.get(event_followup_mode, ("op_mode_influence", "play_mode_ops_influence"))
+                _commit_legal(
+                    engine_url,
+                    lambda a, ws=ef_sems: a.get("semantic_button") in ws,
+                    f"US EventFollowupMode={event_followup_mode}",
+                )
 
     # UN Intervention (#32) Event: extract & commit US's paired opponent-event card (e.g. 'USplaysDe-Stalinization*')
     # and then commit the paired card's OpMode (influence / coup / realign) so shadow removes the real paired card
