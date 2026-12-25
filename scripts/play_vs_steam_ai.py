@@ -384,6 +384,84 @@ def _read_grain_sales_stolen_card(
     return None
 
 
+def _classify_us_die_panel(die_texts: list[str], top_txt: str = "") -> str:
+    """Classify Playdek's right-hand die panel OCR text into 'preview', 'result', or 'unknown'.
+
+    Always checked BEFORE reading OpenCV die pips so a blue/red Asia map tile or unrolled
+    Result Preview screen can NEVER prematurely commit a fake die=1 before clicking Roll.
+    """
+    die_joined = " ".join(str(t).lower() for t in (die_texts or []))
+    die_flat = re.sub(r"[^a-z]", "", die_joined)
+    top_low = str(top_txt or "").lower()
+    has_result = any(
+        k in die_flat
+        for k in (
+            "resultsummary",
+            "success",
+            "failed",
+            "failure",
+            "victory",
+            "defeat",
+            "wins",
+            "nochange",
+            "escaped",
+            "remains",
+        )
+    )
+    is_preview = (
+        any(
+            k in die_flat
+            for k in (
+                "resultpreview",
+                "operationssummary",
+                "coupdefense",
+                "realignmentpreview",
+                "rolldie",
+                "rolldice",
+                "attemptspace",
+            )
+        )
+        or "roll" in top_low
+    ) and not has_result
+    if is_preview:
+        return "preview"
+    if has_result:
+        return "result"
+    return "unknown"
+
+
+def _is_own_just_played_card_modal(
+    shadow: dict[str, Any],
+    modal_kind: str,
+    modal_card_id: int | None,
+    hud_active_side: str | None = None,
+    own_side: str = "US",
+) -> tuple[bool, int | None]:
+    """Return (True, last_sel_cid) when a visible result modal belongs to own_side's just-played card.
+
+    Scans the full shadow history backwards (not just history[-5:]) so multi-step ResolveEventFirst
+    plays (e.g. #11 Korean War -> EVENT -> WAR_EVENT -> OpMode COUP -> PointNode -> Roll COUP,
+    which takes 6+ history entries) are NEVER misattributed to the opponent on the next AR!
+    """
+    if shadow.get("waiting_for_die") is not None or shadow.get("decision_type") != "SELECT_CARD":
+        return False, None
+    last_sel_side: str | None = None
+    last_sel_cid: int | None = None
+    for rec in reversed(shadow.get("history", [])):
+        m_sel = re.search(r"SelectCard #(\d+)", str(rec.get("action_name", "")))
+        if m_sel:
+            last_sel_side = str(rec.get("side", ""))
+            last_sel_cid = int(m_sel.group(1))
+            break
+    if last_sel_side != own_side:
+        return False, last_sel_cid
+    if (modal_card_id is not None and int(modal_card_id) == last_sel_cid) or (
+        modal_kind == "space_result" and hud_active_side == own_side
+    ):
+        return True, last_sel_cid
+    return False, last_sel_cid
+
+
 _PENDING_DEFCON_JUMP: int | None = None
 _PENDING_VP_JUMP: int | None = None
 _PENDING_VP_JUMP_COUNT: int = 0
@@ -4507,23 +4585,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 # CRITICAL EXCEPTION: when `shadow["decision_type"] != "SELECT_CARD"` (e.g. US played Lone Gunman #62 or
                 # Che #107 with ResolveEventFirst and shadow is actively waiting for USSR's event Coup/Ops!), this modal
                 # IS USSR's event action (and may drop DEFCON 3->2!) — NEVER dismiss it without syncing into shadow!
-                last_sel_side: str | None = None
-                last_sel_cid: int | None = None
-                for rec in reversed(shadow.get("history", [])[-5:]):
-                    m_sel = re.search(r"SelectCard #(\d+)", str(rec.get("action_name", "")))
-                    if m_sel:
-                        last_sel_side = str(rec.get("side", ""))
-                        last_sel_cid = int(m_sel.group(1))
-                        break
-                if (
-                    shadow.get("waiting_for_die") is None
-                    and shadow.get("decision_type") == "SELECT_CARD"
-                    and last_sel_side == "US"
-                    and (
-                        (modal_card_id is not None and modal_card_id == last_sel_cid)
-                        or (modal_kind == "space_result" and hud.get("active_side") == "US")
-                    )
-                ):
+                is_own_modal, last_sel_cid = _is_own_just_played_card_modal(
+                    shadow,
+                    modal_kind,
+                    modal_card_id,
+                    hud_active_side=hud.get("active_side"),
+                    own_side="US",
+                )
+                if is_own_modal:
                     print(
                         f"[vs_ai] Modal '{modal_kind}' card #{modal_card_id} belongs to US's just-played card (#{last_sel_cid}) -> dismissing only",
                         flush=True,
@@ -5063,20 +5132,23 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         # 4. US Die Roll (Coup / Space / War / Realignment / Olympic / Summit / Trap)
         if shadow.get("waiting_for_die"):
             roll_info = shadow["waiting_for_die"]
+            rtype = str(roll_info.get("roll_type", "")).upper()
             needs_two = bool(roll_info.get("needs_two_dice", False))
 
             # 4a. Fast 0.2ms Space Race path (no slow full-modal OCR over 45 lines of Space Race table text!)
-            if roll_info.get("roll_type") == "SPACE_RACE":
-                pip_val = count_playdek_die_pips(frame, roi=(0.838, 0.585, 0.892, 0.656))
-                if pip_val is not None:
-                    rec = _req(f"{engine_url}/commit_die_roll", {"roller_die": pip_val, "opp_die": 0})["record"]
-                    print(f"[vs_ai] US Space Race OpenCV die={pip_val} -> {rec['action_name']} (VP={rec['vp']})", flush=True)
-                    mx, my = find_modal_confirm_xy(frame)
-                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "US Space Continue"})
-                    waits = 0
-                    time.sleep(0.8)
-                    continue
+            # Require the modal confirm circle to be visible first so a bare map tile in Indonesia/Australia
+            # can NEVER false-trigger a Space Race die pip before the modal finishes opening!
+            if rtype == "SPACE_RACE":
                 if _has_glowing_right_circle(frame) or has_modal_confirm_circle(frame):
+                    pip_val = count_playdek_die_pips(frame, roi=(0.838, 0.585, 0.892, 0.656))
+                    if pip_val is not None:
+                        rec = _req(f"{engine_url}/commit_die_roll", {"roller_die": pip_val, "opp_die": 0})["record"]
+                        print(f"[vs_ai] US Space Race OpenCV die={pip_val} -> {rec['action_name']} (VP={rec['vp']})", flush=True)
+                        mx, my = find_modal_confirm_xy(frame)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "US Space Continue"})
+                        waits = 0
+                        time.sleep(0.8)
+                        continue
                     mx, my = find_modal_confirm_xy(frame)
                     print(f"[vs_ai] Rolling/continuing US Space Race die -> ({mx:.3f}, {my:.3f})", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Roll US Space Die"})
@@ -5094,25 +5166,15 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 time.sleep(0.7)
                 continue
 
-            # 4b. Fast 0.2ms single-die check for Coup / War / Trap (die face only appears in Result Summary, never in Preview!)
-            if not needs_two:
-                fast_pip = count_playdek_die_pips(frame)
-                if fast_pip is not None:
-                    rec = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(fast_pip), "opp_die": 0})["record"]
-                    print(f"[vs_ai] US Fast OpenCV die={fast_pip} -> {rec['action_name']} (VP={rec['vp']}, DEFCON={rec['defcon']})", flush=True)
-                    mx, my = find_modal_confirm_xy(frame)
-                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "US Die Continue"})
-                    waits = 0
-                    time.sleep(0.85)
-                    continue
-
-            # Only scan the compact right-hand die panel [0.58..0.92, 0.20..0.68] instead of the whole map!
+            # 4b. ALWAYS scan the compact right-hand die panel [0.58..0.92, 0.20..0.68] BEFORE reading
+            # OpenCV die pips so Result Preview (or a bare Asia map tile while the modal fades in) can
+            # NEVER prematurely commit a fake die=1 before Roll is clicked!
             die_items = ocr_roi(perceptor, frame, [0.58, 0.20, 0.92, 0.68])
             die_texts = [t for t, _, _ in die_items]
             die_joined = " ".join(t.lower() for t in die_texts)
-            die_flat = re.sub(r"[^a-z]", "", die_joined)
+            panel_state = _classify_us_die_panel(die_texts, top_txt)
 
-            if "resultpreview" in die_flat or "roll" in top_txt:
+            if panel_state == "preview":
                 mx, my = find_modal_confirm_xy(frame)
                 print(f"[vs_ai] US Die Preview ({roll_info['roll_type']} {roll_info['target_country']}) -> Roll ({mx:.3f}, {my:.3f})", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Roll US Die"})
@@ -5120,7 +5182,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 time.sleep(1.8)
                 continue
 
-            if any(k in die_flat for k in ("resultsummary", "success", "failed", "failure", "victory", "wins", "nochange", "escaped", "remains")):
+            if panel_state == "result":
                 d1: int | None = None
                 d2: int | None = None
                 if needs_two:
@@ -5140,7 +5202,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     if d1 is None or d2 is None:
                         d1, d2 = (d1 or 4), (d2 or 3)
                 else:
-                    if str(w_die.get("roll_type", "")).upper() == "WAR_EVENT":
+                    if rtype == "WAR_EVENT":
                         # War outcomes (#36 Brush War, #24 Indo-Pakistani War) are binary: Playdek's explicit
                         # 'VICTORY' / 'DEFEAT' banner text overrides any miscounted die pip!
                         has_vic_u = any(k in die_joined for k in ("victory", "success"))
@@ -5151,6 +5213,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             d1 = 6
                     if d1 is None:
                         d1 = count_playdek_die_pips(frame)
+                    if d1 is None and rtype == "WAR_EVENT":
+                        d1 = count_playdek_die_pips(frame, roi=(0.48, 0.32, 0.88, 0.64))
+                    if d1 is None and rtype == "WAR_EVENT":
+                        d1 = count_playdek_die_pips(frame, roi=(0.14, 0.24, 0.88, 0.66))
                     if d1 is None:
                         parsed = parse_die_rolls_from_text(die_texts, needs_two_dice=False)
                         d1 = parsed.roller_die or (5 if "success" in die_joined or "victory" in die_joined else 2)
@@ -5182,7 +5248,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 print(f"[vs_ai] Die modal not shown after {waits} waits -> auto-committed fallback die ({rec['action_name']})", flush=True)
                 waits = 0
                 continue
-            if _has_glowing_right_circle(frame) or has_modal_confirm_circle(frame):
+            if waits >= 1 and (_has_glowing_right_circle(frame) or has_modal_confirm_circle(frame)):
                 mx, my = find_modal_confirm_xy(frame)
                 _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Roll/Dismiss Die Circle"})
                 waits += 1

@@ -1584,22 +1584,22 @@ def run_ussr_vs_steam_ai(
         if die_wait and die_wait.get("actor") == "USSR":
             rtype = str(die_wait.get("roll_type", "COUP")).upper()
             needs_two = bool(die_wait.get("needs_two_dice", False))
-            # Fast 0.2ms Space Race path: on Playdek's Space Race Preview modal no die is drawn yet (`pips is None`),
-            # so click Roll first; once the red die appears at `(0.838, 0.585, 0.892, 0.656)`, read exact pips & dismiss!
+            # Fast 0.2ms Space Race path: require the modal confirm circle first so a bare map tile in
+            # Indonesia/Australia can never trigger a Space Race pip before the modal opens.
             if rtype == "SPACE_RACE":
-                sp_pips = count_playdek_die_pips(frame, roi=(0.838, 0.585, 0.892, 0.656))
-                if sp_pips is not None:
-                    rec = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(sp_pips), "opp_die": 0})["record"]
-                    print(
-                        f"[vs_ai_ussr] USSR Space Race OpenCV die={sp_pips} -> {rec['action_name']} (VP={rec['vp']}, DEFCON={rec['defcon']})",
-                        flush=True,
-                    )
-                    mx, my = find_modal_confirm_xy(frame)
-                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss USSR Space Result"})
-                    time.sleep(0.85)
-                    waits = 0
-                    continue
                 if has_modal_confirm_circle(frame):
+                    sp_pips = count_playdek_die_pips(frame, roi=(0.838, 0.585, 0.892, 0.656))
+                    if sp_pips is not None:
+                        rec = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(sp_pips), "opp_die": 0})["record"]
+                        print(
+                            f"[vs_ai_ussr] USSR Space Race OpenCV die={sp_pips} -> {rec['action_name']} (VP={rec['vp']}, DEFCON={rec['defcon']})",
+                            flush=True,
+                        )
+                        mx, my = find_modal_confirm_xy(frame)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss USSR Space Result"})
+                        time.sleep(0.85)
+                        waits = 0
+                        continue
                     mx, my = find_modal_confirm_xy(frame)
                     print(f"[vs_ai_ussr] USSR Space Race Preview -> Roll ({mx:.3f}, {my:.3f})", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Roll USSR Space Die"})
@@ -2223,6 +2223,31 @@ def run_ussr_vs_steam_ai(
                     waits = 0
                     time.sleep(0.85)
                     continue
+                # Guard: never misattribute USSR's OWN just-played AR card modal (even after a 6+ step
+                # ResolveEventFirst sequence!) to US when shadow has already advanced to US SELECT_CARD.
+                if (
+                    shadow.get("waiting_for_die") is None
+                    and shadow.get("decision_type") == "SELECT_CARD"
+                    and modal_cid is not None
+                ):
+                    _last_u_side: str | None = None
+                    _last_u_cid: int | None = None
+                    for _rec_u in reversed(shadow.get("history", [])):
+                        _m_u = re.search(r"SelectCard #(\d+)", str(_rec_u.get("action_name", "")))
+                        if _m_u:
+                            _last_u_side = str(_rec_u.get("side", ""))
+                            _last_u_cid = int(_m_u.group(1))
+                            break
+                    if _last_u_side == "USSR" and int(modal_cid) == _last_u_cid:
+                        mx, my = find_modal_confirm_xy(frame)
+                        print(
+                            f"[vs_ai_ussr] Modal '{modal_kind}' card #{modal_cid} belongs to USSR's just-played card (#{_last_u_cid}) -> dismissing only",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss Own {modal_kind}"})
+                        waits = 0
+                        time.sleep(0.85)
+                        continue
                 if modal_kind in (
                     "coup_result",
                     "realign_result",

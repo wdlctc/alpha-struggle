@@ -6444,6 +6444,75 @@ def test_ussr_south_african_unrest_waits_for_dialog_and_selects_stage1_branch(mo
     assert sh_p2["phase"] == "ACTION_ROUND" and int(sh_p2["ar"]) == 1
 
 
+def test_classify_us_die_panel_blocks_premature_preview_and_accepts_result_summary():
+    """Match 6 regression (T1 AR2 Malaysia, T1 AR3 Egypt, T3 AR1 Iran):
+    Result Preview / bare map OCR must NEVER be classified as 'result', so OpenCV die-pip
+    detection cannot prematurely commit a fake die=1 before Roll is clicked."""
+    from scripts.play_vs_steam_ai import _classify_us_die_panel
+
+    # Preview modals (before clicking Roll)
+    assert _classify_us_die_panel(["Result Preview", "Malaysia", "Operations Summary", "Coup Defense"]) == "preview"
+    assert _classify_us_die_panel(["Operations Summary", "Egypt", "2 Ops"]) == "preview"
+    assert _classify_us_die_panel(["Iran"], top_txt="Roll Die for Coup Attempt") == "preview"
+    assert _classify_us_die_panel(["Realignment Preview", "Thailand"]) == "preview"
+
+    # Bare map / modal still fading in -> unknown (never commits a die!)
+    assert _classify_us_die_panel(["Thailand", "Burma", "India"]) == "unknown"
+    assert _classify_us_die_panel([]) == "unknown"
+
+    # Result Summary modals (after clicking Roll) -> result
+    assert _classify_us_die_panel(["Result Summary", "Malaysia", "Success"]) == "result"
+    assert _classify_us_die_panel(["Result Summary", "Egypt", "Failed"], top_txt="Roll Die") == "result"
+    assert _classify_us_die_panel(["Korean War", "Victory"]) == "result"
+    assert _classify_us_die_panel(["Korean War", "Defeat"]) == "result"
+    assert _classify_us_die_panel(["Realignment", "No Change"]) == "result"
+    assert _classify_us_die_panel(["Quagmire", "Escaped"]) == "result"
+
+
+def test_is_own_just_played_card_modal_handles_multistep_resolve_event_first():
+    """Match 6 T1 AR2->AR3 regression: US played #11 Korean War with ResolveEventFirst (6 history
+    entries: SelectCard #11 -> EVENT -> Roll WAR_EVENT -> OpMode COUP -> PointNode #38 -> Roll COUP).
+    Previously history[-5:] missed SelectCard #11, causing US's own #11 coup_result modal to be
+    misattributed as USSR's T1 AR3 play instead of dismissed!"""
+    from scripts.play_vs_steam_ai import _is_own_just_played_card_modal
+
+    shadow_after_kw = {
+        "waiting_for_die": None,
+        "decision_type": "SELECT_CARD",
+        "decision_player": "USSR",
+        "history": [
+            {"side": "USSR", "action_name": "SelectCard #9 (Vietnam Revolts)"},
+            {"side": "US", "action_name": "SelectCard #11 (Korean War)"},
+            {"side": "US", "action_name": "Resolution: EVENT"},
+            {"side": "USSR", "action_name": "Roll WAR_EVENT: 6"},
+            {"side": "US", "action_name": "Resolution: OPS_COUP / OpMode: COUP"},
+            {"side": "US", "action_name": "PointNode #38 (Malaysia)"},
+            {"side": "US", "action_name": "Roll COUP: 1"},
+        ],
+    }
+    # Own lingering #11 coup_result modal -> MUST be detected and dismissed!
+    assert _is_own_just_played_card_modal(shadow_after_kw, "coup_result", 11) == (True, 11)
+    # Opponent's real T1 AR3 card (#105 Special Relationship) -> MUST NOT be dismissed!
+    assert _is_own_just_played_card_modal(shadow_after_kw, "coup_result", 105) == (False, 11)
+
+    # Active opponent event resolution (decision_type != SELECT_CARD, e.g. Lone Gunman #62 / Che #107) -> NEVER dismiss!
+    shadow_active_event = dict(shadow_after_kw, decision_type="OP_MODE")
+    assert _is_own_just_played_card_modal(shadow_active_event, "coup_result", 11) == (False, None)
+
+    # When USSR was the last SelectCard #, never treat as US's own modal
+    shadow_after_ussr = {
+        "waiting_for_die": None,
+        "decision_type": "SELECT_CARD",
+        "decision_player": "USSR",
+        "history": [
+            {"side": "US", "action_name": "SelectCard #11 (Korean War)"},
+            {"side": "USSR", "action_name": "SelectCard #105 (Special Relationship)"},
+        ],
+    }
+    assert _is_own_just_played_card_modal(shadow_after_ussr, "coup_result", 105) == (False, 105)
+
+
+
 
 
 
