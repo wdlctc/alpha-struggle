@@ -782,12 +782,12 @@ def accept_online_invite(
                 time.sleep(1.2)
                 continue
 
-        # Safety: if we ever landed on public 'FIND GAMES' tab instead of private 'GAME LIST' -> click GAME LIST!
-        if "findgames" in flat_all and "gamelist" in flat_all:
-            gl_hit = _find_text_xy(items, ("game list", "gamelist"))
-            if gl_hit:
-                log_fn(f"[menu:online] Switching from public FIND GAMES tab -> GAME LIST {gl_hit}")
-                _click(hud_url, gl_hit[0], gl_hit[1], "Switch To Game List Tab")
+        # Safety: if we ever landed on public 'FIND GAMES' screen instead of private Online Lobby -> click BACK!
+        if "findgames" in flat_all and "back" in flat_all:
+            b_hit = _find_text_xy(items, ("back",))
+            if b_hit:
+                log_fn(f"[menu:online] Exiting public FIND GAMES screen -> BACK {b_hit}")
+                _click(hud_url, b_hit[0], b_hit[1], "Back From Find Games")
                 time.sleep(1.2)
                 continue
 
