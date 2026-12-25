@@ -5074,7 +5074,16 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 and not is_us_ready
             ):
                 waits += 1
-                time.sleep(0.35)
+                if waits % 10 == 0:
+                    print(
+                        f"[vs_ai] Waiting for Steam AR{live_ar} to finish transitioning to shadow AR{sh_ar} (waits={waits}, top={top_txt!r})",
+                        flush=True,
+                    )
+                    if any(k in modal_low for k in ("set defcon", "defcon status")):
+                        h_d, w_d = frame.shape[:2]
+                        cx_d = round(0.5 + (0.954 - 0.5) * min(1.0, (4.0 / 3.0) / max(float(w_d) / float(h_d), 0.5)), 4)
+                        _req(f"{hud_url}/api/click_norm", {"nx": cx_d, "ny": 0.420, "label": "Recover Stuck SetDEFCON Checkmark"})
+                time.sleep(0.50)
                 continue
 
             # If shadow is still in HEADLINE while Steam has already moved into ACTION_ROUND (e.g. Defectors canceled USSR Headline),
@@ -6571,6 +6580,15 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             btext, bxy = btn
             print(f"[vs_ai] [US T{turn} AR{prop['ar']}] Event Choice {prop['action_name']} -> '{btext}' {bxy}", flush=True)
             _req(f"{hud_url}/api/click_norm", {"nx": bxy[0], "ny": bxy[1], "label": f"Choice: {btext}"})
+            if intent == "defcon":
+                # Playdek's 'SET DEFCON' (#46 How I Learned to Stop Worrying) dialog only HIGHLIGHTS the chosen
+                # digit on click #1 — you MUST click the dialog's inner confirm checkmark (~0.878 at 16:10,
+                # ~0.954 at 4:3) to submit the new DEFCON level!
+                time.sleep(0.45)
+                h_d, w_d = frame.shape[:2]
+                cx_d = round(0.5 + (0.954 - 0.5) * min(1.0, (4.0 / 3.0) / max(float(w_d) / float(h_d), 0.5)), 4)
+                print(f"[vs_ai] Confirming SET DEFCON dialog checkmark -> ({cx_d:.3f}, 0.420)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": cx_d, "ny": 0.420, "label": f"Confirm SetDEFCON {btext}"})
             _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
             steps += 1
             waits = 0
