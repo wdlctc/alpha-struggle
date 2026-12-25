@@ -1,0 +1,584 @@
+[vs_ai] Connected to HUD=http://127.0.0.1:8770 Engine=http://127.0.0.1:8771 — playing US (AlphaStruggle (u=24600)) vs Steam AI (USSR)!
+[vs_ai] Auto-synced T1 US hand (8 cards): ['Truman Doctrine', 'Korean War', 'Formosan Resolution', 'Defectors', 'Suez Crisis', 'Romanian Abdication', 'Fidel', 'Blockade']
+[vs_ai] [US T1 AR0] PointNode #7 (West Germany) (x1, dx=+0.000, dy=+0.000) -> (0.431,0.177) | US win 31.1%
+[vs_ai] [US T1 AR0] PointNode #8 (France) (x1, dx=+0.000, dy=+0.000) -> (0.383,0.230) | US win 31.2%
+[vs_ai] [US T1 AR0] PointNode #10 (Italy) (x1, dx=+0.000, dy=+0.000) -> (0.438,0.269) | US win 31.1%
+[vs_ai] [US T1 AR0] PointNode #7 (West Germany) (x1, dx=+0.000, dy=+0.000) -> (0.431,0.177) | US win 31.1%
+[vs_ai] [US T1 AR0] PointNode #10 (Italy) (x1, dx=+0.000, dy=+0.000) -> (0.438,0.269) | US win 31.1%
+[vs_ai] [US T1 AR0] PointNode #10 (Italy) (x1, dx=+0.000, dy=+0.000) -> (0.438,0.269) | US win 31.2%
+[vs_ai] [US T1 AR0] PointNode #8 (France) (x1, dx=+0.000, dy=+0.000) -> (0.383,0.230) | US win 31.1%
+[vs_ai] [US T1 AR0] PointNode #25 (Iran) (x1, dx=+0.000, dy=+0.000) -> (0.617,0.362) | US win 31.6%
+[vs_ai] [US T1 AR0] PointNode #8 (France) (x1, dx=+0.000, dy=+0.000) -> (0.383,0.230) | US win 31.5%
+[vs_ai] Waiting on Steam ('even setup waitingfor opponenttodecide. u.k. e.genmany poland')...
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] [US T1 AR0] SelectCard #103 (Defectors) -> (0.462,0.887) | US win 32.0%
+[vs_ai] Headline card zoomed instead of opening menu -> closing preview (0.500, 0.450) & retrying
+[vs_ai] [US T1 AR0] SelectCard #103 (Defectors) -> (0.462,0.887) | US win 32.0%
+[vs_ai] Waiting on Steam ('even headline waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('even headline waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'even headline waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even headline waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('even ar1:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('even ar1:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Observed USSR modal 'coup_result': card=#34, country=#25, die=3/None
+[vs_ai] Shadow still in HEADLINE while Steam is AR1 -> dismissing AR1 'coup_result' modal (0.964, 0.420) before reading T1 Headline Game Log
+[vs_ai] Closing open Game Log popup [0.40..0.60] (after_gamelog_read) -> (0.500, 0.712)
+[vs_ai] Synced USSR -> Headline #31: SelectCard #31 (Red Scare/Purge) (VP=0, DEFCON=5)
+[vs_ai] Synced USSR -> SelectCard #34: SelectCard #34 (Nuclear Test Ban) (VP=0, DEFCON=5)
+[vs_ai] Synced USSR -> Mode=coup: Resolution: OPS_COUP / OpMode: COUP (VP=0, DEFCON=5)
+[vs_ai] Synced USSR -> Country #25: PointNode #25 (Iran) (VP=0, DEFCON=5)
+[vs_ai] Synced USSR die roll -> Roll COUP: 3 (VP=0, DEFCON=4)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] [US T1 AR1] SelectCard #12 (Romanian Abdication) -> (0.577,0.888) | US win 30.6%
+[vs_ai] [US T1 AR1] Resolution: OPS_INFLUENCE / OpMode: INFLUENCE -> 'Place Influence' [0.8652, 0.3879]
+[vs_ai] [US T1 AR1] PointNode #38 (Malaysia) (x1, dx=+0.000, dy=+0.000) -> (0.802,0.552) | US win 30.9%
+[vs_ai] Waiting on Steam ('even ar1:us waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('even ar2:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('even ar2:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'even ar2:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even ar2:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (24x) on 'even ar2:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Closing open Game Log popup [0.70..0.89] (after_gamelog_read) -> (0.795, 0.712)
+[vs_ai] Read USSR Game Log (T1 AR2 ACTION_ROUND): ['Turn 1,USSRAR2', 'COMECON*', 'PlaceInfluence(3Ops):', 'USSR+1 inIran[0][2]', 'USSR+2inPakistan[0][2]']
+[vs_ai] Synced USSR -> SelectCard #14: SelectCard #14 (Comecon) (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Mode=influence: Resolution: OPS_INFLUENCE / OpMode: INFLUENCE (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Country #25: PointNode #25 (Iran) (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Country #32: PointNode #32 (Pakistan) (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Country #32: PointNode #32 (Pakistan) (VP=0, DEFCON=4)
+[vs_ai] [US T1 AR2] SelectCard #35 (Formosan Resolution) -> (0.462,0.888) | US win 28.4%
+[vs_ai] [US T1 AR2] Resolution: OPS_INFLUENCE / OpMode: INFLUENCE -> 'Place Influence' [0.8655, 0.3555]
+[vs_ai] [US T1 AR2] PointNode #29 (Egypt) (x1, dx=+0.000, dy=+0.000) -> (0.512,0.408) | US win 28.1%
+[vs_ai] [US T1 AR2] PointNode #29 (Egypt) (x1, dx=+0.000, dy=+0.000) -> (0.512,0.408) | US win 28.2%
+[vs_ai] Waiting on Steam ('even ar2:us waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('even ar3:ussr waitingfor opponenttodecide.. e.genmany poland')...
+[vs_ai] Waiting on Steam ('even ar3:ussr waitingfor opponentto decide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'even ar3:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even ar3:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Banner Continue -> clicking [0.936, 0.7258]
+[vs_ai] Scrolling bottom Game Log bar right (attempt 1) -> drag (0.78->0.14, 0.972)
+[vs_ai] Closing open Game Log popup [0.53..0.72] (after_gamelog_read) -> (0.627, 0.712)
+[vs_ai] Read USSR Game Log (T1 AR3 ACTION_ROUND): ['Turn1,USSRAR3', 'De Gaulle Leads France', 'Event:DeGaulleLeadsFrance*', 'US-2 inFrance[1][o]', 'USSR+1 in France[1][1]', 'DeGaulleLeadsFrance*isnow', 'inplay.']
+[vs_ai] Synced USSR -> SelectCard #17: SelectCard #17 (De Gaulle Leads France) (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Mode=event: Resolution: EVENT (VP=0, DEFCON=4)
+[vs_ai] [US T1 AR3] SelectCard #8 (Fidel) -> (0.577,0.888) | US win 28.0%
+[vs_ai] [US T1 AR3] Resolution: OPS_INFLUENCE / OpMode: INFLUENCE -> 'Place Influence' [0.8655, 0.3555]
+[vs_ai] [US T1 AR3] PointNode #8 (France) (x1, dx=+0.000, dy=+0.000) -> (0.383,0.230) | US win 27.4%
+[vs_ai] [US T1 AR3] PointNode #8 (France) (x1, dx=+0.000, dy=+0.000) -> (0.383,0.230) | US win 27.7%
+[vs_ai] Waiting on Steam ('even ar3:us waitingfor opponenttodecide. u.k. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('even ar4:ussr waitingfor opponenttodecide.. e.genmany poland')...
+[vs_ai] Waiting on Steam ('even ar4:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'even ar4:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even ar4:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (24x) on 'even ar4:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Waiting on Steam ('even ar4:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Scrolling bottom Game Log bar right (attempt 1) -> drag (0.78->0.14, 0.972)
+[vs_ai] Closing open Game Log popup [0.53..0.72] (after_gamelog_read) -> (0.627, 0.712)
+[vs_ai] Read USSR Game Log (T1 AR4 ACTION_ROUND): ['Turn1,USSRAR4', 'Decolonization', 'Event:Decolonization', 'USSR+1 inIndonesia[0][1]', 'USSR+1inLaos/Cambodia', '[0][1]', 'USSR+1inThailand[0][1]', 'USSR+1 inVietnam[0][1]']
+[vs_ai] Synced USSR -> SelectCard #30: SelectCard #30 (Decolonization) (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Mode=event: Resolution: EVENT (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Country #39: PointNode #39 (Indonesia) (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Country #35: PointNode #35 (Laos/Cambodia) (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Country #36: PointNode #36 (Thailand) (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Country #37: PointNode #37 (Vietnam) (VP=0, DEFCON=4)
+[vs_ai] [US T1 AR4] SelectCard #10 (Blockade) -> (0.615,0.888) | US win 24.9%
+[vs_ai] [US T1 AR4] Resolution: OPS_COUP / OpMode: COUP -> 'Coup Attempt' [0.8655, 0.5199]
+[vs_ai] [US T1 AR4] PointNode #35 (Laos/Cambodia) (x1, dx=+0.000, dy=+0.000) -> (0.801,0.438) | US win 25.0%
+[vs_ai] US Die Preview (COUP Laos/Cambodia) -> Roll (0.964, 0.420)
+[vs_ai] US Die=1/0 -> Roll COUP: 1 (VP=0, DEFCON=4) | dismiss (0.964,0.420)
+[vs_ai] Waiting on Steam ('even ar4:us waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] [US T1 AR4] SelectCard #28 (Suez Crisis) -> (0.577,0.888) | US win 20.6%
+[vs_ai] In-event card confirm -> clicking 'Discard Suez Crisis' at [0.865, 0.4203]
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Synced USSR -> ModelAlign USSR Card #29: SelectCard #29 (East European Unrest) (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> ModelAlign EVENT_FIRST #29: Resolution: EVENT (VP=0, DEFCON=4)
+[vs_ai] Model-driven Event handoff ready (#29 East European Unrest) -> US POINT_NODE (rcid=29)
+[vs_ai] [US T1 AR5] PointNode #15 (Poland) (x1, dx=+0.000, dy=+0.000) -> (0.487,0.131) | US win 21.1%
+[vs_ai] [US T1 AR5] PointNode #19 (Romania) (x1, dx=+0.000, dy=+0.000) -> (0.529,0.222) | US win 20.9%
+[vs_ai] [US T1 AR5] PointNode #14 (East Germany) (x1, dx=+0.000, dy=+0.000) -> (0.444,0.131) | US win 20.9%
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingfor opponentto decide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'even ar5:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (24x) on 'even ar5:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (36x) on 'even ar5:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (48x) on 'even ar5:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (60x) on 'even ar5:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (72x) on 'even ar5:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (84x) on 'even ar5:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (96x) on 'even ar5:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (108x) on 'even ar5:ussr waitingforopponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even ar5:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Scrolling bottom Game Log bar right (attempt 1) -> drag (0.78->0.14, 0.972)
+[vs_ai] Closing open Game Log popup [0.53..0.72] (after_gamelog_read) -> (0.627, 0.712)
+[vs_ai] Read USSR Game Log (T1 AR5 ACTION_ROUND): ['Turn 1,USSRAR5', 'EastEuropeanUnrest', 'Event:EastEuropeanUnrest', 'USSR-1 inPoland[0][3]', 'USSR-1inRomania[0][2]', 'USSR-1inEastGermany[0][3]', 'PlaceInfluence(3Ops):', 'USSR+1inThailand[0][2]', 'USSR+2inlraq[0][3]']
+[vs_ai] Synced USSR -> Mode=influence: Resolution: OPS_INFLUENCE / OpMode: INFLUENCE (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Country #36: PointNode #36 (Thailand) (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Country #24: PointNode #24 (Iraq) (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Country #24: PointNode #24 (Iraq) (VP=0, DEFCON=4)
+[vs_ai] [US T1 AR5] SelectCard #19 (Truman Doctrine) -> (0.462,0.888) | US win 20.7%
+[vs_ai] [US T1 AR5] Resolution: OPS_COUP / OpMode: COUP -> 'Coup Attempt' [0.8655, 0.5195]
+[vs_ai] [US T1 AR5] PointNode #35 (Laos/Cambodia) (x1, dx=+0.000, dy=+0.000) -> (0.801,0.438) | US win 21.0%
+[vs_ai] US Die Preview (COUP Laos/Cambodia) -> Roll (0.964, 0.420)
+[vs_ai] US Die=1/0 -> Roll COUP: 1 (VP=0, DEFCON=4) | dismiss (0.964,0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('even ar6:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('even ar6:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'even ar6:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even ar6:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Still waiting (24x) on 'even ar6:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Synced USSR -> ModelAlign USSR Card #105: SelectCard #105 (Special Relationship) (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> ModelAlign EVENT_FIRST #105: Resolution: EVENT (VP=0, DEFCON=4)
+[vs_ai] Model-driven Event handoff ready (#105 Special Relationship) -> US POINT_NODE (rcid=105)
+[vs_ai] [US T1 AR6] PointNode #8 (France) (x1, dx=+0.000, dy=+0.000) -> (0.383,0.230) | US win 13.6%
+[vs_ai] Waiting on Steam ('even ar6:ussr waitingforopponenttodecide. u.k. e.genmany poland')...
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Scrolling bottom Game Log bar right (attempt 1) -> drag (0.78->0.14, 0.972)
+[vs_ai] Closing open Game Log popup [0.53..0.72] (after_gamelog_read) -> (0.627, 0.712)
+[vs_ai] Read USSR Game Log (T1 AR6 ACTION_ROUND): ['Turn 1,USSRAR6', 'Special Relationship', 'PlaceInfluence(2 Ops):', 'USSR+2 inFrance[3][3]', 'Event:SpecialRelationship', 'US +1 inFrance[4][3]']
+[vs_ai] Synced USSR -> Mode=influence: Resolution: OPS_INFLUENCE / OpMode: INFLUENCE (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Country #8: PointNode #8 (France) (VP=0, DEFCON=4)
+[vs_ai] Synced USSR -> Country #8: PointNode #8 (France) (VP=0, DEFCON=4)
+[vs_ai] Pre-AR6 board alignment: updated 1 countries (pop=28, China=USSR)
+[vs_ai] [US T1 AR6] SelectCard #11 (Korean War) -> (0.500,0.888) | US win 18.4%
+[vs_ai] [US T1 AR6] Resolution: EVENT -> 'ResolveEventFirst' [0.866, 0.2898]
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Waiting on Steam ('even ar6:us waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Observed USSR modal 'war_result': card=#11, country=#44, die=3/None
+[vs_ai] Synced USSR die roll -> Roll WAR_EVENT: 3 (VP=0, DEFCON=4)
+[vs_ai] 'Select Use For Event/Ops Card' -> clicking floating card (0.742, 0.750)
+[vs_ai] [US T1 AR6] Resolution: OPS_COUP / OpMode: COUP -> 'Coup Attempt' [0.8657, 0.4879]
+[vs_ai] [US T1 AR6] PointNode #36 (Thailand) (x1, dx=+0.000, dy=+0.000) -> (0.783,0.483) | US win 23.3%
+[vs_ai] US Die Preview (COUP Thailand) -> Roll (0.964, 0.420)
+[vs_ai] US Die=2/0 -> Roll COUP: 2 (VP=0, DEFCON=3) | dismiss (0.964,0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Auto-advanced end-of-turn cleanup -> Turn 2 (VP=0, DEFCON=4)
+[vs_ai] Top-HUD scalar sync -> {'defcon': [4, 3]}
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Top-HUD scalar sync -> {'defcon': [3, 4]}
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting for T2 Headline deal animation (only 0 cards visible so far)...
+[vs_ai] Auto-synced T2 US hand (8 cards): ['Independent Reds', 'Olympic Games', 'Europe Scoring', 'Indo-Pakistani War', 'Vietnam Revolts', 'Middle East Scoring', 'UN Intervention', 'Nasser']
+[vs_ai] [US T2 AR0] SelectCard #24 (Indo-Pakistani War) -> (0.462,0.888) | US win 9.2%
+[vs_ai] Waiting on Steam ('even headline waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('even headline waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Still waiting (12x) on 'even headline waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('even headline waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Synced USSR -> ModelAlign USSR Headline #7: SelectCard #7 (Socialist Governments) (VP=0, DEFCON=4)
+[vs_ai] Model-driven Headline handoff ready -> US POINT_NODE (rcid=24)
+[vs_ai] [US T2 AR0] PointNode #32 (Pakistan) (x1, dx=+0.000, dy=+0.000) -> (0.666,0.391) | US win 4.9%
+[vs_ai] US Die=6/0 -> Roll WAR_EVENT: 6 (VP=2, DEFCON=4) | dismiss (0.964,0.420)
+[vs_ai] Observed USSR modal 'war_result': card=#24, country=#32, die=3/None
+[vs_ai] Skipping duplicate/lingering USSR modal 'war_result' card=#24 (hl=True, dup=False) -> dismissing only
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('even ar1:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('even ar1:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'even ar1:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Waiting on Steam ('even ar1:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Closing open Game Log popup [0.60..0.79] (after_gamelog_read) -> (0.643, 0.712)
+[vs_ai] Read USSR Game Log (T2 AR1 ACTION_ROUND): ['Turn2,USSRAR1', 'WarsawPactFormed*', 'Place Influence(3 Ops):', 'USSR+3inItaly[1][3]']
+[vs_ai] Synced USSR -> SelectCard #16: SelectCard #16 (Warsaw Pact Formed) (VP=2, DEFCON=4)
+[vs_ai] Synced USSR -> Mode=influence: Resolution: OPS_INFLUENCE / OpMode: INFLUENCE (VP=2, DEFCON=4)
+[vs_ai] Synced USSR -> Country #10: PointNode #10 (Italy) (VP=2, DEFCON=4)
+[vs_ai] Synced USSR -> Country #10: PointNode #10 (Italy) (VP=2, DEFCON=4)
+[vs_ai] Synced USSR -> Country #10: PointNode #10 (Italy) (VP=2, DEFCON=4)
+[vs_ai] Pre-AR1 board alignment: updated 1 countries (pop=28, China=USSR)
+[vs_ai] [US T2 AR1] SelectCard #2 (Europe Scoring) -> (0.424,0.888) | US win 4.6%
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar2:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar2:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar2:ussr waitingforopponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar2:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Observed USSR modal 'coup_result': card=#26, country=#29, die=2/None
+[vs_ai] Synced USSR -> SelectCard #26: SelectCard #26 (CIA Created) (VP=-1, DEFCON=4)
+[vs_ai] Synced USSR -> Mode=coup: Resolution: OPS_COUP / OpMode: COUP (VP=-1, DEFCON=4)
+[vs_ai] Synced USSR -> Country #29: PointNode #29 (Egypt) (VP=-1, DEFCON=4)
+[vs_ai] Synced USSR die roll -> Roll COUP: 2 (VP=-1, DEFCON=3)
+[vs_ai] Top-HUD scalar sync -> {'vp': [-1, -3]}
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar2:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Banner Continue -> clicking [0.9353, 0.7262]
+[vs_ai] Clearing possible Game Log tooltip covering floating card -> (0.120, 0.700)
+[vs_ai] 'Select Use For Event/Ops Card' -> clicking floating card (0.742, 0.750)
+[vs_ai] [US T2 AR2] Resolution: OPS_COUP / OpMode: COUP -> 'Coup Attempt' [0.8657, 0.4879]
+[vs_ai] [US T2 AR2] PointNode #25 (Iran) (x1, dx=+0.000, dy=+0.000) -> (0.617,0.362) | US win 3.7%
+[vs_ai] US Die Preview (COUP Iran) -> Roll (0.964, 0.420)
+[vs_ai] US Die=1/0 -> Roll COUP: 1 (VP=-3, DEFCON=2) | dismiss (0.964,0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] [US T2 AR2] SelectCard #3 (Middle East Scoring) -> (0.538,0.888) | US win 2.8%
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar3:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar3:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar3:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar3:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Observed USSR modal 'space_result': card=#18, country=#None, die=None/None
+[vs_ai] Synced USSR -> SelectCard #18: SelectCard #18 (Captured Nazi Scientist) (VP=-4, DEFCON=2)
+[vs_ai] Synced USSR -> Mode=event: Resolution: EVENT (VP=-6, DEFCON=2)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] [US T2 AR3] SelectCard #20 (Olympic Games) -> (0.423,0.888) | US win 2.5%
+[vs_ai] [US T2 AR3] Resolution: OPS_INFLUENCE / OpMode: INFLUENCE -> 'Place Influence' [0.8655, 0.3555]
+[vs_ai] [US T2 AR3] PointNode #44 (South Korea) (x1, dx=+0.000, dy=+0.000) -> (0.884,0.317) | US win 2.9%
+[vs_ai] [US T2 AR3] PointNode #44 (South Korea) (x1, dx=+0.000, dy=+0.000) -> (0.884,0.317) | US win 2.9%
+[vs_ai] Waiting on Steam ('ussr ar3:us waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar4:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar4:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar4:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar4:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (24x) on 'ussr ar4:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Synced USSR -> ModelAlign USSR Card #23: SelectCard #23 (Marshall Plan) (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> ModelAlign EVENT_FIRST #23: Resolution: EVENT (VP=-6, DEFCON=2)
+[vs_ai] Model-driven Event handoff ready (#23 Marshall Plan) -> US POINT_NODE (rcid=23)
+[vs_ai] [US T2 AR4] PointNode #11 (Greece) (x1, dx=+0.000, dy=+0.000) -> (0.489,0.316) | US win 2.1%
+[vs_ai] [US T2 AR4] PointNode #12 (Turkey) (x1, dx=+0.000, dy=+0.000) -> (0.561,0.275) | US win 2.0%
+[vs_ai] [US T2 AR4] PointNode #7 (West Germany) (x1, dx=+0.000, dy=+0.000) -> (0.431,0.177) | US win 2.0%
+[vs_ai] [US T2 AR4] PointNode #0 (Canada) (x1, dx=+0.000, dy=+0.000) -> (0.202,0.184) | US win 2.0%
+[vs_ai] [US T2 AR4] PointNode #1 (United Kingdom) (x1, dx=+0.000, dy=+0.000) -> (0.358,0.131) | US win 2.0%
+[vs_ai] [US T2 AR4] PointNode #9 (Spain/Portugal) (x1, dx=+0.000, dy=+0.000) -> (0.352,0.291) | US win 1.9%
+[vs_ai] [US T2 AR4] PointNode #6 (Benelux) (x1, dx=+0.000, dy=+0.000) -> (0.389,0.177) | US win 2.0%
+[vs_ai] Waiting on Steam ('ussr ar4:ussr waitingfor opponenttodecide. u.k. e.genmany poland')...
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Scrolling bottom Game Log bar right (attempt 1) -> drag (0.78->0.14, 0.972)
+[vs_ai] Closing open Game Log popup [0.54..0.72] (after_gamelog_read) -> (0.629, 0.712)
+[vs_ai] Could not read USSR Game Log for T2 AR4 while Steam is on US ('ussr ar4:us playyouraction round u.k. e.genmany poland') -> syncing live board & active effects via import_live_steam_state
+[import_steam] Read T2 AR4 ACTION_ROUND (US) | VP=-6 DEFCON=2 | Space=0/1 MilOps=3/1 | China=USSR(UP) | US hand (4): ['Independent Reds', 'Vietnam Revolts', 'UN Intervention', 'Nasser']
+[import_steam] Populated countries (34): [('Canada', '3/0'), ('United Kingdom', '6/0'), ('Finland', '0/1'), ('Benelux', '1/0'), ('West Germany', '3/0'), ('France', '3/6'), ('Spain/Portugal', '1/0'), ('Italy', '1/3'), ('Greece', '1/0'), ('Turkey', '1/0'), ('East Germany', '0/3'), ('Poland', '0/3'), ('Yugoslavia', '0/1'), ('Romania', '0/2'), ('Syria', '0/1'), ('Israel', '1/0'), ('Iraq', '0/3'), ('Iran', '0/2'), ('Egypt', '2/0'), ('Pakistan', '0/2'), ('Laos/Cambodia', '0/1'), ('Thailand', '0/2'), ('Vietnam', '0/1'), ('Malaysia', '1/0'), ('Indonesia', '0/1'), ('Philippines', '1/0'), ('Australia', '4/0'), ('North Korea', '0/3'), ('South Korea', '3/0'), ('Japan', '1/0'), ('Algeria', '0/1'), ('South Africa', '1/0'), ('Panama', '1/0'), ('Cuba', '0/3')]
+[import_steam] Imported into shadow engine! legal_count=4
+[vs_ai] [US T2 AR4] SelectCard #22 (Independent Reds) -> (0.385,0.888) | US win 3.3%
+[vs_ai] [US T2 AR4] Resolution: OPS_INFLUENCE / OpMode: INFLUENCE -> 'Place Influence' [0.8655, 0.3555]
+[vs_ai] [US T2 AR4] PointNode #38 (Malaysia) (x1, dx=+0.000, dy=+0.000) -> (0.802,0.552) | US win 3.6%
+[vs_ai] [US T2 AR4] PointNode #70 (Panama) (x1, dx=+0.000, dy=+0.000) -> (0.184,0.505) | US win 3.6%
+[vs_ai] Waiting on Steam ('ussr ar4:us waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar5:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar5:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar5:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar5:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (24x) on 'ussr ar5:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar5:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (36x) on 'ussr ar5:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar5:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Banner Continue -> clicking [0.936, 0.7262]
+[vs_ai] Scrolling bottom Game Log bar right (attempt 1) -> drag (0.78->0.14, 0.972)
+[vs_ai] Closing open Game Log popup [0.53..0.72] (after_gamelog_read) -> (0.627, 0.712)
+[vs_ai] Read USSR Game Log (T2 AR5 ACTION_ROUND): ['Turn2,USSRAR5', 'De-Stalinization', 'Event:De-Stalinization*', 'USSR-1 inYugoslavia[0][0]', 'USSR-2 inRomania[0][0]', 'USSR-1inSyria[O][0]', 'USSR+1inArgentina[0][1]', 'USSR+1 inVenezuela[0][1]', 'USSR+1inMexico[0][1]', 'USSR+1inLebanon[O][1]']
+[vs_ai] Synced USSR -> SelectCard #33: SelectCard #33 (De-Stalinization) (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> Mode=event: Resolution: EVENT (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> DeStal Remove #18: PointNode #18 (Yugoslavia) (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> DeStal Remove #19: PointNode #19 (Romania) (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> DeStal Remove #19: PointNode #19 (Romania) (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> DeStal Remove #22: PointNode #22 (Syria) (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> DeStal Place #82: PointNode #82 (Argentina) (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> DeStal Place #77: PointNode #77 (Venezuela) (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> DeStal Place #64: PointNode #64 (Mexico) (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> DeStal Place #21: PointNode #21 (Lebanon) (VP=-6, DEFCON=2)
+[vs_ai] [US T2 AR5] SelectCard #9 (Vietnam Revolts) -> (0.424,0.888) | US win 3.5%
+[vs_ai] [US T2 AR5] Resolution: OPS_INFLUENCE / OpMode: INFLUENCE -> 'Place Influence' [0.8655, 0.3559]
+[vs_ai] [US T2 AR5] PointNode #64 (Mexico) (x1, dx=+0.000, dy=+0.000) -> (0.078,0.367) | US win 3.6%
+[vs_ai] [US T2 AR5] PointNode #64 (Mexico) (x1, dx=+0.000, dy=+0.000) -> (0.078,0.367) | US win 3.7%
+[vs_ai] Waiting on Steam ('ussr ar5:us waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar6:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar6:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar6:ussr waitingforopponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar6:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (24x) on 'ussr ar6:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar6:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (36x) on 'ussr ar6:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Scrolling bottom Game Log bar right (attempt 1) -> drag (0.78->0.14, 0.972)
+[vs_ai] Scrolling bottom Game Log bar right (attempt 2) -> drag (0.78->0.14, 0.972)
+[vs_ai] Closing open Game Log popup [0.53..0.72] (after_gamelog_read) -> (0.627, 0.712)
+[vs_ai] Read USSR Game Log (T2 AR6 ACTION_ROUND): ['Turn2,USSRAR6', 'NORAD*', 'Event:NORAD*', 'NORAD*isnowinplay.', 'Place Influence(3Ops):', 'USSR+1inAlgeria[0][2]', 'USSR+1inBrazil[O][1]', 'USSR+1inThailand[0][3]']
+[vs_ai] Synced USSR -> SelectCard #106: SelectCard #106 (NORAD) (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> Mode=influence: Resolution: OPS_INFLUENCE / OpMode: INFLUENCE (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> Country #47: PointNode #47 (Algeria) (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> Country #79: PointNode #79 (Brazil) (VP=-6, DEFCON=2)
+[vs_ai] Synced USSR -> Country #36: PointNode #36 (Thailand) (VP=-6, DEFCON=2)
+[vs_ai] [US T2 AR6] SelectCard #32 (UN Intervention) -> (0.462,0.888) | US win 5.0%
+[vs_ai] [US T2 AR6] Resolution: EVENT -> 'Play Event' [0.8657, 0.3238]
+[vs_ai] [US T2 AR6] SelectCard #15 (Nasser) -> (0.500,0.888) | US win 4.7%
+[vs_ai] [US T2 AR6] Resolution: OPS_INFLUENCE / OpMode: INFLUENCE -> 'PlaceInfluence' [0.8655, 0.3555]
+[vs_ai] [US T2 AR6] PointNode #0 (Canada) (x1, dx=+0.000, dy=+0.000) -> (0.202,0.184) | US win 5.5%
+[vs_ai] Waiting on Steam ('ussr ar6:us waitingfor opponenttodecide. u.k. e.genmany poland')...
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Auto-advanced end-of-turn cleanup -> Turn 3 (VP=-5, DEFCON=3)
+[vs_ai] Top-HUD scalar sync -> {'vp': [-5, -6]}
+[vs_ai] Waiting on Steam ('ussr endofturn waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Top-HUD scalar sync -> {'vp': [-6, -5]}
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting for T3 Headline deal animation (only 3 cards visible so far)...
+[vs_ai] Auto-synced T3 US hand (8 cards): ['Arab-Israeli War', 'Duck and Cover', 'NATO', 'Truman Doctrine', 'East European Unrest', 'Red Scare/Purge', 'Defectors', 'Independent Reds']
+[vs_ai] [US T3 AR0] SelectCard #31 (Red Scare/Purge) -> (0.615,0.888) | US win 5.3%
+[vs_ai] Waiting on Steam ('ussr headline waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr headline waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr headline waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr headline waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (24x) on 'ussr headline waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Waiting on Steam ('ussr headline waitingfor opponentto decide. e.genmany poland')...
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar1:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar1:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar1:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Observed USSR modal 'coup_result': card=#35, country=#29, die=1/None
+[vs_ai] Shadow still in HEADLINE while Steam is AR1 -> dismissing AR1 'coup_result' modal (0.964, 0.420) before reading T3 Headline Game Log
+[vs_ai] Closing open Game Log popup [0.60..0.79] (after_gamelog_read) -> (0.643, 0.712)
+[vs_ai] Synced USSR -> Headline #15: SelectCard #15 (Nasser) (VP=-5, DEFCON=3)
+[vs_ai] Synced USSR -> SelectCard #35: SelectCard #35 (Formosan Resolution) (VP=-5, DEFCON=3)
+[vs_ai] Synced USSR -> Mode=coup: Resolution: OPS_COUP / OpMode: COUP (VP=-5, DEFCON=3)
+[vs_ai] Synced USSR -> Country #29: PointNode #29 (Egypt) (VP=-5, DEFCON=3)
+[vs_ai] Synced USSR die roll -> Roll COUP: 1 (VP=-5, DEFCON=2)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar1:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] [US T3 AR1] PointNode #8 (France) (x1, dx=+0.000, dy=+0.000) -> (0.383,0.230) | US win 9.1%
+[vs_ai] Waiting on Steam ('ussr ar1:ussr waitingfor opponenttodecide. u.k. e.genmany poland')...
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] [US T3 AR1] SelectCard #19 (Truman Doctrine) -> (0.500,0.888) | US win 9.5%
+[vs_ai] [US T3 AR1] Resolution: EVENT -> 'Play Event' [0.8657, 0.3238]
+[vs_ai] [US T3 AR1] PointNode #8 (France) (x1, dx=+0.000, dy=+0.000) -> (0.383,0.230) | US win 8.8%
+[vs_ai] Waiting on Steam ('ussr ar1:us waitingfor opponent todecide.. u.k. e.genmany poland')...
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar2:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar2:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar2:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar2:ussr waitingfor opponenttodecide.. e.genmany poland')...
+[vs_ai] Still waiting (24x) on 'ussr ar2:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Scrolling bottom Game Log bar right (attempt 1) -> drag (0.78->0.14, 0.972)
+[vs_ai] Closing open Game Log popup [0.53..0.72] (after_gamelog_read) -> (0.627, 0.712)
+[vs_ai] Read USSR Game Log (T3 AR2 ACTION_ROUND): ['Turn3,USSRAR2', 'WarsawPactFormed*', 'Place Influence (3 Ops):', 'USSR+2inLibya[0][2]']
+[vs_ai] Synced USSR -> SelectCard #16: SelectCard #16 (Warsaw Pact Formed) (VP=-5, DEFCON=2)
+[vs_ai] Synced USSR -> Mode=influence: Resolution: OPS_INFLUENCE / OpMode: INFLUENCE (VP=-5, DEFCON=2)
+[vs_ai] Synced USSR -> Country #30: PointNode #30 (Libya) (VP=-5, DEFCON=2)
+[vs_ai] Synced USSR -> Country #30: PointNode #30 (Libya) (VP=-5, DEFCON=2)
+[vs_ai] [US T3 AR2] SelectCard #21 (NATO) -> (0.462,0.888) | US win 10.1%
+[vs_ai] [US T3 AR2] Resolution: OPS_INFLUENCE / OpMode: INFLUENCE -> 'Place Influence' [0.8655, 0.3555]
+[vs_ai] [US T3 AR2] PointNode #29 (Egypt) (x1, dx=+0.000, dy=+0.000) -> (0.512,0.408) | US win 9.7%
+[vs_ai] [US T3 AR2] PointNode #29 (Egypt) (x1, dx=+0.000, dy=+0.000) -> (0.512,0.408) | US win 9.7%
+[vs_ai] [US T3 AR2] PointNode #64 (Mexico) (x1, dx=+0.000, dy=+0.000) -> (0.078,0.367) | US win 9.7%
+[vs_ai] [US T3 AR2] PointNode #29 (Egypt) (x1, dx=+0.000, dy=+0.000) -> (0.512,0.408) | US win 9.7%
+[vs_ai] Waiting on Steam ('ussr ar2:us waitingfor opponent todecide.. e.genmany poland')...
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar3:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar3:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar3:ussr waitingfor opponenttodecide.. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar3:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Observed USSR modal 'scoring_result': card=#1, country=#None, die=None/None
+[vs_ai] Synced USSR -> SelectCard #1: SelectCard #1 (Asia Scoring) (VP=-11, DEFCON=2)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] [US T3 AR3] SelectCard #13 (Arab-Israeli War) -> (0.347,0.888) | US win 6.7%
+[vs_ai] [US T3 AR3] Resolution: SPACE -> 'Space Race' [0.866, 0.5523]
+[vs_ai] Rolling/continuing US Space Race die -> (0.964, 0.420)
+[vs_ai] US Space Race OpenCV die=6 -> Roll SPACE_RACE: 6 (VP=-11)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar4:ussr waitingfor opponenttodecide.. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar4:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar4:ussr waitingfor opponentto decide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar4:ussr waitingfor opponenttodecide.. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Still waiting (24x) on 'ussr ar4:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Scrolling bottom Game Log bar right (attempt 1) -> drag (0.78->0.14, 0.972)
+[vs_ai] Closing open Game Log popup [0.53..0.72] (after_gamelog_read) -> (0.627, 0.712)
+[vs_ai] Read USSR Game Log (T3 AR4 ACTION_ROUND): ['Turn3,USSRAR4', 'US/JapanMutual DefensePact*', 'PlaceInfluence(4Ops):', 'USSR+1inVenezuela[0][2]', 'USSR+1inArgentina[0][2]', 'USSR+1inBrazil[0][2]', 'Event:US/JapanMutual', 'DefensePact*', 'US+3inJapan[4][0]', 'US/JapanMutualDefensePact*', 'isnowinplay.']
+[vs_ai] Synced USSR -> SelectCard #27: SelectCard #27 (US/Japan Mutual Defense Pact) (VP=-11, DEFCON=2)
+[vs_ai] Synced USSR -> Mode=influence: Resolution: OPS_INFLUENCE / OpMode: INFLUENCE (VP=-11, DEFCON=2)
+[vs_ai] Synced USSR -> Country #77: PointNode #77 (Venezuela) (VP=-11, DEFCON=2)
+[vs_ai] Synced USSR -> Country #82: PointNode #82 (Argentina) (VP=-11, DEFCON=2)
+[vs_ai] Synced USSR -> Country #79: PointNode #79 (Brazil) (VP=-11, DEFCON=2)
+[vs_ai] [US T3 AR4] SelectCard #4 (Duck and Cover) -> (0.385,0.888) | US win 5.5%
+[vs_ai] [US T3 AR4] Resolution: OPS_REALIGN / OpMode: REALIGN -> 'RealignmentRolls' [0.8655, 0.4547]
+[vs_ai] [US T3 AR4] PointNode #71 (Cuba) (x1, dx=+0.000, dy=+0.000) -> (0.185,0.400) | US win 5.3%
+[vs_ai] US Die Preview (REALIGNMENT Cuba) -> Roll (0.964, 0.420)
+[vs_ai] US Die=1/1 -> Roll REALIGNMENT: 1 vs 1 (VP=-11, DEFCON=2) | dismiss (0.964,0.420)
+[vs_ai] [US T3 AR4] PointNode #71 (Cuba) (x1, dx=+0.000, dy=+0.000) -> (0.185,0.400) | US win 4.9%
+[vs_ai] US Die Preview (REALIGNMENT Cuba) -> Roll (0.964, 0.420)
+[vs_ai] US Die=4/5 -> Roll REALIGNMENT: 4 vs 5 (VP=-11, DEFCON=2) | dismiss (0.964,0.420)
+[vs_ai] [US T3 AR4] PointNode #71 (Cuba) (x1, dx=+0.000, dy=+0.000) -> (0.185,0.400) | US win 4.5%
+[vs_ai] US Die Preview (REALIGNMENT Cuba) -> Roll (0.964, 0.420)
+[vs_ai] US Die=5/3 -> Roll REALIGNMENT: 5 vs 3 (VP=-11, DEFCON=2) | dismiss (0.964,0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar5:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar5:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar5:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar5:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Scrolling bottom Game Log bar right (attempt 1) -> drag (0.78->0.14, 0.972)
+[vs_ai] Closing open Game Log popup [0.53..0.72] (after_gamelog_read) -> (0.627, 0.712)
+[vs_ai] Read USSR Game Log (T3 AR5 ACTION_ROUND): ['Turn3,USSRAR5', 'The Cambridge Five', 'Place Influence (2 Ops):', 'USSR +1 in Cuba [0][2]']
+[vs_ai] Synced USSR -> SelectCard #104: SelectCard #104 (The Cambridge Five) (VP=-11, DEFCON=2)
+[vs_ai] Synced USSR -> Mode=influence: Resolution: OPS_INFLUENCE / OpMode: INFLUENCE (VP=-11, DEFCON=2)
+[vs_ai] Synced USSR -> Country #71: PointNode #71 (Cuba) (VP=-11, DEFCON=2)
+[vs_ai] [US T3 AR5] SelectCard #29 (East European Unrest) -> (0.423,0.888) | US win 5.0%
+[vs_ai] [US T3 AR5] Resolution: OPS_INFLUENCE / OpMode: INFLUENCE -> 'Place Influence' [0.8655, 0.3879]
+[vs_ai] [US T3 AR5] PointNode #71 (Cuba) (x1, dx=+0.000, dy=+0.000) -> (0.185,0.400) | US win 5.3%
+[vs_ai] [US T3 AR5] PointNode #71 (Cuba) (x1, dx=+0.000, dy=+0.000) -> (0.185,0.400) | US win 5.3%
+[vs_ai] [US T3 AR5] PointNode #71 (Cuba) (x1, dx=+0.000, dy=+0.000) -> (0.185,0.400) | US win 5.4%
+[vs_ai] Waiting on Steam ('ussr ar5:us waitingfor opponent todecide.. e.genmany poland')...
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar6:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar6:ussr waitingfor opponentto decide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar6:ussr waitingfor opponentto decide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar6:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (24x) on 'ussr ar6:ussr waitingfor opponenttodecide.. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Still waiting (36x) on 'ussr ar6:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Scrolling bottom Game Log bar right (attempt 1) -> drag (0.78->0.14, 0.972)
+[vs_ai] Closing open Game Log popup [0.53..0.72] (after_gamelog_read) -> (0.627, 0.712)
+[vs_ai] Read USSR Game Log (T3 AR6 ACTION_ROUND): ['Turn3,USSRAR6', 'Containment*', 'Event:Containment*', 'Containment* is now in play.', 'Place Influence(3 Ops):', 'USSR+2inCuba[3][4]']
+[vs_ai] Synced USSR -> SelectCard #25: SelectCard #25 (Containment) (VP=-11, DEFCON=2)
+[vs_ai] Synced USSR -> Mode=influence: Resolution: OPS_INFLUENCE / OpMode: INFLUENCE (VP=-11, DEFCON=2)
+[vs_ai] Synced USSR -> Country #71: PointNode #71 (Cuba) (VP=-11, DEFCON=2)
+[vs_ai] Synced USSR -> Country #71: PointNode #71 (Cuba) (VP=-11, DEFCON=2)
+[vs_ai] [US T3 AR6] SelectCard #22 (Independent Reds) -> (0.538,0.888) | US win 4.8%
+[vs_ai] [US T3 AR6] Resolution: OPS_INFLUENCE / OpMode: INFLUENCE -> 'Place Influence' [0.8655, 0.3879]
+[vs_ai] [US T3 AR6] PointNode #71 (Cuba) (x1, dx=+0.000, dy=+0.000) -> (0.185,0.400) | US win 5.5%
+[vs_ai] [US T3 AR6] PointNode #71 (Cuba) (x1, dx=+0.000, dy=+0.000) -> (0.185,0.400) | US win 5.6%
+[vs_ai] [US T3 AR6] PointNode #7 (West Germany) (x1, dx=+0.000, dy=+0.000) -> (0.431,0.177) | US win 5.8%
+[vs_ai] Waiting on Steam ('ussr ar6:us waiting for opponent to decide.. e.genmany poland')...
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Auto-advanced end-of-turn cleanup -> Turn 4 (VP=-12, DEFCON=3)
+[vs_ai] Top-HUD scalar sync -> {'vp': [-12, -11]}
+[vs_ai] Waiting on Steam ('ussr endoftu waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Top-HUD scalar sync -> {'vp': [-11, -12]}
+[vs_ai] Waiting on Steam ('ussr endofturn waitingfor opponent todecide.. e.genmany poland')...
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting for T4 Headline deal animation (only 1 cards visible so far)...
+[vs_ai] Auto-synced T4 US hand (9 cards): ['Defectors', 'Muslim Revolution', 'Grain Sales to Soviets', 'Portuguese Empire Crumbles', 'Junta', 'Shuttle Diplomacy', 'Flower Power', 'Alliance for Progress', 'Central America Scoring']
+[vs_ai] [US T4 AR0] SelectCard #103 (Defectors) -> (0.194,0.887) | US win 9.3%
+[vs_ai] Waiting on Steam ('ussr headline waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr headline waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr headline waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr headline waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar1:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar1:ussr waitingfor opponenttodecide.. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar1:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Observed USSR modal 'coup_result': card=#57, country=#70, die=3/None
+[vs_ai] Shadow still in HEADLINE while Steam is AR1 -> dismissing AR1 'coup_result' modal (0.960, 0.420) before reading T4 Headline Game Log
+[vs_ai] Closing open Game Log popup [0.70..0.89] (after_gamelog_read) -> (0.795, 0.712)
+[vs_ai] Synced USSR -> Headline #50: SelectCard #50 (“We Will Bury You”) (VP=-12, DEFCON=3)
+[vs_ai] Synced USSR -> SelectCard #57: SelectCard #57 (ABM Treaty) (VP=-12, DEFCON=3)
+[vs_ai] Synced USSR -> Mode=coup: Resolution: OPS_COUP / OpMode: COUP (VP=-12, DEFCON=3)
+[vs_ai] Synced USSR -> Country #70: PointNode #70 (Panama) (VP=-12, DEFCON=3)
+[vs_ai] Synced USSR die roll -> Roll COUP: 3 (VP=-12, DEFCON=2)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar1:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] [US T4 AR1] PointNode #10 (Italy) (x1, dx=+0.000, dy=+0.000) -> (0.438,0.269) | US win 5.6%
+[vs_ai] Waiting on Steam ('ussr ar1:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] [US T4 AR1] SelectCard #59 (Flower Power) -> (0.615,0.888) | US win 5.5%
+[vs_ai] [US T4 AR1] Resolution: EVENT -> 'ResolveEventFirst' [0.866, 0.2902]
+[vs_ai] 'Select Use For Event/Ops Card' -> clicking floating card (0.742, 0.750)
+[vs_ai] [US T4 AR1] Resolution: OPS_INFLUENCE / OpMode: INFLUENCE -> 'PlaceInfluence' [0.8655, 0.3555]
+[vs_ai] [US T4 AR1] PointNode #10 (Italy) (x1, dx=+0.000, dy=+0.000) -> (0.438,0.269) | US win 5.5%
+[vs_ai] [US T4 AR1] PointNode #10 (Italy) (x1, dx=+0.000, dy=+0.000) -> (0.438,0.269) | US win 5.4%
+[vs_ai] [US T4 AR1] PointNode #10 (Italy) (x1, dx=+0.000, dy=+0.000) -> (0.438,0.269) | US win 5.2%
+[vs_ai] [US T4 AR1] PointNode #71 (Cuba) (x1, dx=+0.000, dy=+0.000) -> (0.185,0.400) | US win 5.5%
+[vs_ai] Waiting on Steam ('ussr ar1:us waitingfor opponent todecide.. e.genmany poland')...
+[vs_ai] 'Commit Your Decision' -> clicking (0.960, 0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar2:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar2:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar2:ussr waitingforopponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar2:ussr waitingforopponenttodecide. e.genmany poland')...
+[vs_ai] Still waiting (24x) on 'ussr ar2:ussr waitingfor opponenttodecide. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Waiting on Steam ('ussr ar2:ussr waitingfor opponenttodecide. e.genmany poland')...
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Scrolling bottom Game Log bar right (attempt 1) -> drag (0.78->0.14, 0.972)
+[vs_ai] Closing open Game Log popup [0.53..0.72] (after_gamelog_read) -> (0.627, 0.712)
+[vs_ai] Read USSR Game Log (T4 AR2 ACTION_ROUND): ['Turn4,USSRAR2', 'ArmsRace', 'Event:ArmsRace', 'USSRgains3VP.Scoreis', 'USSR15.']
+[vs_ai] Synced USSR -> SelectCard #39: SelectCard #39 (Arms Race) (VP=-12, DEFCON=2)
+[vs_ai] Synced USSR -> Mode=event: Resolution: EVENT (VP=-15, DEFCON=2)
+[vs_ai] [US T4 AR2] SelectCard #47 (Junta) -> (0.500,0.888) | US win 5.0%
+[vs_ai] [US T4 AR2] Resolution: EVENT -> 'Play Event' [0.866, 0.2906]
+[vs_ai] [US T4 AR2] PointNode #70 (Panama) (x1, dx=+0.000, dy=+0.000) -> (0.184,0.505) | US win 5.6%
+[vs_ai] Waiting on Steam ('ussr ar2:us waitingfor opponent todecide.. e.genmany poland')...
+[vs_ai] Clearing possible Game Log tooltip covering floating card -> (0.120, 0.700)
+[vs_ai] 'Select Use For Event/Ops Card' -> clicking floating card (0.742, 0.750)
+[vs_ai] [US T4 AR2] Resolution: OPS_REALIGN / OpMode: REALIGN -> 'Realignment Rolls' [0.865, 0.3887]
+[vs_ai] [US T4 AR2] PointNode #71 (Cuba) (x1, dx=+0.000, dy=+0.000) -> (0.185,0.400) | US win 5.6%
+[vs_ai] US Die Preview (REALIGNMENT Cuba) -> Roll (0.964, 0.420)
+[vs_ai] US Die=1/2 -> Roll REALIGNMENT: 1 vs 2 (VP=-15, DEFCON=2) | dismiss (0.964,0.420)
+[vs_ai] [US T4 AR2] PointNode #70 (Panama) (x1, dx=+0.000, dy=+0.000) -> (0.184,0.505) | US win 6.3%
+[vs_ai] US Die Preview (REALIGNMENT Panama) -> Roll (0.964, 0.420)
+[vs_ai] US Die=1/2 -> Roll REALIGNMENT: 1 vs 2 (VP=-15, DEFCON=2) | dismiss (0.964,0.420)
+[vs_ai] Banner Continue -> clicking [0.9363, 0.7266]
+[vs_ai] Waiting on Steam ('ussr ar3:ussr waitingfor opponenttodecide.. e.genmany poland')...
+[vs_ai] Waiting on Steam ('ussr ar3:ussr waitingfor opponenttodecide.. e.genmany poland')...
+[vs_ai] Still waiting (12x) on 'ussr ar3:ussr waitingfor opponenttodecide.. e.genmany poland' -> clicking neutral (0.500, 0.450) to advance popup
+[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)
+[vs_ai] Observed USSR modal 'scoring_result': card=#81, country=#None, die=None/None
+[vs_ai] Synced USSR -> SelectCard #81: SelectCard #81 (South America Scoring) (VP=-20, DEFCON=2)
+[vs_ai] === GAME OVER (CONFIRMED ON STEAM) === 20 VP | VP=-20 (live_vp=-20) | DEFCON=2 | screen=game_over
+[vs_ai] Finished (109 US actions executed, completed=True).
