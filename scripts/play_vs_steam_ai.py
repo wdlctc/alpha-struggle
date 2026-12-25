@@ -6290,6 +6290,33 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     time.sleep(0.45)
                     continue
                 hist = shadow.get("history") or []
+                if re.search(r"place\s*\d+\s*influence", top_txt) or (
+                    "placeinfluence" in top_flat and "selectuse" not in top_flat
+                ):
+                    # Preceding event map click (e.g. Junta Stage 0 'Place 2 Influence') never registered on Steam
+                    # while shadow already advanced to SELECT_OP_MODE -> replay US's last PointNode country!
+                    replay_cid = None
+                    for rec_pm in reversed(hist[-6:]):
+                        if rec_pm.get("side") == "US":
+                            m_pn = re.search(r"PointNode #(\d+)", str(rec_pm.get("action_name", "")))
+                            if m_pn and str(int(m_pn.group(1))) in countries:
+                                replay_cid = str(int(m_pn.group(1)))
+                                break
+                    if replay_cid is not None:
+                        dy_rp = detect_camera_dy(frame)
+                        rx, ry = countries[replay_cid]
+                        ry_adj = max(0.08, min(0.76, float(ry) + float(dy_rp)))
+                        print(
+                            f"[vs_ai] OpMode '{sem}' saw '{top_txt[:40]}' -> re-clicking prior PointNode #{replay_cid} ({rx:.3f},{ry_adj:.3f})",
+                            flush=True,
+                        )
+                        _req(
+                            f"{hud_url}/api/click_norm",
+                            {"nx": float(rx), "ny": ry_adj, "label": f"Replay Missed PointNode #{replay_cid}"},
+                        )
+                        waits = 0
+                        time.sleep(0.75)
+                        continue
                 reopened = False
                 if waits < 3 and (hud.get("active_side") != "USSR" or "playyouraction" in top_flat):
                     # First close any genuine open Game Log popup sitting over the hand tray (e.g. tall "Lone Gunman" popup)
@@ -6309,31 +6336,6 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                                 time.sleep(0.55)
                                 reopened = True
                             break
-                    if not reopened and re.search(r"place\d+influence", top_flat):
-                        # Preceding event map click (e.g. Junta Stage 0 'Place 2 Influence') never registered on Steam
-                        # while shadow already advanced to SELECT_OP_MODE -> replay US's last PointNode country!
-                        replay_cid = None
-                        for rec_pm in reversed(hist[-6:]):
-                            if rec_pm.get("side") == "US":
-                                m_pn = re.search(r"PointNode #(\d+)", str(rec_pm.get("action_name", "")))
-                                if m_pn and str(int(m_pn.group(1))) in countries:
-                                    replay_cid = str(int(m_pn.group(1)))
-                                    break
-                        if replay_cid is not None:
-                            dy_rp = detect_camera_dy(frame)
-                            rx, ry = countries[replay_cid]
-                            ry_adj = max(0.08, min(0.76, float(ry) + float(dy_rp)))
-                            print(
-                                f"[vs_ai] OpMode '{sem}' saw '{top_txt[:40]}' -> re-clicking prior PointNode #{replay_cid} ({rx:.3f},{ry_adj:.3f})",
-                                flush=True,
-                            )
-                            _req(
-                                f"{hud_url}/api/click_norm",
-                                {"nx": float(rx), "ny": ry_adj, "label": f"Replay Missed PointNode #{replay_cid}"},
-                            )
-                            waits = 0
-                            time.sleep(0.75)
-                            continue
                     if not reopened and (
                         any(k in top_flat for k in ("selectuse", "foroperations", "useforevent")) or "select use" in top_txt
                     ):

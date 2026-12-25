@@ -2819,7 +2819,7 @@ def run_ussr_vs_steam_ai(
                         mx, my = find_modal_confirm_xy(frame)
                         _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Clear Blocking Modal"})
                     waits = 0
-                elif waits >= 8 and re.search(r"place\d+influence", top_flat):
+                elif waits >= 8 and (re.search(r"place\s*\d+\s*influence", top_txt) or "placeinfluence" in top_flat):
                     # Preceding event map click (e.g. Junta Stage 0 'Place 2 Influence') never registered on Steam
                     # while shadow already advanced to SELECT_OP_MODE -> replay USSR's last PointNode country!
                     hist_pm = shadow.get("history") or []
