@@ -701,6 +701,42 @@ def _sync_us_from_gamelog_lines(
         cid is None
         and summary.get("decision_player") == "US"
         and summary.get("decision_type") == "SELECT_CARD"
+        and int(summary.get("resolving_card_id") or 0) == 49
+    ):
+        # Match-13 T5 Headline regression: USSR played #49 Missile Envy and US must reveal & give its
+        # highest-Op card (e.g. 'USrevealsFlowerPower*'). Parse the REAL revealed card from Game Log
+        # BEFORE fallback can hallucinate a US-event card like #23 Marshall Plan!
+        rev_us_cid: int | None = None
+        for r_idx, r_ln in enumerate(lines):
+            if "reveals" in r_ln.lower() and "ussrreveals" not in re.sub(r"[^a-z]", "", r_ln.lower()):
+                after_r = re.sub(r"^.*?reveals\s*", "", r_ln, flags=re.IGNORECASE).strip()
+                cands_r = [after_r]
+                if r_idx + 1 < len(lines):
+                    cands_r.append(f"{after_r} {lines[r_idx + 1]}".strip())
+                for ct_r in cands_r:
+                    rm = _match_card_id(ct_r, excluded_ids=excl | {49}, min_score=0.72)
+                    if rm is not None:
+                        rev_us_cid = int(rm)
+                        break
+                if rev_us_cid is not None:
+                    break
+        if rev_us_cid is not None:
+            _req(
+                f"{engine_url}/ensure_card_in_hand",
+                {"side": "US", "card_id": int(rev_us_cid), "force_from_opp": True},
+            )
+            rec_me_us = _commit_legal(
+                engine_url,
+                lambda a, tc=int(rev_us_cid): a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
+                f"US MissileEnvy Reveal #{rev_us_cid}",
+            )
+            if rec_me_us is not None:
+                return True
+
+    if (
+        cid is None
+        and summary.get("decision_player") == "US"
+        and summary.get("decision_type") == "SELECT_CARD"
         and int(summary.get("resolving_card_id") or 0) == 10
     ):
         # Blockade (#10) discard substep: extract the exact card US discarded (e.g. 'USdiscardsNuclearTestBan')
@@ -1889,12 +1925,23 @@ def run_ussr_vs_steam_ai(
                             _req(f"{hud_url}/api/click_norm", {"nx": float(hl_btn[1][0]), "ny": float(hl_btn[1][1]), "label": f"Confirm {hl_btn[0]}"})
                             hl_confirmed = True
                             time.sleep(0.8)
-                        elif has_modal_confirm_circle(f_hl):
+                        elif has_modal_confirm_circle(f_hl) and find_modal_confirm_xy(f_hl)[0] >= 0.82:
                             mx, my = find_modal_confirm_xy(f_hl)
                             print(f"[vs_ai_ussr] Confirming Headline preview -> ({mx:.3f}, {my:.3f})", flush=True)
                             _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Confirm Headline Preview"})
-                            hl_confirmed = True
                             time.sleep(0.8)
+                            f_hl_post = _capture_raw(hud_url)
+                            top_post = (
+                                re.sub(
+                                    r"[^a-z]",
+                                    "",
+                                    " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_hl_post, [0.22, 0.06, 0.78, 0.14])),
+                                )
+                                if f_hl_post is not None
+                                else ""
+                            )
+                            if "selectacardtoheadline" not in top_post:
+                                hl_confirmed = True
                         else:
                             top_chk = re.sub(
                                 r"[^a-z]",
@@ -2539,6 +2586,7 @@ def run_ussr_vs_steam_ai(
                 and (
                     shadow.get("decision_type") != "SELECT_CARD"
                     or int(shadow.get("resolving_card_id") or 0) != 0
+                    or (pending_ussr_hl_cid is not None and pending_ussr_hl_turn == int(shadow["turn"]))
                 )
                 and "waitingforopponent" not in top_flat
                 and "selectacardtoheadline" not in top_flat
@@ -2642,6 +2690,22 @@ def run_ussr_vs_steam_ai(
 
             print(f"[vs_ai_ussr] Waiting on US AI ({top_txt[:60]!r})...", flush=True)
             waits += 1
+            # Match-13 T7 Headline regression: if we marked `pending_ussr_hl_cid` as confirmed but Steam
+            # still shows `Select a Card to Headline` for 8+ polls, clear `pending_ussr_hl_cid` and retry!
+            if (
+                shadow.get("phase") == "HEADLINE"
+                and pending_ussr_hl_cid is not None
+                and "selectacardtoheadline" in top_flat
+                and waits >= 8
+            ):
+                print(
+                    f"[vs_ai_ussr] Headline #{pending_ussr_hl_cid} was NOT confirmed on Steam ('{top_txt[:45]}') -> resetting pending_ussr_hl_cid to retry!",
+                    flush=True,
+                )
+                pending_ussr_hl_cid = None
+                waits = 0
+                time.sleep(0.45)
+                continue
             if waits >= 12 and has_center_card_preview(frame):
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Nudge Waiting Popup"})
             time.sleep(0.85)
@@ -3276,7 +3340,7 @@ def run_ussr_vs_steam_ai(
                         waits = 0
                         time.sleep(0.8)
                         continue
-                elif waits >= 12 and shadow.get("phase") == "ACTION_ROUND" and not is_floating_ops_prompt:
+                elif waits >= 12 and (shadow.get("phase") == "ACTION_ROUND" or "playyouraction" in top_flat) and not is_floating_ops_prompt:
                     print(
                         f"[vs_ai_ussr] PlayMode '{sem}' missing right menu for {waits} polls (top={top_txt[:45]!r}, right={[t for t, _, _ in right_items[:8]]}) -> re-importing live USSR state!",
                         flush=True,

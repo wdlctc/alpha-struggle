@@ -7342,6 +7342,62 @@ def test_match12_quagmire_failure_modal_and_salt_recover_button(monkeypatch):
     assert hit is not None and hit[0] == "Recover Wargames"
 
 
+def test_match13_missile_envy_us_reveals_flower_power(monkeypatch):
+    from scripts import play_ussr_vs_steam_ai as pussr
+
+    # Exact Match-13 T5 Headline Game Log: USSR played #49 Missile Envy, US revealed #59 Flower Power*!
+    # `_sync_us_from_gamelog_lines` MUST inject & commit #59 (NOT fallback to a US event like #23 Marshall Plan).
+    ensured: list[tuple[str, int]] = []
+    committed: list[int] = []
+
+    def fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return {
+                "turn": 5,
+                "ar": 0,
+                "phase": "HEADLINE",
+                "decision_player": "US",
+                "decision_type": "SELECT_CARD",
+                "resolving_card_id": 49,
+                "ussr_hand": [],
+                "waiting_for_die": None,
+            }
+        if url.endswith("/ensure_card_in_hand"):
+            ensured.append((str(body["side"]), int(body["card_id"])))
+            return {"ok": True}
+        if url.endswith("/legal_actions"):
+            return {
+                "actions": [
+                    {"ui_intent": "select_card", "target_card_id": 23, "flat_action_id": 22, "action_name": "SelectCard #23"},
+                    {"ui_intent": "select_card", "target_card_id": 59, "flat_action_id": 58, "action_name": "SelectCard #59"},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            committed.append(int(body["flat_action_id"]))
+            return {"record": {"action_name": "SelectCard #59 (Flower Power)", "vp": -6, "defcon": 3}}
+        raise AssertionError(f"Unexpected RPC {url}")
+
+    monkeypatch.setattr(pussr, "_req", fake_req)
+    from scripts import play_vs_steam_ai as pvs
+    monkeypatch.setattr(pvs, "_req", fake_req)
+
+    gl_lines = [
+        "MissileEnvy&RedScare/Purge",
+        "DEFCONimprovesto3",
+        "USSRHeadlinesMissileEnvy",
+        "USHeadlinesRedScare/Purge",
+        "Event:RedScare/Purge",
+        "RedScare/Purgeisnowinplay.",
+        "Event:MissileEnvy",
+        "USrevealsFlowerPower*",
+    ]
+    ok = pussr._sync_us_from_gamelog_lines("http://eng", gl_lines, fake_req("http://eng/summary"))
+    assert ok is True
+    assert ("US", 59) in ensured
+    assert committed == [58]
+
+
+
 
 
 
