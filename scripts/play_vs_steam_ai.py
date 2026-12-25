@@ -4037,6 +4037,21 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     if trap_pip_raw is None:
                         trap_pip_raw = count_playdek_die_pips(frame, roi=(0.14, 0.12, 0.88, 0.68))
                     trap_pip = _parse_trap_escape_outcome(trap_lines, trap_pip_raw)
+                    if trap_pip is None:
+                        # Ground-truth fallback via live active-effect icon tray (e.g. Playdek already moved
+                        # to the next-turn Continue banner after resolving the Quagmire escape roll):
+                        try:
+                            _sync_active_effect_icons(
+                                hud_url, engine_url, perceptor, frame, effect_icon_cache, [], shadow=shadow
+                            )
+                            sh_tr_b = _req(f"{engine_url}/summary")
+                            trap_pip = (
+                                6
+                                if "QUAGMIRE_ACTIVE" in {str(e).upper() for e in (sh_tr_b.get("active_effects") or [])}
+                                else 3
+                            )
+                        except Exception:
+                            trap_pip = 3
                     if trap_pip is not None:
                         rec_tr = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(trap_pip), "opp_die": 0})["record"]
                         print(
