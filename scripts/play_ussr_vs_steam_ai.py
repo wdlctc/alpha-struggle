@@ -68,6 +68,7 @@ from scripts.play_vs_steam_ai import (
     _drag_norm,
     _ensure_gamelog_popups_closed,
     _era_excluded_card_ids,
+    _execute_cmc_cancel_or_pass,
     _extract_gamelog_exact_countries,
     _find_gamelog_popup_top_y,
     _find_glowing_with_dy,
@@ -634,6 +635,22 @@ def _finish_current_us_card_substeps(engine_url: str, max_steps: int = 16) -> in
     return done
 
 
+def _strip_lone_gunman_ussr_ops(lines: list[str]) -> list[str]:
+    """Strip USSR's own 1-Op Event resolution from a US `#62 "Lone Gunman"` Game Log!
+
+    When US plays `#62 "Lone Gunman"` for Ops (e.g. `PlaceInfluence(1Ops): US +1 in Zaire`) and triggers
+    USSR's event (`Event: "Lone Gunman" ... Coup(1Ops): Target: Angola`), anything from `Event: "Lone Gunman"`
+    or `US reveals` onward belongs to **USSR's** 1 Op — NEVER parse it as a US Coup/Influence/Realign!
+    """
+    out: list[str] = []
+    for ln in lines:
+        fl = re.sub(r"[^a-z0-9]", "", ln.lower())
+        if ("event" in fl and "lonegunman" in fl) or "usreveals" in fl:
+            break
+        out.append(ln)
+    return out
+
+
 def _sync_us_from_gamelog_lines(
     engine_url: str,
     lines: list[str],
@@ -822,8 +839,17 @@ def _sync_us_from_gamelog_lines(
             ) or _commit_legal(engine_url, lambda a: a.get("ui_intent") == "select_card", "US SelectCard Fallback")
 
     # 3. Determine Play Mode / Op Mode (handle Event-grants-Ops cards like #32 UN Intervention, #49 Missile Envy,
-    #    #47 Junta, #57 ABM Treaty, #26 CIA Created, #62 Lone Gunman, #67 Grain Sales, #107 Che BEFORE bare Ops!)
-    _EVENT_GRANTS_OPS_CARDS: frozenset[int] = frozenset({26, 32, 47, 49, 57, 62, 67, 107})
+    #    #47 Junta, #57 ABM Treaty, #26 CIA Created, #67 Grain Sales, #107 Che BEFORE bare Ops!)
+    #    Note: #62 "Lone Gunman" grants 1 Op to USSR (not US), so strip USSR's post-Event Ops lines before
+    #    parsing US's mode/targets/die (prevents USSR's Lone Gunman Coup from being re-applied as US DEFCON-1!).
+    _EVENT_GRANTS_OPS_CARDS: frozenset[int] = frozenset({26, 32, 47, 49, 57, 67, 107})
+    if cid == 62 and modal_mode is None:
+        lg_us_lines = _strip_lone_gunman_ussr_ops(lines)
+        if lg_us_lines:
+            lines = lg_us_lines
+            joined = " ".join(lines)
+            low = joined.lower()
+            flat = re.sub(r"[^a-z0-9]", "", low)
     un_paired_mode: str | None = None
     event_followup_mode: str | None = None
     if cid == 32 and "eventunintervention" in flat:
@@ -1513,6 +1539,17 @@ def run_ussr_vs_steam_ai(
                 pick_e = next((a for a in legal if a.get("ui_intent") == "confirm_done"), None)
                 if pick_e is None:
                     pick_e = next((a for a in legal if a.get("semantic_button") == "play_mode_ops_influence"), None)
+                if pick_e is None:
+                    pick_e = next(
+                        (
+                            a
+                            for a in legal
+                            if a.get("ui_intent") == "select_card"
+                            and a.get("target_card_id") not in SCORING_CARD_IDS
+                            and a.get("target_card_id") != 6
+                        ),
+                        None,
+                    )
                 if pick_e is None:
                     pick_e = legal[0]
                 rec = _req(f"{engine_url}/commit_action", {"flat_action_id": pick_e["flat_action_id"]})["record"]
@@ -2373,6 +2410,52 @@ def run_ussr_vs_steam_ai(
                         time.sleep(0.75)
                         continue
 
+            # Match-8 T7 AR3 regression: when US plays `#62 "Lone Gunman"*` (or another USSR-event card granting
+            # USSR free Ops on US's AR!), Playdek shows `Confirm Revealed Cards` then `Select Use For Operations`
+            # with the floating card at `[0.64..0.80, 0.66..0.83]` while shadow still expects `US SELECT_CARD`!
+            if "confirmrevealedcards" in top_flat and has_modal_confirm_circle(frame):
+                mx, my = find_modal_confirm_xy(frame)
+                print(
+                    f"[vs_ai_ussr] Confirming 'Confirm Revealed Cards' during US AR -> ({mx:.3f}, {my:.3f})",
+                    flush=True,
+                )
+                _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Confirm Revealed Cards"})
+                waits = 0
+                time.sleep(0.65)
+                continue
+            if (
+                shadow.get("phase") == "ACTION_ROUND"
+                and shadow.get("decision_type") == "SELECT_CARD"
+                and "waitingforopponent" not in top_flat
+                and ("selectuseforoperations" in top_flat or "selectuseforeventcard" in top_flat)
+            ):
+                excl_flt = _era_excluded_card_ids(int(shadow["turn"]))
+                flt_items = ocr_roi(perceptor, frame, [0.64, 0.66, 0.80, 0.83])
+                flt_txt = " ".join(t for t, _, _ in flt_items)
+                flt_cid = _match_card_id(flt_txt, excluded_ids=excl_flt, min_score=0.70) if flt_txt else None
+                if flt_cid == 62:
+                    live_d_lg = detect_defcon_from_top_bar(frame)
+                    if live_d_lg is not None and int(live_d_lg) != int(shadow.get("defcon", 5)):
+                        _req(f"{engine_url}/sync_scalars", {"defcon": int(live_d_lg)})
+                    print(
+                        f"[vs_ai_ussr] Detected US-triggered floating #62 (Lone Gunman) '{top_txt[:45]}' -> advancing shadow to USSR 1-Op!",
+                        flush=True,
+                    )
+                    _req(f"{engine_url}/ensure_card_in_hand", {"side": "US", "card_id": 62, "force_from_opp": True})
+                    _commit_legal(
+                        engine_url,
+                        lambda a: a.get("ui_intent") == "select_card" and a.get("target_card_id") == 62,
+                        "US Floating #62 Lone Gunman",
+                    )
+                    _commit_legal(
+                        engine_url,
+                        lambda a: a.get("semantic_button") == "play_mode_event",
+                        "US #62 Lone Gunman Event",
+                    )
+                    waits = 0
+                    time.sleep(0.45)
+                    continue
+
             # If Steam already returned turn to USSR for the NEXT AR/Turn (remember USSR acts FIRST in every AR,
             # so `AR X: USSR` with hud_ar == shadow_ar means USSR's OWN AR X hasn't finished on Steam yet —
             # US has ONLY finished shadow_ar when Steam advances to `hud_ar > shadow_ar`, `hud_turn > shadow_turn`,
@@ -2635,6 +2718,21 @@ def run_ussr_vs_steam_ai(
         if prop is None:
             waits += 1
             time.sleep(0.6)
+            continue
+
+        # Pre-AR Cuban Missile Crisis (#40) cancel decision (`POINT_NODE` / `CONFIRM_DONE`, rcid == 40):
+        # Playdek opens 'Use Ability -> Remove 2 Influence from Cuba' only when clicking the active CMC icon;
+        # handle via shared `_execute_cmc_cancel_or_pass` (0 clicks on PASS, modal option click on Cuba #71)!
+        if (
+            int(shadow.get("resolving_card_id") or 0) == 40
+            and shadow.get("decision_type") in ("POINT_NODE", "CONFIRM_DONE")
+        ):
+            _execute_cmc_cancel_or_pass(
+                hud_url, engine_url, perceptor, frame, countries, prop, effect_icon_cache
+            )
+            steps += 1
+            waits = 0
+            time.sleep(0.55)
             continue
 
         intent = prop["ui_intent"]

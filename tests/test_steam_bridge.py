@@ -6880,6 +6880,68 @@ def test_execute_cmc_cancel_clicks_use_ability_modal_option_button(monkeypatch):
     assert abs(clicks[1][0] - 0.627) < 0.01 and abs(clicks[1][1] - 0.504) < 0.01
 
 
+def test_strip_lone_gunman_ussr_ops_and_ussr_cmc_cuba_cancel(monkeypatch):
+    from scripts import play_ussr_vs_steam_ai as pussr
+    from scripts import play_vs_steam_ai as pvs
+
+    # 1. Exact Match-8 T7 AR3 Game Log: US played #62 Lone Gunman for 1 Op (+1 Zaire), triggering
+    #    USSR's 1-Op Coup in Angola -> strip USSR's post-Event lines so US sync sees ONLY +1 Zaire!
+    m8_lg_lines = [
+        '"LoneGunman',
+        'PlaceInfluence(1Ops):',
+        'US +1 inZaire[1][0]',
+        'Event:"LoneGunman',
+        'USrevealsKoreanWar*',
+        'Coup(1Ops):',
+        'Target:Angola',
+        'SUCCESS:3[+1-2x1=2]',
+    ]
+    stripped = pussr._strip_lone_gunman_ussr_ops(m8_lg_lines)
+    assert stripped == ['"LoneGunman', 'PlaceInfluence(1Ops):', 'US +1 inZaire[1][0]']
+    assert all("coup" not in s.lower() and "angola" not in s.lower() for s in stripped)
+
+    # 2. _execute_cmc_cancel_or_pass supports USSR cancelling CMC (#40) via Cuba (#71) modal option!
+    clicks: list[tuple[float, float, str]] = []
+    committed: list[int] = []
+    dummy = np.zeros((900, 1600, 3), dtype=np.uint8)
+    ocr_calls = iter([
+        [],  # before clicking icon
+        [
+            ("CUBAN MISSILE CRISIS", 0.99, [0.50, 0.22]),
+            ("Use Ability:", 0.99, [0.50, 0.30]),
+            ("OPTIONS", 0.99, [0.62, 0.38]),
+            ("Remove 2 Influence from Cuba", 0.99, [0.627, 0.504]),
+            ("X", 0.99, [0.205, 0.423]),
+        ],
+        [],  # after clicking option -> modal closed!
+    ])
+    monkeypatch.setattr(pvs, "detect_active_effect_icon_slots", lambda _f: [{"side": "USSR", "slot": 0, "sig": "cmc_u", "click_xy": [0.985, 0.184]}])
+    monkeypatch.setattr(pvs, "ocr_roi", lambda _p, _f, _roi: next(ocr_calls))
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: dummy)
+    monkeypatch.setattr(pvs, "_has_glowing_right_circle", lambda _f: False)
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda _f: False)
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    def fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/api/click_norm"):
+            clicks.append((float(body["nx"]), float(body["ny"]), str(body.get("label", ""))))
+            return {"ok": True}
+        if url.endswith("/commit_action"):
+            committed.append(int(body["flat_action_id"]))
+            return {"ok": True}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    prop = {"ui_intent": "country", "target_country_id": 71, "target_country_name": "Cuba", "flat_action_id": 456}
+    ok = pvs._execute_cmc_cancel_or_pass("http://hud", "http://eng", None, dummy, {"71": [0.223, 0.391]}, prop, {"cmc_u": 40})
+    assert ok is True
+    assert committed == [456]
+    assert len(clicks) == 2
+    assert clicks[0][2] == "Open CMC Cancel Prompt"
+    assert clicks[1][2] == "Cancel CMC Cuba"
+
+
+
 
 
 

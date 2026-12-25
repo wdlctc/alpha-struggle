@@ -2105,7 +2105,7 @@ def _execute_cmc_cancel_or_pass(
         return True
 
     target_cid = int(prop["target_country_id"]) if prop.get("target_country_id") is not None else -1
-    if intent == "country" and target_cid in (7, 12) and str(target_cid) in countries:
+    if intent == "country" and target_cid in (7, 12, 71) and str(target_cid) in countries:
         cname = prop.get("target_country_name", f"#{target_cid}")
         slots = detect_active_effect_icon_slots(frame)
         cmc_slot = next((s for s in slots if icon_cache.get(s["sig"]) == 40), None)
