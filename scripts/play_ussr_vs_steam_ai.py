@@ -336,8 +336,37 @@ def _detect_revealed_headline_pair(
 
     def _ocr_slot(roi: list[float], min_score: float = 0.72) -> int | None:
         items = ocr_roi(perceptor, frame, roi)
-        txt = " ".join(t for t, _, _ in items if "maynotbeheld" not in re.sub(r"[^a-z]", "", t.lower()))
-        return _match_card_id(txt, excluded_ids=excl, min_score=min_score) if txt else None
+        kept: list[str] = []
+        has_scoring_hdr = False
+        for t, _, _ in items:
+            ft = re.sub(r"[^a-z]", "", t.lower())
+            if any(k in ft for k in ("maynotbe", "notbeheld", "notbehelo", "maynot")):
+                has_scoring_hdr = True
+                continue
+            kept.append(t)
+        txt = " ".join(kept)
+        if not txt:
+            return None
+        hit = _match_card_id(txt, excluded_ids=excl, min_score=min_score)
+        if hit is not None:
+            return hit
+        flat_txt = re.sub(r"[^a-z]", "", txt.lower())
+        if has_scoring_hdr or "oring" in flat_txt or "scori" in flat_txt:
+            if "southeast" in flat_txt:
+                return 38
+            if "central" in flat_txt:
+                return 37
+            if "southamerica" in flat_txt or ("south" in flat_txt and "amer" in flat_txt):
+                return 81
+            if "middleeast" in flat_txt or "mideast" in flat_txt:
+                return 3
+            if "africa" in flat_txt:
+                return 79
+            if "europe" in flat_txt:
+                return 2
+            if "asia" in flat_txt or "asla" in flat_txt:
+                return 1
+        return None
 
     tl_cid = _ocr_slot([0.095, 0.04, 0.19, 0.17])
     tr_cid = _ocr_slot([0.75, 0.03, 0.93, 0.18])
@@ -718,6 +747,16 @@ def _sync_us_from_gamelog_lines(
         summary = _req(f"{engine_url}/summary")
     if summary.get("decision_player") == "US" and summary.get("decision_type") == "SELECT_CARD":
         if cid is not None:
+            if int(cid) == 6:
+                # If a pre-AR board alignment already saw China Card flipped face-down to USSR on Steam
+                # BEFORE US's China Card AR Game Log was committed, temporarily restore US China Card
+                # ownership so SelectCard #6 is legal (committing #6 flips it back face-down to USSR!).
+                legal_now = _req(f"{engine_url}/legal_actions")["actions"]
+                if not any(a.get("ui_intent") == "select_card" and a.get("target_card_id") == 6 for a in legal_now):
+                    _req(
+                        f"{engine_url}/sync_board_countries",
+                        {"countries": {}, "china_card_holder": "US", "china_card_playable": True},
+                    )
             _req(
                 f"{engine_url}/ensure_card_in_hand",
                 {"side": "US", "card_id": int(cid), "force_from_opp": bool(modal_card_id is not None)},

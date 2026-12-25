@@ -376,7 +376,7 @@ def _read_grain_sales_stolen_card(
     if has_preview or any(
         k in re.sub(r"[^a-z]", "", t.lower())
         for t, _, _ in c_gs
-        for k in ("earlywar", "midwar", "latewar", "optionalcard", "maynotbeheld")
+        for k in ("earlywar", "midwar", "latewar", "optionalcard", "maynotbe", "notbeheld", "notbehelo")
     ):
         hit_c = _match_lines_window(c_gs)
         if hit_c is not None:

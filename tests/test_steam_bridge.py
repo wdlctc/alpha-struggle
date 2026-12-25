@@ -6231,6 +6231,31 @@ def test_sync_ussr_missile_envy_ar_event_grants_3_ops_and_locks_us_to_card_49(mo
     assert sh["countries"].get("64") == [0, 3]
 
 
+def test_detect_revealed_headline_pair_handles_maynotbehelo_scoring_ocr(monkeypatch):
+    """Regression for Match 5 T7 Headline SALT Negotiations hang: top-left US Headline card
+    '#38 Southeast Asia Scoring*' OCR'd its red header as 'MAYNOTBEHELO' (D->O) + 'SOUTHEAST' / 'ASLA' / 'ORING*'.
+    _detect_revealed_headline_pair MUST strip noisy MAY NOT BE HELD variants and return (38, 43)!"""
+    from scripts import play_ussr_vs_steam_ai as pvu
+
+    dummy = np.zeros((900, 1600, 3), dtype=np.uint8)
+
+    def _fake_ocr(_p, _f, roi):
+        if roi[0] < 0.15 and roi[1] < 0.10:
+            return [
+                ("MAYNOTBEHELO", 0.955, [0.1416, 0.0583]),
+                ("SOUTHEAST", 0.9978, [0.1413, 0.0833]),
+                ("ASLA", 0.7996, [0.1412, 0.1000]),
+                ("ORING*", 0.9873, [0.1469, 0.1178]),
+            ]
+        if roi[0] >= 0.60 and roi[1] >= 0.60:
+            return [("SALT NEGOTIATIONS*", 0.99, [0.715, 0.74])]
+        return []
+
+    monkeypatch.setattr(pvu, "ocr_roi", _fake_ocr)
+    us_cid, ussr_cid = pvu._detect_revealed_headline_pair(object(), dummy, turn=7, known_ussr_cid=43)
+    assert (us_cid, ussr_cid) == (38, 43)
+
+
 
 
 
