@@ -5568,6 +5568,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
 
         # Our Man in Tehran (#108): sync Steam's real revealed top-5 Draw Deck row ([0.29, 0.54, 0.71, 0.69])
         # into shadow PEEKED_TEMP BEFORE querying AlphaStruggle so the model evaluates the REAL 5 cards!
+        # Wait for Playdek's 5-card reveal animation to finish (len >= 5 or prompt visible + waits >= 2)
+        # so a 1-card transient background artifact (Match 9 T6 AR5 'Africa Scoring') NEVER locks out the real 5 cards!
         if (
             int(shadow.get("resolving_card_id", 0)) == 108
             and shadow.get("decision_type") == "SELECT_CARD"
@@ -5575,12 +5577,18 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         ):
             tehran_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.29, 0.54, 0.71, 0.69])])
             tehran_ids = [int(c["card_id"]) for c in tehran_cards if int(c["card_id"]) not in (6, 108)]
+            is_tehran_prompt = any(k in top_flat for k in ("discardcards", "maydiscard", "fromthedeck"))
+            if (len(tehran_ids) < 5 or not is_tehran_prompt) and waits < 4:
+                waits += 1
+                time.sleep(0.45)
+                continue
             if tehran_ids:
                 t_res = _req(f"{engine_url}/sync_peeked_cards", {"card_ids": tehran_ids})
                 if t_res.get("ok"):
                     last_tehran_sync_key = ar_board_key
+                    waits = 0
                     print(
-                        f"[vs_ai] Synced Our Man in Tehran (#108) revealed deck ({len(tehran_ids)} cards): {[c['name'] for c in tehran_cards if c['card_id'] != 6]}",
+                        f"[vs_ai] Synced Our Man in Tehran (#108) revealed deck ({len(tehran_ids)} cards): {[c['name'] for c in tehran_cards if c['card_id'] not in (6, 108)]}",
                         flush=True,
                     )
 
