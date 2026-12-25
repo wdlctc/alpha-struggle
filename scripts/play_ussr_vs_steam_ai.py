@@ -74,6 +74,7 @@ from scripts.play_vs_steam_ai import (
     _find_glowing_with_dy,
     _find_opened_gamelog_popup_xspan,
     _gamelog_popup_matches_target,
+    _has_glowing_right_circle,
     _is_coup_realign_war_prompt,
     _load_countries_profile,
     _merge_scrolled_gamelog_pages,
