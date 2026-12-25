@@ -2598,17 +2598,45 @@ def run_ussr_vs_steam_ai(
             and (hud.get("turn") is None or int(hud["turn"]) == int(shadow["turn"]))
             and ("headline" in top_flat or hud.get("phase") == "HEADLINE" or hud.get("is_headline"))
         ):
+            if has_zoomed_scoring_card_overlay(frame) or has_center_card_preview(frame):
+                print("[vs_ai_ussr] Clearing zoomed card preview during Headline->AR1 transition -> (0.500, 0.450)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Zoomed Card"})
+                time.sleep(0.55)
+                continue
             if has_modal_confirm_circle(frame):
                 mx, my = find_modal_confirm_xy(frame)
                 print(f"[vs_ai_ussr] Dismissing remaining Headline modal before AR1 -> ({mx:.3f}, {my:.3f})", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Headline Modal"})
                 time.sleep(0.95)
                 continue
-            if has_center_card_preview(frame):
-                print("[vs_ai_ussr] Clearing zoomed card preview during Headline->AR1 transition -> (0.500, 0.450)", flush=True)
-                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Zoomed Card"})
-                time.sleep(0.55)
-                continue
+            # Match-9 T2 Headline regression: if USSR Headlined #104 The Cambridge Five and shadow committed
+            # a country from the wrong region (e.g. Europe when US revealed Asia Scoring), Playdek remains on
+            # `Headline / Place 1 Influence` with the real revealed region glowing white -> click a glowing target!
+            if "waitingforopponent" not in top_flat and "place1influence" in top_flat:
+                c_dx_h, c_dy_h = detect_camera_offset(frame)
+                glow_h = _find_glowing_with_dy(frame, countries, c_dy_h)
+                if not glow_h:
+                    gl_c5_h = _read_latest_us_gamelog(hud_url, perceptor, frame, int(shadow["turn"]), 0, retries=1)
+                    rev_h = _extract_cambridge_five_scoring_ids(gl_c5_h)
+                    allowed_h = _countries_for_scoring_cards(rev_h) if rev_h else set()
+                    glow_h = [
+                        c for c in sorted(allowed_h) if COUNTRIES_BY_ID.get(c, {}).get("battleground") and str(c) in countries
+                    ] or [c for c in sorted(allowed_h) if str(c) in countries]
+                if glow_h:
+                    c5_pick_h = int(glow_h[0])
+                    rx_h, ry_h = countries[str(c5_pick_h)]
+                    c_dy_h, p_dh = _pan_map_for_country(hud_url, ry_h, c_dy_h)
+                    rx_ha = max(0.02, min(0.98, rx_h + c_dx_h))
+                    ry_ha = max(0.08, min(0.77, ry_h + c_dy_h))
+                    print(
+                        f"[vs_ai_ussr] Recovering Headline Cambridge Five (#104) -> clicking glowing #{c5_pick_h} ({COUNTRIES_BY_ID[c5_pick_h]['name']}) ({rx_ha:.3f}, {ry_ha:.3f})",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": rx_ha, "ny": ry_ha, "label": f"Headline Cambridge Five #{c5_pick_h}"})
+                    if p_dh is not None:
+                        _restore_map_pan(hud_url, p_dh)
+                    time.sleep(0.75)
+                    continue
             print("[vs_ai_ussr] Waiting for Playdek Headline -> AR1 transition...", flush=True)
             time.sleep(0.55)
             continue
@@ -2622,6 +2650,18 @@ def run_ussr_vs_steam_ai(
             and int(shadow.get("resolving_card_id") or 0) == 0
             and (hud.get("active_side") == "US" or "waitingforopponent" in top_flat)
         ):
+            # Match-9 T4 AR4 regression: dismiss any zoomed Scoring card preview (e.g. #38 Southeast Asia Scoring*)
+            # BEFORE checking `has_modal_confirm_circle`, otherwise the overlay obscures the modal and causes
+            # `find_modal_confirm_xy` to click inside the Scoring panel (~0.766) instead of the right checkmark!
+            if has_zoomed_scoring_card_overlay(frame) or has_center_card_preview(frame):
+                print(
+                    "[vs_ai_ussr] Dismissing zoomed card preview over US AR modal -> (0.500, 0.450)",
+                    flush=True,
+                )
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Zoomed US Modal Card"})
+                waits = 0
+                time.sleep(0.6)
+                continue
             if has_modal_confirm_circle(frame):
                 mx, my = find_modal_confirm_xy(frame)
                 print(
@@ -3231,50 +3271,84 @@ def run_ussr_vs_steam_ai(
                     _req(f"{engine_url}/sync_scalars", {"defcon": int(live_d)})
                     continue
 
-            # Cambridge Five (#104) region guard: if shadow had an extra unrevealed phantom Scoring card in
-            # `us_hand` and proposed a country outside Playdek's revealed Scoring region(s), restrict to the
-            # highest-ranked legal country inside `cambridge5_allowed_cids`!
-            if (
-                int(shadow.get("resolving_card_id") or 0) == 104
-                and cambridge5_allowed_cids
-                and prop.get("target_country_id") is not None
-                and int(prop["target_country_id"]) not in cambridge5_allowed_cids
-            ):
-                legal_c5 = _req(f"{engine_url}/legal_actions")["actions"]
-                c5_top = next(
-                    (
-                        a
-                        for a in (prop.get("top_actions") or [])
-                        if a.get("target_country_id") is not None and int(a["target_country_id"]) in cambridge5_allowed_cids
-                    ),
-                    None,
-                )
-                if c5_top is not None:
-                    c5_legal = next((a for a in legal_c5 if a.get("flat_action_id") == c5_top.get("flat_action_id")), None)
-                else:
-                    c5_legal = next(
+            # Cambridge Five (#104) region guard: works for BOTH US-triggered AND USSR-Headlined/played #104!
+            # Populate `cambridge5_allowed_cids` from Playdek's live glowing countries (or Game Log revealed
+            # Scoring cards) so shadow NEVER clicks an unhighlighted region (e.g. Italy when US revealed Asia)!
+            c5_steam_override_cid: int | None = None
+            if int(shadow.get("resolving_card_id") or 0) == 104:
+                if not cambridge5_allowed_cids:
+                    _cdx5, _cdy5 = detect_camera_offset(frame)
+                    glow_c5 = _find_glowing_with_dy(frame, countries, _cdy5)
+                    if glow_c5:
+                        cambridge5_allowed_cids = set(int(c) for c in glow_c5)
+                        print(
+                            f"[vs_ai_ussr] Cambridge Five (#104) detected {len(cambridge5_allowed_cids)} live glowing targets (top={glow_c5[:4]})",
+                            flush=True,
+                        )
+                    else:
+                        gl_c5_now = _read_latest_us_gamelog(
+                            hud_url,
+                            perceptor,
+                            frame,
+                            int(shadow["turn"]),
+                            0 if shadow.get("phase") == "HEADLINE" else int(shadow["ar"]),
+                            retries=1,
+                        )
+                        rev_c5_now = _extract_cambridge_five_scoring_ids(gl_c5_now)
+                        if rev_c5_now:
+                            cambridge5_allowed_cids = _countries_for_scoring_cards(rev_c5_now)
+                if (
+                    cambridge5_allowed_cids
+                    and prop.get("target_country_id") is not None
+                    and int(prop["target_country_id"]) not in cambridge5_allowed_cids
+                ):
+                    legal_c5 = _req(f"{engine_url}/legal_actions")["actions"]
+                    c5_top = next(
                         (
                             a
-                            for a in legal_c5
-                            if a.get("target_country_id") is not None
-                            and int(a["target_country_id"]) in cambridge5_allowed_cids
-                            and COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground")
+                            for a in (prop.get("top_actions") or [])
+                            if a.get("target_country_id") is not None and int(a["target_country_id"]) in cambridge5_allowed_cids
                         ),
-                        next(
+                        None,
+                    )
+                    if c5_top is not None:
+                        c5_legal = next((a for a in legal_c5 if a.get("flat_action_id") == c5_top.get("flat_action_id")), None)
+                    else:
+                        c5_legal = next(
                             (
                                 a
                                 for a in legal_c5
-                                if a.get("target_country_id") is not None and int(a["target_country_id"]) in cambridge5_allowed_cids
+                                if a.get("target_country_id") is not None
+                                and int(a["target_country_id"]) in cambridge5_allowed_cids
+                                and COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground")
                             ),
-                            None,
-                        ),
-                    )
-                if c5_legal is not None:
-                    print(
-                        f"[vs_ai_ussr] Cambridge Five (#104) region filter: #{prop['target_country_id']} outside revealed region -> using {c5_legal['action_name']}",
-                        flush=True,
-                    )
-                    prop = {**prop, **c5_legal}
+                            next(
+                                (
+                                    a
+                                    for a in legal_c5
+                                    if a.get("target_country_id") is not None and int(a["target_country_id"]) in cambridge5_allowed_cids
+                                ),
+                                None,
+                            ),
+                        )
+                    if c5_legal is not None:
+                        print(
+                            f"[vs_ai_ussr] Cambridge Five (#104) region filter: #{prop['target_country_id']} outside revealed region -> using {c5_legal['action_name']}",
+                            flush=True,
+                        )
+                        prop = {**prop, **c5_legal}
+                    else:
+                        # Shadow's hidden us_hand lacked the real revealed Scoring card: click a real glowing
+                        # Battleground on Steam so Playdek advances cleanly (Pre-AR alignment fixes the board!).
+                        c5_steam_override_cid = next(
+                            (c for c in sorted(cambridge5_allowed_cids) if COUNTRIES_BY_ID.get(c, {}).get("battleground") and str(c) in countries),
+                            next((c for c in sorted(cambridge5_allowed_cids) if str(c) in countries), None),
+                        )
+                        if c5_steam_override_cid is not None:
+                            print(
+                                f"[vs_ai_ussr] Cambridge Five (#104) Steam override: #{prop['target_country_id']} not glowing -> clicking real glowing #{c5_steam_override_cid} ({COUNTRIES_BY_ID[c5_steam_override_cid]['name']})!",
+                                flush=True,
+                            )
             if int(shadow.get("resolving_card_id") or 0) != 104 and cambridge5_allowed_cids:
                 cambridge5_allowed_cids = set()
 
@@ -3304,7 +3378,13 @@ def run_ussr_vs_steam_ai(
                 and steps < max_steps
                 and burst < 8
             ):
-                cid_s = str(int(prop["target_country_id"]))
+                cid_s = str(
+                    int(
+                        c5_steam_override_cid
+                        if (burst == 0 and c5_steam_override_cid is not None)
+                        else prop["target_country_id"]
+                    )
+                )
                 if last_cid == cid_s:
                     time.sleep(0.22)
                 nx, ny = countries[cid_s]

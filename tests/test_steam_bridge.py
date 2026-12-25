@@ -7036,6 +7036,25 @@ def test_strip_lone_gunman_ussr_ops_and_ussr_cmc_cuba_cancel(monkeypatch):
     assert clicks[1][2] == "Cancel CMC Cuba"
 
 
+def test_match9_cambridge_five_asia_region_and_zoomed_scoring_overlay():
+    from alpha_struggle.steam_bridge.playdek_ui import has_zoomed_scoring_card_overlay
+    from scripts import play_ussr_vs_steam_ai as pussr
+
+    # 1. Match 9 T2 Headline #104 The Cambridge Five: US revealed Asia Scoring (#1) -> Asia countries allowed, Italy (#10) forbidden!
+    rev = pussr._extract_cambridge_five_scoring_ids(["TheCambridgeFive&RedScare/Purge", "USrevealsAsiaScoring"])
+    assert rev == [1]
+    allowed = pussr._countries_for_scoring_cards(rev)
+    assert 32 in allowed and 33 in allowed  # Pakistan, India
+    assert 10 not in allowed                # Italy (Europe) NOT allowed!
+
+    # 2. Match 9 T4 AR4 #38 Southeast Asia Scoring* zoomed white-bordered card overlay detected BEFORE confirm circle!
+    overlay = np.full((900, 1600, 3), 40, dtype=np.uint8)
+    overlay[int(0.10 * 900) : int(0.16 * 900), int(0.36 * 1600) : int(0.64 * 1600)] = 245
+    overlay[int(0.73 * 900) : int(0.78 * 900), int(0.36 * 1600) : int(0.64 * 1600)] = 245
+    assert has_zoomed_scoring_card_overlay(overlay) is True
+
+
+
 
 
 
