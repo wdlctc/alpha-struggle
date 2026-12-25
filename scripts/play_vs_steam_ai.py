@@ -2297,17 +2297,26 @@ def _align_shadow_to_us_event(
             if us_hl_id is not None:
                 excluded.add(us_hl_id)
             ussr_hl_cid = ev_cid_hint if (ev_cid_hint is not None and ev_cid_hint not in excluded) else None
-            # 1. Prioritize the top-right USSR Headline thumbnail [0.78..0.91, 0.03..0.17] FIRST!
-            #    Join wrapped 2-line titles (e.g. ["LONE", "GUNMAN*"] -> "LONE GUNMAN*" #62) so we NEVER
-            #    fall through to an older Turn tab on the left of the bottom bar or a Missile Envy stolen card!
+            # 1. Prioritize the top-right USSR Headline thumbnail [0.78..0.92, 0.03..0.18] FIRST!
+            #    Join wrapped 2/3-line titles (e.g. ["LONE", "GUNMAN*"] -> "LONE GUNMAN*" #62, ["ABM", "TREATY"] -> #57)
+            #    and also check the lower-right floating card dock (Space Box 4) before falling back to bottom bar!
             if ussr_hl_cid is None:
-                tr_lines = [t.strip() for t, _, _ in ocr_roi(perceptor, frame, [0.78, 0.03, 0.91, 0.17]) if t.strip()]
-                tr_cands = ([" ".join(tr_lines)] if len(tr_lines) >= 2 else []) + tr_lines
+                tr_lines = [t.strip() for t, _, _ in ocr_roi(perceptor, frame, [0.78, 0.03, 0.92, 0.18]) if t.strip()]
+                tr_cands: list[str] = []
+                if len(tr_lines) >= 2:
+                    tr_cands.append(" ".join(tr_lines))
+                    for i_tr in range(len(tr_lines) - 1):
+                        tr_cands.append(f"{tr_lines[i_tr]} {tr_lines[i_tr + 1]}")
+                tr_cands.extend(tr_lines)
                 for cand in tr_cands:
-                    m = _safe_match_card(cand, min_score=0.72, excluded_ids=excluded)
+                    m = _safe_match_card(cand, min_score=0.68, excluded_ids=excluded)
                     if m is not None:
                         ussr_hl_cid = int(m[0])
                         break
+            if ussr_hl_cid is None:
+                fc_hl = read_floating_event_card(perceptor, frame)
+                if fc_hl is not None and int(fc_hl[0]) not in excluded:
+                    ussr_hl_cid = int(fc_hl[0])
             # 2. Fallback: scan ONLY the rightmost Headline tab in the bottom Game Log bar (right-to-left),
             #    splitting on '&'/'+' (e.g. '"Lone Gunman"* & Missile Envy'), NEVER matching older Turn tabs!
             if ussr_hl_cid is None:
@@ -2668,24 +2677,29 @@ def _pan_map_for_country(hud_url: str, ny: float, cam_dy: float) -> tuple[float,
     try:
         cur_dy = cam_dy
         pan_dir: str | None = None
+        # Drag strictly in 100% empty open-ocean lanes — NEVER over Brazil (0.30, 0.66),
+        # Europe banner (0.30, 0.28), or Morocco/W. African States (0.34, 0.37..0.46)!
+        # Primary: South Pacific Ocean (x=0.08, y=0.46..0.72); Secondary: Indian Ocean (x=0.65, y=0.50..0.72).
+        pan_lanes = ((0.08, 0.46, 0.72), (0.65, 0.50, 0.72), (0.08, 0.46, 0.72), (0.65, 0.50, 0.72))
         for drag_i in range(4):
             ny_adj = ny + cur_dy
             if 0.112 <= ny_adj <= 0.758:
                 return cur_dy, pan_dir
+            drag_x, y_top, y_bot = pan_lanes[drag_i]
             if ny_adj < 0.112:
                 print(
-                    f"[vs_ai] Country y={ny_adj:.3f} (ny={ny:.3f}, dy={cur_dy:+.3f}) clipped under top HUD -> panning map DOWN",
+                    f"[vs_ai] Country y={ny_adj:.3f} (ny={ny:.3f}, dy={cur_dy:+.3f}) clipped under top HUD -> panning map DOWN (x={drag_x:.2f})",
                     flush=True,
                 )
-                _drag_norm(hud_url, 0.30, 0.28, 0.30, 0.66, label="Pan Map Down (Top/Europe)", duration=0.35)
+                _drag_norm(hud_url, drag_x, y_top, drag_x, y_bot, label="Pan Map Down (Top/Europe)", duration=0.38)
                 pan_dir = "down"
                 fallback_dy = 0.1031
             else:
                 print(
-                    f"[vs_ai] Country y={ny_adj:.3f} (ny={ny:.3f}, dy={cur_dy:+.3f}) clipped under hand tray -> panning map UP",
+                    f"[vs_ai] Country y={ny_adj:.3f} (ny={ny:.3f}, dy={cur_dy:+.3f}) clipped under hand tray -> panning map UP (x={drag_x:.2f})",
                     flush=True,
                 )
-                _drag_norm(hud_url, 0.30, 0.66, 0.30, 0.28, label="Pan Map Up (South)", duration=0.35)
+                _drag_norm(hud_url, drag_x, y_bot, drag_x, y_top, label="Pan Map Up (South)", duration=0.38)
                 pan_dir = "up"
                 fallback_dy = -0.0828
             time.sleep(0.45)
@@ -2757,15 +2771,19 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> bool:
             else:
                 mag = max(0.006, min(0.060, (abs(cur_dy) / sens_est) * 0.85))
             prev_mag = mag
+            # Drag strictly in empty open ocean (South Pacific x=0.08, alternating to Indian Ocean x=0.65 on retry)
+            drag_x = 0.65 if (no_improve >= 1 or attempt % 2 == 1) else 0.08
+            y_min_ocean = 0.50 if drag_x > 0.5 else 0.46
+            y_max_ocean = 0.72
             if cur_dy > 0:
-                # Currently panned down (+dy, Nordics visible) -> drag UP in Mid-Atlantic ocean (x=0.34)
-                y0 = 0.58
-                y1 = max(0.24, y0 - mag)
+                # Currently panned down (+dy, Nordics visible) -> drag UP in empty ocean
+                y0 = y_max_ocean
+                y1 = max(y_min_ocean, y0 - mag)
             else:
-                # Currently panned up (-dy, South visible) -> drag DOWN in Mid-Atlantic ocean (x=0.34)
-                y0 = 0.34
-                y1 = min(0.64, y0 + mag)
-            _drag_norm(hud_url, 0.34, y0, 0.34, y1, label=f"Restore Map Center #{attempt+1}", duration=0.38)
+                # Currently panned up (-dy, South visible) -> drag DOWN in empty ocean
+                y0 = y_min_ocean
+                y1 = min(y_max_ocean, y0 + mag)
+            _drag_norm(hud_url, drag_x, y0, drag_x, y1, label=f"Restore Map Center #{attempt+1}", duration=0.38)
             time.sleep(0.36)
         f_end = _capture_raw(hud_url)
         if f_end is not None:
@@ -4695,6 +4713,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     continue
                 if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
                     waits = 0
+                    continue
+                if hud.get("active_side") == "US":
+                    # NEVER blindly click hardcoded fallback countries when US's own AR Ops/China Card still
+                    # has remaining points on Steam due to board drift (strictly no heuristic fallback)!
+                    waits += 1
+                    print(
+                        f"[vs_ai] Refusing blind heuristic fallback on US AR Ops prompt ('{top_txt[:50]}', waits={waits})",
+                        flush=True,
+                    )
+                    if waits >= 4:
+                        print("[vs_ai] Pausing cleanly rather than blindly placing remaining US Ops.", flush=True)
+                        break
+                    time.sleep(0.6)
                     continue
                 if _resolve_unexpected_map_prompt(hud_url, perceptor, countries, top_txt, initial_frame=frame):
                     waits = 0

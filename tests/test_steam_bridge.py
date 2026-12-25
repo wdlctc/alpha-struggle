@@ -6256,6 +6256,58 @@ def test_detect_revealed_headline_pair_handles_maynotbehelo_scoring_ocr(monkeypa
     assert (us_cid, ussr_cid) == (38, 43)
 
 
+def test_read_board_preserves_valid_cam_dy_on_tie_and_pan_drags_empty_ocean(monkeypatch):
+    """Match 5 regressions:
+    1. read_board_countries_from_frame MUST NOT discard a valid cam_dy (e.g. +0.0113) when unshifted
+       dy=0.0 ties on raw tile presence count (previously sliced off the bottom of red '4' -> '2' on Thailand!).
+    2. _pan_map_for_country and _restore_map_pan MUST drag strictly in empty open ocean (x=0.08 / 0.65),
+       NEVER over Brazil (0.30, 0.66) or Morocco/W. African States (0.34)!"""
+    from scripts import import_steam_state as iss
+    from scripts import play_vs_steam_ai as pvs
+
+    dummy = np.zeros((1280, 2048, 3), dtype=np.uint8)
+    monkeypatch.setattr(iss, "detect_camera_dy", lambda _f: 0.0113)
+    monkeypatch.setattr(
+        iss,
+        "_count_detected_tiles",
+        lambda _f, _c, dy, max_base_ny=0.77: (38, 96.0) if abs(dy - 0.0113) < 1e-4 else (38, 94.0),
+    )
+    y_frame = np.zeros((1280, 2048, 3), dtype=np.uint8)
+    for row in range(1280):
+        y_frame[row, :, 0] = row % 256
+        y_frame[row, :, 1] = row // 256
+    crop_top_rows: list[int] = []
+
+    def _spy_row(patch, side):
+        if side == "US" and patch.size > 0:
+            crop_top_rows.append(int(patch[0, 0, 1]) * 256 + int(patch[0, 0, 0]))
+        return (False, False)
+
+    monkeypatch.setattr(iss, "_detect_influence_tile", _spy_row)
+    iss.read_board_countries_from_frame(None, y_frame, {"36": [0.783, 0.483]})
+    # At ny=0.483 + cam_dy=0.0113 = 0.4943 -> py=633, dy_top=6 -> top row=627 (vs 612 if dy were reset to 0.0!)
+    assert crop_top_rows and abs(crop_top_rows[0] - 627) <= 2, f"Expected shifted row ~627, got {crop_top_rows}"
+
+    drags: list[tuple[float, float, float, float]] = []
+    monkeypatch.setattr(
+        pvs,
+        "_drag_norm",
+        lambda _u, x0, y0, x1, y1, **_kw: drags.append((x0, y0, x1, y1)) or True,
+    )
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: dummy)
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+    dy_seq = iter([-0.085, -0.085, 0.0])
+    monkeypatch.setattr(pvs, "detect_camera_dy", lambda _f: next(dy_seq, 0.0))
+
+    new_dy, pdir = pvs._pan_map_for_country("http://hud", 0.808, 0.0)
+    assert pdir == "up" and abs(new_dy - (-0.085)) < 1e-4
+    assert pvs._restore_map_pan("http://hud", "up") is True
+    assert len(drags) >= 2
+    for x0, y0, x1, y1 in drags:
+        assert x0 in (0.08, 0.65) and x1 in (0.08, 0.65), f"Drag must stay in empty ocean (0.08/0.65), got ({x0},{y0})->({x1},{y1})"
+        assert 0.45 <= y0 <= 0.73 and 0.45 <= y1 <= 0.73
+
+
 
 
 

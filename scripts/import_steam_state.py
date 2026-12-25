@@ -271,8 +271,19 @@ def _ocr_tile_digit(perceptor: ScreenPerceptor, patch_bgr: np.ndarray, side: str
     return _store(val)
 
 
-def _count_detected_tiles(frame: np.ndarray, countries: dict[str, list[float]], dy: float) -> int:
-    """Fast (<2ms) count of populated countries at vertical camera offset `dy`."""
+def _count_detected_tiles(
+    frame: np.ndarray,
+    countries: dict[str, list[float]],
+    dy: float,
+    *,
+    max_base_ny: float = 0.77,
+) -> tuple[int, float]:
+    """Fast (<2ms) count of populated countries & saturated controlled-tile fill score at vertical offset `dy`.
+
+    Using a shared `max_base_ny` (comparing the exact same country set at `dy` vs `0.0`) prevents
+    southern edge countries (South Africa / Argentina) scrolling past `y=0.77` from biasing `dy=0.0`
+    higher than a genuine small camera shift like `dy=+0.0113`!
+    """
     h, w = frame.shape[:2]
     sx = float(w) / 1024.0
     sy = float(h) / 640.0
@@ -280,16 +291,29 @@ def _count_detected_tiles(frame: np.ndarray, countries: dict[str, list[float]], 
     dy_bot = max(8, int(round(15.0 * sy)))
     dx_half = max(10, int(round(19.0 * sx)))
     cnt = 0
+    ctrl_score = 0.0
     for _cid_str, (nx, ny) in countries.items():
+        if not (0.01 <= nx <= 0.99 and 0.12 <= ny <= max_base_ny):
+            continue
         ny_adj = ny + dy
-        if not (0.01 <= nx <= 0.99 and 0.11 <= ny_adj <= 0.77):
+        if not (0.08 <= ny_adj <= 0.78):
             continue
         px, py = int(round(nx * w)), int(round(ny_adj * h))
-        u_pres, _ = _detect_influence_tile(frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px - dx_half) : max(1, px)], "US")
-        r_pres, _ = _detect_influence_tile(frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px) : min(w, px + dx_half)], "USSR")
+        u_patch = frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px - dx_half) : max(1, px)]
+        r_patch = frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px) : min(w, px + dx_half)]
+        u_pres, _ = _detect_influence_tile(u_patch, "US")
+        r_pres, _ = _detect_influence_tile(r_patch, "USSR")
         if u_pres or r_pres:
             cnt += 1
-    return cnt
+        for patch in (u_patch, r_patch):
+            if patch.size == 0:
+                continue
+            b = patch[:, :, 0].astype(np.int16)
+            r = patch[:, :, 2].astype(np.int16)
+            frac = float((((b - r >= 45) & (b >= 110)) | ((r - b >= 45) & (r >= 110))).mean())
+            if frac >= 0.25:
+                ctrl_score += frac
+    return cnt, ctrl_score
 
 
 def read_single_country_tile(
@@ -331,12 +355,13 @@ def read_board_countries_from_frame(
     """
     h, w = frame.shape[:2]
     cam_dy = detect_camera_dy(frame)
-    # Cross-validate non-zero camera dy against unshifted dy=0.0 in <2ms so a false Europe-banner
-    # shift (e.g. dy=+0.019 on 16:10 macOS) can never blind the 84-country scanner!
+    # Cross-validate non-zero camera dy against unshifted dy=0.0 on the EXACT same country subset.
+    # Only discard `cam_dy` if unshifted dy=0.0 finds strictly more tiles (+3) OR decisively better
+    # controlled-tile centering (+12% fill) — NEVER discard a real small shift like dy=+0.0113 on a tie!
     if cam_dy != 0.0:
-        hits_shifted = _count_detected_tiles(frame, countries, cam_dy)
-        hits_zero = _count_detected_tiles(frame, countries, 0.0)
-        if hits_zero >= hits_shifted:
+        hits_shifted, score_shifted = _count_detected_tiles(frame, countries, cam_dy, max_base_ny=0.74)
+        hits_zero, score_zero = _count_detected_tiles(frame, countries, 0.0, max_base_ny=0.74)
+        if hits_zero > hits_shifted + 2 or (hits_zero >= hits_shifted and score_zero > score_shifted * 1.12):
             cam_dy = 0.0
     out: dict[int, tuple[int, int]] = {}
     sx = float(w) / 1024.0
