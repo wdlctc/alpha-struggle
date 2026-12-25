@@ -2849,8 +2849,11 @@ def run_ussr_vs_steam_ai(
         # 8B. PLAY_MODE / OP_MODE
         if intent in ("play_mode", "op_mode"):
             sem = str(prop.get("semantic_button", ""))
-            # If floating event/ops card prompt is showing, click the floating card first!
-            if any(k in top_flat for k in ("selectuse", "useforevent", "foroperations")):
+            is_floating_ops_prompt = any(k in top_flat for k in ("selectuse", "useforevent", "foroperations"))
+            right_items = ocr_roi(perceptor, frame, [0.72, 0.20, 0.99, 0.78])
+            # Only click the floating Event/Ops card if Playdek's right action menu is NOT already open
+            # (clicking an already-open floating card toggles its right-hand menu CLOSED!).
+            if is_floating_ops_prompt and not _right_menu_ocr_ready(right_items):
                 fx, fy = find_floating_event_card_xy(frame)
                 print(f"[vs_ai_ussr] 'Select Use For Event/Ops Card' -> clicking floating card ({fx:.3f}, {fy:.3f})", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": fx, "ny": fy, "label": "Click Floating Card"})
@@ -2858,8 +2861,7 @@ def run_ussr_vs_steam_ai(
                 f_m = _capture_raw(hud_url)
                 if f_m is not None:
                     frame = f_m
-
-            right_items = ocr_roi(perceptor, frame, [0.72, 0.20, 0.99, 0.78])
+                    right_items = ocr_roi(perceptor, frame, [0.72, 0.20, 0.99, 0.78])
             if not _right_menu_ocr_ready(right_items):
                 # If Playdek already entered an op mode ('Attempt Realignment' / 'Place Influence' / 'Select Coup'),
                 # click Playdek's left-edge Undo arrow (0.029, 0.419) to return cleanly to the Play Mode menu!
@@ -2877,8 +2879,8 @@ def run_ussr_vs_steam_ai(
                         _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss Blocking {rm_kind}"})
                         time.sleep(0.85)
                         continue
-            if not _right_menu_ocr_ready(right_items) and waits < 4:
-                # Re-open last selected USSR card from hand if right menu hasn't appeared yet
+            if not _right_menu_ocr_ready(right_items) and waits < 4 and not is_floating_ops_prompt:
+                # Re-open last selected USSR card from hand if right menu hasn't appeared yet (never during floating card prompt!)
                 hist = shadow.get("history") or []
                 for rec in reversed(hist[-5:]):
                     m_sc = re.search(r"SelectCard #(\d+)", str(rec.get("action_name", "")))
@@ -2980,9 +2982,9 @@ def run_ussr_vs_steam_ai(
                         waits = 0
                         time.sleep(0.8)
                         continue
-                elif waits >= 12 and shadow.get("phase") == "ACTION_ROUND":
+                elif waits >= 12 and shadow.get("phase") == "ACTION_ROUND" and not is_floating_ops_prompt:
                     print(
-                        f"[vs_ai_ussr] PlayMode '{sem}' missing right menu for {waits} polls (top={top_txt[:45]!r}) -> re-importing live USSR state!",
+                        f"[vs_ai_ussr] PlayMode '{sem}' missing right menu for {waits} polls (top={top_txt[:45]!r}, right={[t for t, _, _ in right_items[:8]]}) -> re-importing live USSR state!",
                         flush=True,
                     )
                     import_live_steam_state(
@@ -2995,9 +2997,9 @@ def run_ussr_vs_steam_ai(
                     waits = 0
                     time.sleep(0.6)
                     continue
-                elif waits % 10 == 0:
+                elif waits % 5 == 0:
                     print(
-                        f"[vs_ai_ussr] PlayMode '{sem}' still waiting for right menu (waits={waits}, top={top_txt[:45]!r}, phase={shadow.get('phase')}, rcid={shadow.get('resolving_card_id')})",
+                        f"[vs_ai_ussr] PlayMode '{sem}' still waiting for right menu (waits={waits}, top={top_txt[:45]!r}, right={[t for t, _, _ in right_items[:8]]}, phase={shadow.get('phase')}, rcid={shadow.get('resolving_card_id')})",
                         flush=True,
                     )
                 time.sleep(0.5)

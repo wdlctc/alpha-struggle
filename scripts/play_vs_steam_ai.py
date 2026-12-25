@@ -1563,7 +1563,7 @@ def _right_menu_ocr_ready(right_items: list[tuple[str, float, list[float]]]) -> 
     cur_right_flat = "".join(ch for ch in cur_right_txt if ch.isalnum())
     return any(
         k in cur_right_txt or k in cur_right_flat
-        for k in ("influence", "coup", "realign", "space", "resolve", "playevent", "operations", "conduct")
+        for k in ("influence", "lnfluence", "nfluence", "coup", "realign", "space", "resolve", "playevent", "operations", "conduct")
     )
 
 

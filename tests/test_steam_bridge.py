@@ -6444,6 +6444,31 @@ def test_ussr_south_african_unrest_waits_for_dialog_and_selects_stage1_branch(mo
     assert sh_p2["phase"] == "ACTION_ROUND" and int(sh_p2["ar"]) == 1
 
 
+def test_match_right_button_tolerates_place_lnfluence_and_conduct_operations():
+    """Regression for Match 7 T5 AR3 (#71 Nixon Plays the China Card floating Ops hang):
+    RapidOCR often reads 'Place Influence' as 'Place lnfluence' (I->l) and floating Ops menus
+    can show 'Conduct Operations'. Both _right_menu_ocr_ready and _match_right_button MUST match!"""
+    from scripts.auto_play_steam import _match_right_button
+    from scripts.play_vs_steam_ai import _right_menu_ocr_ready
+
+    items_lnf = [
+        ("Place lnfluence", 0.94, [0.879, 0.356]),
+        ("Realignment Rolls", 0.98, [0.879, 0.421]),
+        ("Coup Attempt", 0.99, [0.879, 0.487]),
+    ]
+    assert _right_menu_ocr_ready(items_lnf) is True
+    hit1 = _match_right_button(items_lnf, "op_mode_influence")
+    assert hit1 is not None and hit1[0] == "Place lnfluence"
+    hit2 = _match_right_button(items_lnf, "play_mode_ops_influence")
+    assert hit2 is not None and hit2[0] == "Place lnfluence"
+
+    items_ops = [("Conduct Operations", 0.97, [0.879, 0.356])]
+    assert _right_menu_ocr_ready(items_ops) is True
+    hit3 = _match_right_button(items_ops, "op_mode_influence")
+    assert hit3 is not None and hit3[0] == "Conduct Operations"
+
+
+
 def test_classify_us_die_panel_blocks_premature_preview_and_accepts_result_summary():
     """Match 6 regression (T1 AR2 Malaysia, T1 AR3 Egypt, T3 AR1 Iran):
     Result Preview / bare map OCR must NEVER be classified as 'result', so OpenCV die-pip
