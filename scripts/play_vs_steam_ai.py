@@ -6094,7 +6094,16 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         time.sleep(0.8)
                         continue
                     time.sleep(0.55)
-                    _wait_limit = 60 if ("ussr" in top_flat or hud.get("active_side") == "USSR") else 16
+                    # Match 9 T9 AR7 regression: during US's own AR when US triggered a USSR event (e.g. #95
+                    # Latin American Debt Crisis), top bar shows 'AR7: US — Waiting for Opponent to decide...'
+                    # (active_side == 'US', no 'ussr' in top_flat!). Wait generously (120 ticks ~70s) instead of
+                    # timing out after 16 ticks (~9s) right before USSR finishes its event!
+                    _is_opp_wait = (
+                        "ussr" in top_flat
+                        or hud.get("active_side") == "USSR"
+                        or any(k in top_flat for k in ("waitingfor", "opponent", "todecide", "decide"))
+                    )
+                    _wait_limit = 120 if _is_opp_wait else 16
                     if waits >= _wait_limit:
                         print(f"[vs_ai] Timed out waiting for US card prompt (top='{top_txt}'). Stopping.", flush=True)
                         break
