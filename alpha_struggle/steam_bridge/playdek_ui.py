@@ -89,6 +89,7 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
     hud_x1 = _scale_center_x(0.562, w, h)
     hud_boxes = ocr_roi(perceptor, frame, [hud_x0, 0.002, hud_x1, 0.078])
     vp_val: int | None = None
+    vp_label_sign: int | None = None
     turn_val: int | None = None
     ar_val: int | None = None
     active_side: str | None = None
@@ -114,10 +115,16 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                     elif 1 <= v <= 25 and vp_sign != 0:
                         vp_val = vp_sign * min(20, v)
             else:
-                if "ussr" in tflat and vp_sign == 0:
-                    vp_sign = -1
-                elif "us" in tflat and vp_sign == 0:
-                    vp_sign = 1
+                if "ussr" in tflat:
+                    vp_label_sign = -1
+                    if vp_sign == 0:
+                        vp_sign = -1
+                elif "us" in tflat:
+                    vp_label_sign = 1
+                    if vp_sign == 0:
+                        vp_sign = 1
+                elif "even" in tflat:
+                    vp_label_sign = 0
         # Right half (cx >= split_x): Turn digits (top) & AR / Headline label (bottom)
         else:
             if cy < 0.055:
@@ -230,6 +237,11 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                             best_vp = (sc2, vv2)
                 if best_vp is not None:
                     vp_val = vp_sign * min(20, best_vp[1])
+
+    # Reject transient Playdek floating VP-gain popups (e.g. red USSR "+1" sliding over a blue "US"
+    # VP box -> vp_sign=-1 while bottom label still reads "US" vp_label_sign=+1!).
+    if vp_label_sign is not None and vp_sign != 0 and vp_label_sign != 0 and vp_label_sign != vp_sign:
+        vp_val = None
 
     return {
         "vp": vp_val,

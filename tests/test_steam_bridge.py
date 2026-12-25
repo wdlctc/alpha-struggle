@@ -6880,6 +6880,93 @@ def test_execute_cmc_cancel_clicks_use_ability_modal_option_button(monkeypatch):
     assert abs(clicks[1][0] - 0.627) < 0.01 and abs(clicks[1][1] - 0.504) < 0.01
 
 
+def test_sync_live_hud_scalars_blocks_2frame_vp_delta_popup_sign_flip(monkeypatch):
+    """Match 9 T4 AR3 regression: Playdek's floating red '+1 USSR' VP-gain animation sliding over
+    a '+16 US' VP badge transiently read as vp=-1 for 2 frames. _sync_live_hud_scalars MUST require
+    4 agreeing frames for sign-flipping >=6 VP jumps so shadow VP (+16) is never corrupted to -1!"""
+    from scripts import play_vs_steam_ai as pvs
+
+    pvs._PENDING_VP_JUMP = None
+    pvs._PENDING_VP_JUMP_COUNT = 0
+    synced: list[dict] = []
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/sync_scalars"):
+            synced.append(dict(body))
+            return {"changed": body}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    sh = {"decision_player": "US", "waiting_for_die": None, "resolving_card_id": 0, "vp": 16, "defcon": 2, "turn": 4, "phase": "ACTION_ROUND"}
+    hud_popup = {"vp": -1, "defcon": 2, "turn": 4, "ar": 3, "active_side": "US", "is_headline": False}
+    # 3 consecutive glitch frames must STILL be rejected (requires 4!)
+    for _ in range(3):
+        pvs._sync_live_hud_scalars("http://eng", hud_popup, sh)
+    assert synced == []
+    # 4th consecutive frame confirms a genuine sync
+    pvs._sync_live_hud_scalars("http://eng", hud_popup, sh)
+    assert synced == [{"vp": -1}]
+
+
+def test_headline_missile_envy_preinjects_wrapped_ask_not_card(monkeypatch):
+    """Match 9 T5 Headline regression: US Headlined #49 Missile Envy vs USSR #55 Willy Brandt, and
+    the Game Log wrapped USSR's revealed card across two lines:
+      'USSRreveals\"AskNotWhat', 'Your Country...\"*'
+    _sync_ussr_from_gamelog_lines MUST pre-inject #77 into USSR's shadow hand BEFORE committing #55!"""
+    from scripts import play_vs_steam_ai as pvs
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 5,
+            "ar": 0,
+            "phase": "HEADLINE",
+            "decision_player": "US",
+            "vp": 14,
+            "defcon": 3,
+            "us_hand": [49, 62, 66, 72, 10, 54, 74, 59, 3],
+            "ussr_hand": [55, 1, 2, 4, 5, 7, 8, 9, 11],
+            "preserve_existing": False,
+        }
+    )
+    # US commits Headline #49 Missile Envy first
+    leg_us = bridge.legal_actions()
+    act_49 = next(a for a in leg_us if a.get("target_card_id") == 49)
+    bridge.commit_action(int(act_49["flat_action_id"]))
+
+    ensured: list[int] = []
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            ensured.append(int(body["card_id"]))
+            return bridge.ensure_card_in_hand(body["side"], int(body["card_id"]))
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(int(body["flat_action_id"]))}
+        if url.endswith("/sync_scalars"):
+            return {"changed": {}}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    gl = [
+        "DEFCoNimprovesto3",
+        "USSRHeadlinesWillyBrandt*",
+        "USHeadlinesMissileEnvy",
+        "Event:Missile Envy",
+        'USSRreveals"AskNotWhat',
+        'Your Country..."*',
+        'Event:"AskNotWhatYour',
+        'Country...*',
+    ]
+    assert pvs._sync_ussr_from_gamelog_lines("http://mock", gl, bridge.summary()) is True
+    assert 77 in ensured, f"Expected #77 Ask Not pre-injected into USSR hand, got ensured={ensured}"
+    assert ensured.index(77) < ensured.index(55), f"Expected #77 injected BEFORE #55, got {ensured}"
+
+
+
 def test_strip_lone_gunman_ussr_ops_and_ussr_cmc_cuba_cancel(monkeypatch):
     from scripts import play_ussr_vs_steam_ai as pussr
     from scripts import play_vs_steam_ai as pvs

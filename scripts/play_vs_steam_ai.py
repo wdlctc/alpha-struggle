@@ -498,14 +498,16 @@ def _sync_live_hud_scalars(
     # Only sync non-terminal values (-19..19, DEFCON 2..5) so a misread digit never terminates the engine
     if live_vp is not None and -19 <= int(live_vp) <= 19 and int(live_vp) != cur_vp:
         lvp = int(live_vp)
-        # Filter 2-digit VP OCR single-digit drops (4 frames) AND general >=3 VP single-frame misreads
-        # (e.g. "10" -> "7" -> "10") with 2-frame agreement!
+        # Filter 2-digit VP OCR single-digit drops (4 frames), sign-flipping huge jumps from
+        # Playdek's floating red/blue "+1/+2 VP" gain animation (e.g. +16 -> -1 on USSR Brush War!),
+        # AND general >=3 VP single-frame misreads with multi-frame agreement!
         is_single_digit_drop = (
             abs(cur_vp) >= 10
             and (cur_vp * lvp > 0)
             and (abs(cur_vp) - abs(lvp) == 10 or abs(lvp) == abs(cur_vp) // 10)
         )
-        needed_frames = 4 if is_single_digit_drop else (2 if abs(lvp - cur_vp) >= 3 else 1)
+        is_huge_sign_flip = (cur_vp * lvp < 0) and abs(lvp - cur_vp) >= 6
+        needed_frames = 4 if (is_single_digit_drop or is_huge_sign_flip) else (2 if abs(lvp - cur_vp) >= 3 else 1)
         if needed_frames > 1:
             if _PENDING_VP_JUMP == lvp:
                 _PENDING_VP_JUMP_COUNT += 1
@@ -959,6 +961,37 @@ def _sync_ussr_from_gamelog_lines(
         if cid is None:
             print(f"[vs_ai] Could not identify USSR Headline card from lines={lines}", flush=True)
             return False
+        # Match 9 T5 Headline regression: when US Headlined #49 Missile Envy and the Headline Game Log
+        # reveals the card USSR gave to US (e.g. wrapped 'USSRreveals"AskNotWhat' + 'Your Country..."*' -> #77),
+        # pre-inject that stolen card into USSR's shadow hand BEFORE committing USSR's Headline so ts_engine
+        # resolves the real stolen card event instead of auto-stealing a dummy card and skipping US's prompt!
+        me_stolen_cid: int | None = None
+        if us_hl_id == 49:
+            for idx_r, ln_r in enumerate(lines):
+                ln_rf = re.sub(r"[^a-z]", "", ln_r.lower())
+                if "ussrreveals" in ln_rf or "ussrgives" in ln_rf:
+                    after_r = re.sub(r"(?i).*?(?:ussr\s*reveals|ussr\s*gives)\s*", "", ln_r).strip()
+                    cand_strs = [after_r]
+                    if idx_r + 1 < len(lines):
+                        cand_strs.insert(0, f"{after_r} {lines[idx_r + 1].strip()}".strip())
+                    if idx_r + 2 < len(lines):
+                        cand_strs.insert(0, f"{after_r} {lines[idx_r + 1].strip()} {lines[idx_r + 2].strip()}".strip())
+                    for cs in cand_strs:
+                        if not cs:
+                            continue
+                        m_st = _safe_match_card(cs, min_score=0.70, excluded_ids=excluded | {int(cid), 49})
+                        if m_st is not None:
+                            me_stolen_cid = int(m_st[0])
+                            break
+                    if me_stolen_cid is not None:
+                        break
+            if me_stolen_cid is not None:
+                ens_st = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": me_stolen_cid})
+                if ens_st.get("ok", True):
+                    print(
+                        f"[vs_ai] Pre-injected Headline Missile Envy stolen card #{me_stolen_cid} ({CARDS_BY_ID.get(me_stolen_cid, {}).get('name', '?')}) into USSR shadow hand",
+                        flush=True,
+                    )
         ens = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": cid})
         if not ens.get("ok", True):
             print(f"[vs_ai] Refused USSR Headline #{cid}: {ens}", flush=True)
@@ -966,6 +999,19 @@ def _sync_ussr_from_gamelog_lines(
         rec = _commit_legal(engine_url, lambda a: a.get("target_card_id") == cid, f"Headline #{cid}")
         if rec is None:
             return False
+        if me_stolen_cid is not None:
+            sh_me = _req(f"{engine_url}/summary")
+            if (
+                sh_me.get("phase") == "HEADLINE"
+                and sh_me.get("decision_player") == "USSR"
+                and sh_me.get("decision_type") == "SELECT_CARD"
+                and int(sh_me.get("resolving_card_id") or 0) == 49
+            ):
+                _commit_legal(
+                    engine_url,
+                    lambda a: a.get("target_card_id") == me_stolen_cid,
+                    f"MissileEnvy Give #{me_stolen_cid}",
+                )
         _sync_revealed_ussr_hand_safe()
         # If USSR's Headline immediately asks USSR for countries/branch (e.g. Decolonization, Socialist Governments,
         # Warsaw Pact, COMECON, De-Stalinization), fall through into Step 3/4 so the real Headline placements in
@@ -4951,6 +4997,28 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             if _handle_unexpected_choice_modal(hud_url, perceptor, frame, cur_vp=cur_vp, cur_defcon=cur_d, modal_items=modal_items):
                 waits = 0
                 continue
+            # Catch unhandled optional US discard prompt during USSR/Headline wait (e.g. Missile Envy #49
+            # stealing #77 "Ask Not What Your Country Can Do For You..." -> 'You May Discard a Card from Your Hand'
+            # with bottom-right 'Do Not Discard' button when shadow already moved past Headline!).
+            if any(k in top_flat for k in ("youmaydiscard", "maydiscardacard", "discardacardfromyourhand")):
+                dnd_items = ocr_roi(perceptor, frame, [0.76, 0.65, 0.99, 0.79])
+                dnd_btn = next(
+                    (
+                        (t, cxy)
+                        for t, _, cxy in dnd_items
+                        if any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("donotdiscar", "donot", "done", "cancel", "skip"))
+                    ),
+                    None,
+                )
+                if dnd_btn is not None:
+                    print(
+                        f"[vs_ai] Optional US discard prompt '{top_txt}' during USSR wait -> clicking '{dnd_btn[0]}' {dnd_btn[1]}",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": dnd_btn[1][0], "ny": dnd_btn[1][1], "label": f"Dismiss Optional Discard ({dnd_btn[0]})"})
+                    waits = 0
+                    time.sleep(0.9)
+                    continue
             # Catch any unhandled US question prompt ("Play <Card>?", "Return It", etc.) during USSR/Headline wait
             if "?" in top_txt and waits >= 2:
                 q_items = ocr_roi(perceptor, frame, [0.16, 0.20, 0.99, 0.78])
