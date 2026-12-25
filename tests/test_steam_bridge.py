@@ -5924,6 +5924,169 @@ def test_ussr_missile_envy_headline_syncs_card_49_before_give(monkeypatch):
     assert sh_us_ops["decision_type"] == "SELECT_OP_MODE"
 
 
+def test_inspect_modal_ignores_background_map_labels_for_saharan_states_and_space_scoring(monkeypatch):
+    """Match 4 T4 AR6 Blockade regression: exposed map labels ('Gulf States 3', 'France 3', 'South Africa 1')
+    inside the wide modal OCR ROI must NEVER override the real modal target ('Saharan States' #50) or
+    fabricate a country_id on space_result / scoring_result modals!"""
+    from scripts import play_ussr_vs_steam_ai as pvu
+
+    dummy = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    monkeypatch.setattr(pvu, "count_playdek_die_pips", lambda *_a, **_kw: 2)
+    monkeypatch.setattr(pvu, "count_two_playdek_dice", lambda *_a, **_kw: None)
+
+    # 1. Coup modal for #10 Blockade targeting Saharan States (#50), with exposed background map 'Gulf States 3' above it
+    coup_items = [
+        ("Gulf States 3", 0.99, [0.62, 0.43]),
+        ("RESULT SUMMARY", 0.99, [0.50, 0.25]),
+        ("COUP DEFENSE", 0.99, [0.50, 0.28]),
+        ("Blockade", 0.99, [0.50, 0.31]),
+        ("Target: Saharan States", 0.99, [0.55, 0.39]),
+        ("FAILURE", 0.99, [0.55, 0.50]),
+    ]
+    monkeypatch.setattr(pvu, "ocr_roi", lambda *_a, **_kw: coup_items)
+    kind, _lines, cid, country_id, die1, _die2 = pvu._inspect_modal(None, dummy, turn=4, roller_side="US")
+    assert kind == "coup_result"
+    assert cid == 10
+    assert country_id == 50, f"Expected Saharan States (#50), got #{country_id}"
+    assert die1 == 2
+
+    # 2. Standalone modal country title (no 'Target:' prefix) MUST still skip 'Gulf States 3' (trailing digit!) and match 'Saharan States'
+    coup_items_bare = [
+        ("Gulf States 3", 0.99, [0.62, 0.43]),
+        ("RESULT SUMMARY", 0.99, [0.50, 0.25]),
+        ("COUP DEFENSE", 0.99, [0.50, 0.28]),
+        ("Blockade", 0.99, [0.50, 0.31]),
+        ("Saharan States", 0.99, [0.55, 0.39]),
+    ]
+    monkeypatch.setattr(pvu, "ocr_roi", lambda *_a, **_kw: coup_items_bare)
+    kind2, _, cid2, country_id2, _, _ = pvu._inspect_modal(None, dummy, turn=4, roller_side="US")
+    assert kind2 == "coup_result" and cid2 == 10 and country_id2 == 50
+
+    # 3. Space Race & Scoring modals MUST return country_id=None even with exposed map labels ('France 3', 'South Africa 1')
+    space_items = [
+        ("France 3", 0.99, [0.39, 0.23]),
+        ("SPACE RACE", 0.99, [0.50, 0.26]),
+        ("RESULT SUMMARY", 0.99, [0.50, 0.29]),
+        ("Decolonization", 0.99, [0.50, 0.33]),
+        ("FAILURE", 0.99, [0.50, 0.45]),
+    ]
+    monkeypatch.setattr(pvu, "ocr_roi", lambda *_a, **_kw: space_items)
+    k_sp, _, cid_sp, country_sp, _, _ = pvu._inspect_modal(None, dummy, turn=2, roller_side="US")
+    assert k_sp == "space_result" and cid_sp == 30 and country_sp is None
+
+    scoring_items = [
+        ("South Africa 1", 0.99, [0.49, 0.72]),
+        ("SCORING REGION", 0.99, [0.50, 0.24]),
+        ("SOUTH AMERICA SCORING", 0.99, [0.50, 0.28]),
+        ("TOTAL POINTS", 0.99, [0.50, 0.34]),
+    ]
+    monkeypatch.setattr(pvu, "ocr_roi", lambda *_a, **_kw: scoring_items)
+    k_sc, _, cid_sc, country_sc, _, _ = pvu._inspect_modal(None, dummy, turn=4, roller_side="US")
+    assert k_sc == "scoring_result" and cid_sc == 81 and country_sc is None
+
+
+def test_us_missile_envy_headline_pre_injects_stolen_card_and_post_event_board_aligns(monkeypatch):
+    """Match 4 US-side alignment regressions:
+    1. When US headlined #49 Missile Envy and floating dock reveals #56 Muslim Revolution,
+       _align_shadow_to_us_event MUST pre-inject #56 into USSR's shadow hand BEFORE committing USSR's Headline #47!
+    2. After USSR's event substeps (e.g. Suez Crisis #28), _align_shadow_to_us_event MUST sync the live board
+       BEFORE handing back to US post-event Ops!"""
+    from scripts import play_vs_steam_ai as pvs
+
+    dummy = np.zeros((1280, 2048, 3), dtype=np.uint8)
+
+    # --- Part 1: Missile Envy stolen card pre-injection ---
+    calls_1: list[tuple[str, dict | None]] = []
+    sh_state = {
+        "phase": "HEADLINE",
+        "decision_player": "USSR",
+        "decision_type": "SELECT_CARD",
+        "turn": 5,
+        "ar": 0,
+        "us_hand": [{"id": 19}],
+        "countries": {str(i): [1, 0] for i in range(10)},
+        "history": [{"side": "US", "action_name": "SelectCard #49 (Missile Envy)"}],
+    }
+
+    def _fake_req_1(url: str, body=None, method="POST"):
+        calls_1.append((url.rsplit("/", 1)[-1], body))
+        if url.endswith("/summary"):
+            return dict(sh_state)
+        if url.endswith("/ensure_card_in_hand"):
+            return {"ok": True}
+        return {"ok": True}
+
+    def _fake_commit_1(_u, _pred, lbl):
+        calls_1.append(("commit_legal", {"label": lbl}))
+        sh_state["decision_player"] = "US"
+        sh_state["decision_type"] = "SELECT_OP_MODE"
+        return {"action_name": lbl}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req_1)
+    monkeypatch.setattr(pvs, "_commit_legal", _fake_commit_1)
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: True)
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda _f: False)
+    monkeypatch.setattr(pvs, "_has_colored_continue_btn", lambda _f: False)
+    monkeypatch.setattr(pvs, "read_floating_event_card", lambda _p, _f: (56, "Muslim Revolution", 0.99))
+
+    ok1 = pvs._align_shadow_to_us_event(
+        "http://hud", "http://eng", None, dummy, {}, {"turn": 5, "ar": 0}, dict(sh_state), ev_cid_hint=47
+    )
+    assert ok1 is True
+    idx_56 = next(i for i, (ep, b) in enumerate(calls_1) if ep == "ensure_card_in_hand" and (b or {}).get("card_id") == 56)
+    idx_hl47 = next(i for i, (ep, b) in enumerate(calls_1) if ep == "commit_legal" and "#47" in str((b or {}).get("label")))
+    assert idx_56 < idx_hl47, "Stolen card #56 must be injected into USSR hand BEFORE committing USSR Headline #47!"
+
+    # --- Part 2: Post-USSR-Event (Suez Crisis #28) board alignment before US post-event Ops ---
+    calls_2: list[tuple[str, dict | None]] = []
+    sh_suez = {
+        "phase": "ACTION_ROUND",
+        "decision_player": "USSR",
+        "decision_type": "POINT_NODE",
+        "turn": 2,
+        "ar": 4,
+        "defcon": 2,
+        "us_hand": [{"id": 15}],
+        "countries": {str(i): [2, 0] for i in range(10)},
+        "history": [{"side": "US", "action_name": "SelectCard #28 (Suez Crisis)"}],
+    }
+    live_after_suez = {i: (2, 0) for i in range(10)}
+    live_after_suez[1] = (0, 0)  # USSR removed UK x2 (not Israel!)
+
+    def _fake_req_2(url: str, body=None, method="POST"):
+        calls_2.append((url.rsplit("/", 1)[-1], body))
+        if url.endswith("/summary"):
+            return dict(sh_suez)
+        return {"ok": True}
+
+    def _fake_finish(_u):
+        sh_suez["decision_player"] = "US"
+        sh_suez["decision_type"] = "SELECT_OP_MODE"
+        sh_suez["pending_op_card_id"] = 28
+        sh_suez["countries"]["1"] = [1, 0]  # simulated wrong model guess (1 UK instead of 2 UK)
+
+    monkeypatch.setattr(pvs, "_req", _fake_req_2)
+    monkeypatch.setattr(pvs, "_finish_current_ussr_card_substeps", _fake_finish)
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: False)
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda _f: False)
+    monkeypatch.setattr(pvs, "_has_colored_continue_btn", lambda _f: True)  # skip step 1 so we isolate step 3 post-event sync!
+    monkeypatch.setattr(pvs, "detect_defcon_from_top_bar", lambda _f: 2)
+    monkeypatch.setattr(pvs, "read_board_countries_from_frame", lambda *_a, **_kw: dict(live_after_suez))
+    monkeypatch.setattr(
+        pvs,
+        "read_china_card_and_hand_counts",
+        lambda *_a, **_kw: {"china_card_holder": "USSR", "china_card_playable": True},
+    )
+
+    ok2 = pvs._align_shadow_to_us_event(
+        "http://hud", "http://eng", None, dummy, {}, {"turn": 2, "ar": 4, "active_side": "US"}, dict(sh_suez)
+    )
+    assert ok2 is True
+    sync_calls = [b for ep, b in calls_2 if ep == "sync_board_countries"]
+    assert len(sync_calls) == 1
+    assert sync_calls[0]["countries"]["1"] == [0, 0]
+
+
 
 
 

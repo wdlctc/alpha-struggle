@@ -2283,6 +2283,23 @@ def _align_shadow_to_us_event(
                             break
                     if ussr_hl_cid is not None:
                         break
+            # Special case: when US headlined #49 Missile Envy and Playdek's floating dock already reveals
+            # the card USSR gave to US (e.g. #56 Muslim Revolution), ensure that stolen card is in USSR's
+            # shadow hand BEFORE committing USSR's Headline so ts_engine cannot auto-steal a wrong dummy card!
+            if us_hl_id == 49:
+                try:
+                    fc_pre_me = read_floating_event_card(perceptor, frame)
+                    if fc_pre_me is not None:
+                        pre_stolen_cid = int(fc_pre_me[0])
+                        if pre_stolen_cid not in us_hand_ids and pre_stolen_cid != ussr_hl_cid and pre_stolen_cid != 49:
+                            ens_pre = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": pre_stolen_cid})
+                            if ens_pre.get("ok", True):
+                                print(
+                                    f"[vs_ai] Pre-injected Missile Envy stolen card #{pre_stolen_cid} ({CARDS_BY_ID.get(pre_stolen_cid, {}).get('name', '?')}) into USSR shadow hand",
+                                    flush=True,
+                                )
+                except Exception:
+                    pass
             if ussr_hl_cid is not None:
                 ens = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": ussr_hl_cid})
                 if ens.get("ok", True):
@@ -2383,6 +2400,37 @@ def _align_shadow_to_us_event(
                         flush=True,
                     )
                     sh_now = _req(f"{engine_url}/summary")
+                except Exception:
+                    pass
+            # Immediately align live board countries after USSR's event substeps (e.g. Suez Crisis #28 removals
+            # or Warsaw Pact #16 placements) BEFORE US chooses its post-event Ops so shadow matches the exact map!
+            if not has_center_card_preview(frame) and not has_modal_confirm_circle(frame):
+                try:
+                    live_board_pe = read_board_countries_from_frame(perceptor, frame, countries)
+                    pop_pe = sum(1 for u, r in live_board_pe.values() if u or r)
+                    sh_c = sh_now.get("countries") or {}
+                    sh_pop = sum(1 for v in sh_c.values() if (v[0] or v[1]))
+                    diff_pe = sum(
+                        1
+                        for cid_i in set(int(k) for k in sh_c.keys()) | set(live_board_pe.keys())
+                        if tuple(sh_c.get(str(cid_i), (0, 0))) != tuple(live_board_pe.get(cid_i, (0, 0)))
+                    )
+                    if pop_pe >= 8 and (sh_pop == 0 or diff_pe <= max(14, int(sh_pop * 0.45))):
+                        if diff_pe > 0:
+                            cc_pe = read_china_card_and_hand_counts(perceptor, frame)
+                            _req(
+                                f"{engine_url}/sync_board_countries",
+                                {
+                                    "countries": {str(cid): [u, r] for cid, (u, r) in live_board_pe.items()},
+                                    "china_card_holder": cc_pe["china_card_holder"],
+                                    "china_card_playable": cc_pe["china_card_playable"],
+                                },
+                            )
+                            print(
+                                f"[vs_ai] Post-event board alignment before US {sh_now['decision_type']}: updated {diff_pe} countries (pop={pop_pe})",
+                                flush=True,
+                            )
+                            sh_now = _req(f"{engine_url}/summary")
                 except Exception:
                     pass
             print(

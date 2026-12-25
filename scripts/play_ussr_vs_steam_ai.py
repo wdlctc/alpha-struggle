@@ -173,21 +173,41 @@ def _inspect_modal(
                     c_hit3 = _match_card_id(" ".join(lines[idx : idx + 3]), excluded_ids=excl, min_score=0.80)
                     if c_hit3 is not None:
                         cid = c_hit3
-        if country_id is None:
-            m_t = re.search(r"(?:target|coup|realignment|war|in)\s*[:\s]*([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)", ln, re.IGNORECASE)
+    if kind in ("coup_result", "realign_result", "war_result"):
+        # Pass 1: prioritize explicit modal target phrases (e.g. 'COUP ATTEMPT IN SAHARAN STATES', 'Target: Panama')
+        # so exposed background map labels (like 'Gulf States 3') NEVER shadow the real modal target!
+        for ln in lines:
+            m_t = re.search(
+                r"(?:target|coup\s+attempt\s+in|coup\s+in|realignment\s+in|war\s+in|invades?|in)\s*[:\s]+([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)",
+                ln,
+                re.IGNORECASE,
+            )
             if m_t:
                 cm = match_country_name(m_t.group(1))
                 if cm is not None:
                     country_id = cm
-            if country_id is None and 3 <= len(ln.strip()) <= 26:
-                clean_ln = re.sub(r"\s*\d+\s*$", "", ln.strip())
-                if clean_ln and not any(
-                    k in clean_ln.lower()
+                    break
+        # Pass 2: standalone country title inside the modal dialog box, strictly rejecting map labels
+        # that carry a trailing stability digit (e.g. 'Gulf States 3', 'France 3', 'South Africa 1')!
+        if country_id is None:
+            for ln, _sc_it, cxy_it in items:
+                s_ln = ln.strip()
+                cx_it, cy_it = float(cxy_it[0]), float(cxy_it[1])
+                if not (0.24 <= cx_it <= 0.90 and 0.18 <= cy_it <= 0.62):
+                    continue
+                if not (3 <= len(s_ln) <= 26):
+                    continue
+                if re.search(r"\s+[1-5]$", s_ln):
+                    continue
+                if any(
+                    k in s_ln.lower()
                     for k in ("summary", "result", "target", "coup", "operations", "military", "victory", "influence", "failure", "success", "roll")
                 ):
-                    cm2 = match_country_name(clean_ln)
-                    if cm2 is not None:
-                        country_id = cm2
+                    continue
+                cm2 = match_country_name(s_ln)
+                if cm2 is not None:
+                    country_id = cm2
+                    break
     die1: int | None = None
     die2: int | None = None
     if kind in ("realign_result", "olympic_result", "summit_result"):
