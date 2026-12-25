@@ -157,6 +157,29 @@ _COUNTRY_ALIASES.update(
         "spainportugal": 9,
         "laos cambodia": 35,
         "laoscambodia": 35,
+        "saharan": 50,
+        "saharanstates": 50,
+        "w african states": 49,
+        "wafricanstates": 49,
+    }
+)
+
+_AMBIGUOUS_COUNTRY_FRAGMENTS: frozenset[str] = frozenset(
+    {
+        "states",
+        "state",
+        "african",
+        "africanstates",
+        "republic",
+        "korea",
+        "germany",
+        "america",
+        "africa",
+        "south",
+        "north",
+        "west",
+        "east",
+        "central",
     }
 )
 
@@ -165,7 +188,7 @@ def match_country_name(raw_text: str) -> int | None:
     s = re.sub(r"[^a-z0-9\s]", " ", raw_text.lower())
     s = re.sub(r"\s+", " ", s).strip()
     sflat = s.replace(" ", "")
-    if not sflat:
+    if not sflat or sflat in _AMBIGUOUS_COUNTRY_FRAGMENTS:
         return None
     if s in _COUNTRY_ALIASES:
         return _COUNTRY_ALIASES[s]

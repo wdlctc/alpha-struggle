@@ -6087,6 +6087,40 @@ def test_us_missile_envy_headline_pre_injects_stolen_card_and_post_event_board_a
     assert sync_calls[0]["countries"]["1"] == [0, 0]
 
 
+def test_match_country_name_rejects_ambiguous_states_and_matches_saharan_states(monkeypatch):
+    """Regression for Match 4 T4 AR6: wrapped 'Saharan' + 'States' on Blockade Coup modal must NEVER
+    fuzzy-match bare 'States' -> #27 Gulf States; instead match #50 Saharan States!"""
+    from scripts.play_vs_steam_ai import match_country_name
+    from scripts import play_ussr_vs_steam_ai as pvu
+
+    assert match_country_name("States") is None
+    assert match_country_name("African States") is None
+    assert match_country_name("Saharan") == 50
+    assert match_country_name("Saharan States") == 50
+    assert match_country_name("Gulf States") == 27
+
+    dummy_frame = np.zeros((900, 1600, 3), dtype=np.uint8)
+    monkeypatch.setattr(
+        pvu,
+        "ocr_roi",
+        lambda _p, _f, _roi: [
+            ("MILITARY COUP", 0.99, [0.50, 0.20]),
+            ("Target Summary:", 0.99, [0.35, 0.26]),
+            ("Blockade*", 0.99, [0.35, 0.30]),
+            ("Saharan", 0.99, [0.50, 0.40]),
+            ("States", 0.99, [0.50, 0.44]),
+            ("Result Summary:", 0.99, [0.65, 0.26]),
+            ("NO CHANGE", 0.99, [0.65, 0.60]),
+        ],
+    )
+    monkeypatch.setattr(pvu, "count_playdek_die_pips", lambda _f, **_kw: 2)
+    kind, _lines, cid, country_id, die1, _die2 = pvu._inspect_modal(object(), dummy_frame, turn=4, roller_side="US")
+    assert kind == "coup_result"
+    assert cid == 10
+    assert country_id == 50
+    assert die1 == 2
+
+
 
 
 

@@ -190,7 +190,20 @@ def _inspect_modal(
         # Pass 2: standalone country title inside the modal dialog box, strictly rejecting map labels
         # that carry a trailing stability digit (e.g. 'Gulf States 3', 'France 3', 'South Africa 1')!
         if country_id is None:
-            for ln, _sc_it, cxy_it in items:
+            _modal_noise = (
+                "summary",
+                "result",
+                "target",
+                "coup",
+                "operations",
+                "military",
+                "victory",
+                "influence",
+                "failure",
+                "success",
+                "roll",
+            )
+            for idx_it, (ln, _sc_it, cxy_it) in enumerate(items):
                 s_ln = ln.strip()
                 cx_it, cy_it = float(cxy_it[0]), float(cxy_it[1])
                 if not (0.24 <= cx_it <= 0.90 and 0.18 <= cy_it <= 0.62):
@@ -199,11 +212,23 @@ def _inspect_modal(
                     continue
                 if re.search(r"\s+[1-5]$", s_ln):
                     continue
-                if any(
-                    k in s_ln.lower()
-                    for k in ("summary", "result", "target", "coup", "operations", "military", "victory", "influence", "failure", "success", "roll")
-                ):
+                if any(k in s_ln.lower() for k in _modal_noise):
                     continue
+                # Try adjacent 2-line join first for wrapped names ('Saharan' + 'States', 'West African' + 'States')
+                if idx_it + 1 < len(items):
+                    s_next = items[idx_it + 1][0].strip()
+                    nx_it, ny_it = float(items[idx_it + 1][2][0]), float(items[idx_it + 1][2][1])
+                    if (
+                        0.24 <= nx_it <= 0.90
+                        and 0.18 <= ny_it <= 0.62
+                        and 2 <= len(s_next) <= 22
+                        and not re.search(r"\s+[1-5]$", s_next)
+                        and not any(k in s_next.lower() for k in _modal_noise)
+                    ):
+                        cm_pair = match_country_name(f"{s_ln} {s_next}")
+                        if cm_pair is not None:
+                            country_id = cm_pair
+                            break
                 cm2 = match_country_name(s_ln)
                 if cm2 is not None:
                     country_id = cm2
