@@ -1097,6 +1097,63 @@ def _sync_us_from_gamelog_lines(
     return True
 
 
+def _resolve_south_african_unrest_dialog(
+    hud_url: str,
+    engine_url: str,
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+    prop: dict[str, Any],
+) -> str:
+    """Handle Playdek's 2-button `SOUTH AFRICAN UNREST / Choose Effect` modal on Stage 0 (`rcid=53, stage=0`).
+
+    In `ts_engine`, Stage 0 ALWAYS has only 1 legal action (`PointNode #63 South Africa`), while Stage 1
+    chooses between `#63 South Africa` ('Gain 2 Influence in South Africa') and `#59 Angola / #62 Botswana`
+    ('Add Influence Adjacent to South Africa' = +1 SA + 2 adjacent).
+
+    Returns:
+      - `'wait'` if Playdek hasn't opened the Choose Effect modal yet (e.g. preceding US Headline animating)
+      - `'clicked_plus2'` if we clicked 'Gain 2 Influence in South Africa' and committed both Stage 0 & Stage 1
+      - `'clicked_adjacent'` if we clicked 'Add Influence Adjacent to South Africa' and committed Stage 0 only
+    """
+    sa_items = ocr_roi(perceptor, frame, [0.22, 0.16, 0.78, 0.68])
+    sa_flat = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in sa_items))
+    sa_dialog_open = ("southafricanunrest" in sa_flat or "chooseeffect" in sa_flat) and (
+        "options" in sa_flat or "adjacent" in sa_flat or "gain" in sa_flat
+    )
+    if not sa_dialog_open:
+        return "wait"
+    sa_btns = [
+        (t, cxy)
+        for t, _, cxy in sa_items
+        if float(cxy[0]) >= 0.50 and 0.34 <= float(cxy[1]) <= 0.62 and "options" not in t.lower()
+    ]
+    if not sa_btns:
+        return "wait"
+    sa_btns.sort(key=lambda it: float(it[1][1]))
+    # Commit mandatory Stage 0 (#63 South Africa) in shadow first, then query Stage 1 to see which Playdek option
+    # AlphaStruggle actually wants (+2 South Africa vs +1 South Africa + 2 Adjacent)!
+    _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+    prop_s1 = _req(f"{engine_url}/propose_action")["proposal"]
+    want_sa_2 = int(prop_s1.get("target_country_id") or 0) == 63
+    pick_sa = (
+        next((b for b in sa_btns if "gain2" in re.sub(r"[^a-z0-9]", "", b[0].lower())), sa_btns[0])
+        if want_sa_2
+        else next((b for b in sa_btns if "adjacent" in b[0].lower()), sa_btns[-1])
+    )
+    print(
+        f"[vs_ai_ussr] South African Unrest (#53) Choose Effect (stage1_target=#{prop_s1.get('target_country_id')}) -> '{pick_sa[0]}' {pick_sa[1]}",
+        flush=True,
+    )
+    _req(
+        f"{hud_url}/api/click_norm",
+        {"nx": float(pick_sa[1][0]), "ny": float(pick_sa[1][1]), "label": f"SA Unrest {pick_sa[0]}"},
+    )
+    if want_sa_2:
+        _req(f"{engine_url}/commit_action", {"flat_action_id": prop_s1["flat_action_id"]})
+        return "clicked_plus2"
+    return "clicked_adjacent"
+
+
 def _sync_missile_envy_headline_before_give(
     engine_url: str,
     shadow: dict[str, Any],
@@ -2939,54 +2996,31 @@ def run_ussr_vs_steam_ai(
                 waits += 1
                 time.sleep(0.55)
                 continue
-            # Handle Playdek 2-button `Choose Effect / OPTIONS` dialogs for cards that `ts_engine` models directly
-            # as `POINT_NODE` clicks (most notably South African Unrest #53: "Gain 2 Influence in South Africa"
-            # vs "Add Influence Adjacent to South Africa") BEFORE trying to click map coordinates underneath!
-            if int(shadow.get("resolving_card_id") or 0) == 53 and not has_modal_confirm_circle(frame):
-                sa_items = ocr_roi(perceptor, frame, [0.22, 0.16, 0.78, 0.68])
-                sa_flat = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in sa_items))
-                if "southafricanunrest" in sa_flat and "options" in sa_flat:
-                    want_sa_2 = int(prop["target_country_id"]) == 63
-                    sa_btns = [
-                        (t, cxy)
-                        for t, _, cxy in sa_items
-                        if float(cxy[0]) >= 0.50 and 0.34 <= float(cxy[1]) <= 0.62 and "options" not in t.lower()
-                    ]
-                    if sa_btns:
-                        sa_btns.sort(key=lambda it: float(it[1][1]))
-                        pick_sa = (
-                            next((b for b in sa_btns if "gain2" in re.sub(r"[^a-z0-9]", "", b[0].lower())), sa_btns[0])
-                            if want_sa_2
-                            else next((b for b in sa_btns if "adjacent" in b[0].lower()), sa_btns[-1])
-                        )
-                        print(
-                            f"[vs_ai_ussr] South African Unrest (#53) Choose Effect -> '{pick_sa[0]}' {pick_sa[1]}",
-                            flush=True,
-                        )
-                        _req(
-                            f"{hud_url}/api/click_norm",
-                            {"nx": float(pick_sa[1][0]), "ny": float(pick_sa[1][1]), "label": f"SA Unrest {pick_sa[0]}"},
-                        )
-                        if want_sa_2:
-                            # Playdek's "Gain 2 Influence in South Africa" button applies BOTH +1 clicks at once!
-                            for _ in range(2):
-                                sh_sa = _req(f"{engine_url}/summary")
-                                if sh_sa.get("decision_player") != "USSR" or sh_sa.get("decision_type") != "POINT_NODE":
-                                    break
-                                if _commit_legal(
-                                    engine_url,
-                                    lambda a: a.get("target_country_id") == 63,
-                                    "SA Unrest +2 South Africa",
-                                ) is None:
-                                    break
-                            steps += 1
-                            waits = 0
-                            time.sleep(0.9)
-                            continue
-                        time.sleep(0.8)
-                        f_sa = _capture_raw(hud_url)
-                        if f_sa is not None:
-                            frame = f_sa
+            # Handle Playdek 2-button `Choose Effect / OPTIONS` dialog for #53 South African Unrest BEFORE
+            # clicking map coordinates! Never click the map on Stage 0 — wait until Playdek finishes animating
+            # any preceding US Headline (e.g. #80 One Small Step) and displays the Choose Effect modal!
+            if int(shadow.get("resolving_card_id") or 0) == 53 and int(shadow.get("event_stage") or 0) == 0:
+                sa_res = _resolve_south_african_unrest_dialog(hud_url, engine_url, perceptor, frame, prop)
+                if sa_res == "wait":
+                    if waits < 40:
+                        if waits < 3 or waits % 10 == 0:
+                            print(
+                                f"[vs_ai_ussr] Waiting for South African Unrest (#53) Choose Effect dialog (waits={waits}, top={top_txt[:45]!r})...",
+                                flush=True,
+                            )
+                        waits += 1
+                        time.sleep(0.5)
+                        continue
+                elif sa_res == "clicked_plus2":
+                    steps += 2
+                    waits = 0
+                    time.sleep(0.9)
+                    continue
+                elif sa_res == "clicked_adjacent":
+                    steps += 1
+                    waits = 0
+                    time.sleep(0.85)
+                    continue
 
             # DEFCON-1 suicide guard
             if "selectcoup" in top_flat and COUNTRIES_BY_ID.get(int(prop["target_country_id"]), {}).get("battleground"):

@@ -6369,6 +6369,81 @@ def test_ussr_sync_us_un_intervention_pre_injects_paired_card_and_ignores_ussr_l
     assert sh["countries"].get("36") == [5, 4], f"Expected Thailand=[5, 4] after 4-Op UN Intervention + #50, got {sh['countries'].get('36')}"
 
 
+def test_ussr_south_african_unrest_waits_for_dialog_and_selects_stage1_branch(monkeypatch):
+    """Regression for Match 6 T4 Headline #53 South African Unrest hang:
+    1. While preceding US Headline (#80 One Small Step) is still animating and the Choose Effect modal
+       hasn't appeared yet, Stage 0 MUST return 'wait' (never click map countries into empty air!).
+    2. Once the modal appears, Stage 0 (#63 South Africa) is committed in shadow and Stage 1's proposal
+       decides whether to click 'Add Influence Adjacent to South Africa' (#59/#62) or 'Gain 2 Influence
+       in South Africa' (#63)!"""
+    from scripts import play_ussr_vs_steam_ai as pvu
+
+    dummy = np.zeros((900, 1600, 3), dtype=np.uint8)
+    sa_modal_items = [
+        ("SSOUTH", 0.89, [0.334, 0.186]),
+        ("AFRICAN", 0.96, [0.489, 0.186]),
+        ("UNRESTS", 0.89, [0.655, 0.186]),
+        ("ChooseEffect:", 0.98, [0.501, 0.239]),
+        ("OPTIONS", 0.99, [0.615, 0.287]),
+        ("Gain2 InfluenceinSouth", 0.96, [0.615, 0.402]),
+        ("Add Influence Adjacent", 0.96, [0.616, 0.533]),
+    ]
+
+    def _run_case(stage1_target_cid: int, modal_open: bool):
+        bridge = _make_test_bridge()
+        bridge.import_board_state(
+            {
+                "turn": 4,
+                "ar": 0,
+                "phase": "HEADLINE",
+                "decision_player": "US",
+                "vp": -10,
+                "defcon": 3,
+                "countries": {"63": [3, 0], "59": [0, 1], "62": [0, 0]},
+                "us_hand": [80, 1, 2],
+                "ussr_hand": [53, 4, 8],
+                "preserve_existing": False,
+            }
+        )
+        bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_card_id") == 80)["flat_action_id"])
+        bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_card_id") == 53)["flat_action_id"])
+        prop0 = next(a for a in bridge.legal_actions() if a.get("target_country_id") == 63)
+        clicks: list[tuple[float, float, str]] = []
+
+        def _fake_req(url: str, body=None, method="POST"):
+            if url.endswith("/api/click_norm"):
+                clicks.append((body["nx"], body["ny"], body["label"]))
+                return {"ok": True}
+            if url.endswith("/commit_action"):
+                return {"record": bridge.commit_action(int(body["flat_action_id"]))}
+            if url.endswith("/propose_action"):
+                act = next(a for a in bridge.legal_actions() if a.get("target_country_id") == stage1_target_cid)
+                return {"proposal": act}
+            return {"ok": True}
+
+        monkeypatch.setattr(pvu, "_req", _fake_req)
+        monkeypatch.setattr(pvu, "ocr_roi", lambda *_a, **_kw: sa_modal_items if modal_open else [("Headline", 0.99, [0.5, 0.08])])
+        res = pvu._resolve_south_african_unrest_dialog("http://hud", "http://eng", object(), dummy, prop0)
+        return res, clicks, bridge.summary()
+
+    # Case 1: Dialog not open yet -> wait cleanly without committing Stage 0 or clicking!
+    res_w, clicks_w, sh_w = _run_case(stage1_target_cid=59, modal_open=False)
+    assert res_w == "wait" and clicks_w == []
+    assert int(sh_w["resolving_card_id"]) == 53 and int(sh_w["event_stage"]) == 0
+
+    # Case 2: Modal open + model wants Angola (#59) -> click 'Add Influence Adjacent', leave shadow on stage 1!
+    res_adj, clicks_adj, sh_adj = _run_case(stage1_target_cid=59, modal_open=True)
+    assert res_adj == "clicked_adjacent"
+    assert len(clicks_adj) == 1 and "Adjacent" in clicks_adj[0][2]
+    assert int(sh_adj["resolving_card_id"]) == 53 and int(sh_adj["event_stage"]) == 1
+
+    # Case 3: Modal open + model wants +2 South Africa (#63) -> click 'Gain 2 Influence', finish #53 -> AR1!
+    res_p2, clicks_p2, sh_p2 = _run_case(stage1_target_cid=63, modal_open=True)
+    assert res_p2 == "clicked_plus2"
+    assert len(clicks_p2) == 1 and "Gain2" in clicks_p2[0][2]
+    assert sh_p2["phase"] == "ACTION_ROUND" and int(sh_p2["ar"]) == 1
+
+
 
 
 
