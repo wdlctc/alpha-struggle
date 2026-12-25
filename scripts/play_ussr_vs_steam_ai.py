@@ -506,9 +506,12 @@ def _read_latest_us_gamelog(
             if p2_lines and p2_lines != p1_lines:
                 pages.append(p2_lines)
 
-        # Close popup cleanly
+        # Close popup cleanly: ALWAYS click the opened popup's header directly (even if scrolled dense white text
+        # makes `find_open_gamelog_popup_spans(f_pop2)` miss it!), then verify all popups are closed!
         close_x = _safe_gamelog_header_click_x(x0, x1, mid_x)
-        _ensure_gamelog_popups_closed(hud_url, f_pop2 if f_pop2 is not None else f_pop, reason="after_us_gamelog_read")
+        _req(f"{hud_url}/api/click_norm", {"nx": close_x, "ny": top_y, "label": "Close US Game Log Popup"})
+        time.sleep(0.35)
+        _ensure_gamelog_popups_closed(hud_url, None, reason="after_us_gamelog_read")
         merged = _merge_scrolled_gamelog_pages(pages) if len(pages) > 1 else (pages[0] if pages else [])
         if merged:
             # Playdek creates an in-progress body-less US AR tab (e.g. ['SocialistGovernments'] or ['KoreanWar*'])
@@ -762,6 +765,15 @@ def _sync_us_from_gamelog_lines(
     ):
         _finish_current_us_card_substeps(engine_url)
         summary = _req(f"{engine_url}/summary")
+    if summary.get("decision_player") == "US" and summary.get("decision_type") == "SELECT_CARD":
+        if int(summary.get("resolving_card_id") or 0) == 10 and "usdiscards" not in flat:
+            # Blockade (#10) where US declined to discard a 3+ Op card (West Germany wiped) -> commit PASS!
+            _commit_legal(
+                engine_url,
+                lambda a: a.get("ui_intent") == "confirm_done",
+                "US Blockade Decline Discard (PASS)",
+            )
+            summary = _req(f"{engine_url}/summary")
     if summary.get("decision_player") == "US" and summary.get("decision_type") == "SELECT_CARD":
         if cid is not None:
             if int(cid) == 6:
@@ -2695,6 +2707,17 @@ def run_ussr_vs_steam_ai(
                     if has_center_card_preview(frame) and waits < 6:
                         print("[vs_ai_ussr] Zoomed card preview covering USSR hand tray -> closing (0.500, 0.450)", flush=True)
                         _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Hand Scan"})
+                        waits += 1
+                        time.sleep(0.5)
+                        continue
+                    # NEVER overwrite USSR hand when shadow is forced to play #49 Missile Envy (e.g. an unclosed
+                    # Game Log popup or Steam toast temporarily occluded #49 on the right side of the hand tray)!
+                    if want_cid == 49 and int(shadow.get("legal_count") or 0) == 1:
+                        print(
+                            f"[vs_ai_ussr] Forced #49 (Missile Envy) occluded in hand tray {[c['name'] for c in clean_cards]} -> closing popups & retrying (refusing to break Missile Envy lock)!",
+                            flush=True,
+                        )
+                        _ensure_gamelog_popups_closed(hud_url, None, reason="unblock_missile_envy")
                         waits += 1
                         time.sleep(0.5)
                         continue

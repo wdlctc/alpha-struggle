@@ -6553,6 +6553,96 @@ def test_coup_modal_never_matches_north_korea_as_korean_war_and_realign_gamelog_
     assert committed_rolls == [(5, 6), (2, 1)], f"Expected [(5, 6), (2, 1)], got {committed_rolls}"
 
 
+def test_read_us_gamelog_always_clicks_header_close_and_blockade_no_discard_passes(monkeypatch):
+    """Regressions for Match 8 T1 Headline & T6 Headline -> T6 AR1:
+    1. _read_us_gamelog_for_ar MUST unconditionally click the opened popup header (close_x, top_y)
+       even when dense scrolled white text hides the popup from find_open_gamelog_popup_spans,
+       so it NEVER stays open covering #49 Missile Envy in USSR's hand tray!
+    2. Blockade (#10) Headline with no 'USdiscards' line must commit CONFIRM_DONE / PASS instead
+       of refusing card=#10!"""
+    from scripts import play_ussr_vs_steam_ai as pvu
+
+    dummy = np.zeros((900, 1600, 3), dtype=np.uint8)
+    clicks: list[tuple[float, float, str]] = []
+
+    def _fake_req_gl(url: str, body=None, method="POST"):
+        if url.endswith("/api/click_norm"):
+            clicks.append((body["nx"], body["ny"], body["label"]))
+        return {"ok": True}
+
+    monkeypatch.setattr(pvu, "_req", _fake_req_gl)
+    monkeypatch.setattr(pvu, "_capture_raw", lambda _u: dummy)
+    monkeypatch.setattr(pvu, "_drag_norm", lambda *_a, **_kw: True)
+    monkeypatch.setattr(pvu, "_find_opened_gamelog_popup_xspan", lambda _f, _tx: (0.58, 0.75))
+    monkeypatch.setattr(pvu, "_find_gamelog_popup_top_y", lambda _f, _x0, _x1: 0.712)
+    monkeypatch.setattr(pvu, "_ensure_gamelog_popups_closed", lambda *_a, **_kw: dummy)
+    monkeypatch.setattr(pvu.time, "sleep", lambda _s: None)
+
+    def _fake_ocr(_p, _f, roi):
+        if roi[1] >= 0.90:
+            return [("Turn 6, Headline", 0.99, [0.66, 0.972])]
+        return ["ColonialRearGuards&MissileEnvy", "Event:MissileEnvy", "Event:ColonialRearGuards"]
+
+    monkeypatch.setattr(pvu, "ocr_roi", lambda p, f, roi: [(t, 0.99, [0.66, 0.80]) for t in _fake_ocr(p, f, roi)] if roi[1] < 0.90 else _fake_ocr(p, f, roi))
+    lines_out = pvu._read_latest_us_gamelog("http://hud", object(), dummy, turn=6, ar=0, retries=1)
+    assert lines_out
+    assert any(lbl == "Close US Game Log Popup" for _, _, lbl in clicks), f"Expected unconditional header close click, got {clicks}"
+
+    # Part 2: Blockade (#10) with no discard commits CONFIRM_DONE / PASS
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 1,
+            "ar": 0,
+            "phase": "HEADLINE",
+            "decision_player": "US",
+            "vp": 0,
+            "defcon": 5,
+            "countries": {"7": [4, 0], "18": [0, 1]},
+            "us_hand": [10, 1, 2],  # Only 0-Op cards -> must decline Blockade discard (PASS)
+            "ussr_hand": [19, 4, 8],
+            "preserve_existing": False,
+        }
+    )
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_card_id") == 10)["flat_action_id"])
+    bridge.commit_action(next(a for a in bridge.legal_actions() if a.get("target_card_id") == 19)["flat_action_id"])
+    sh_b = bridge.summary()
+    if sh_b["decision_player"] == "US" and sh_b["decision_type"] == "SELECT_CARD" and int(sh_b["resolving_card_id"]) == 10:
+        def _fake_req_b(url: str, body=None, method="POST"):
+            if url.endswith("/summary"):
+                return bridge.summary()
+            if url.endswith("/legal_actions"):
+                return {"actions": bridge.legal_actions()}
+            if url.endswith("/ensure_card_in_hand"):
+                return bridge.ensure_card_in_hand(body["side"], int(body["card_id"]))
+            if url.endswith("/commit_action"):
+                return {"record": bridge.commit_action(int(body["flat_action_id"]))}
+            if url.endswith("/sync_board_countries"):
+                return bridge.sync_board_countries(body.get("countries", {}))
+            return {"ok": True}
+
+        def _fake_commit_b(_u, pred, _lbl):
+            for a in bridge.legal_actions():
+                if pred(a):
+                    return bridge.commit_action(int(a["flat_action_id"]))
+            return None
+
+        monkeypatch.setattr(pvu, "_req", _fake_req_b)
+        monkeypatch.setattr(pvu, "_commit_legal", _fake_commit_b)
+        gl_blk = [
+            "TrumanDoctrine*&Blockade*",
+            "USSRHeadlinesTrumanDoctrine*",
+            "USHeadlinesBlockade*",
+            "Event:Blockade*",
+            "Event:TrumanDoctrine*",
+            "USSR-1inYugoslavia[0][0]",
+        ]
+        assert pvu._sync_us_from_gamelog_lines("http://mock", gl_blk, bridge.summary()) is True
+        sh_after = bridge.summary()
+        assert sh_after["phase"] == "ACTION_ROUND" and sh_after["decision_player"] == "USSR"
+
+
+
 
 
 def test_classify_us_die_panel_blocks_premature_preview_and_accepts_result_summary():
