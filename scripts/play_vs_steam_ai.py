@@ -2587,14 +2587,46 @@ def _align_shadow_to_us_event(
                 if m and rec.get("side") == "US":
                     us_hl_id = int(m.group(1))
                     break
-            excluded = set(us_hand_ids) | _era_excluded_card_ids(int(shadow.get("turn", 10)))
+            # Allow #49 (Missile Envy) even if it already sits in US's hand (USSR Headlining #49 hands
+            # Missile Envy to US immediately during Headline resolution!).
+            excluded = (set(us_hand_ids) - {49}) | _era_excluded_card_ids(int(shadow.get("turn", 10)))
             if us_hl_id is not None:
                 excluded.add(us_hl_id)
-            ussr_hl_cid = ev_cid_hint if (ev_cid_hint is not None and ev_cid_hint not in excluded) else None
+            live_ar_align = int(hud.get("ar") or 0)
+            ussr_hl_cid = (
+                ev_cid_hint
+                if (ev_cid_hint is not None and ev_cid_hint not in excluded and live_ar_align == 0)
+                else None
+            )
+            # When Steam is ALREADY in AR1+ while shadow is still in HEADLINE (e.g. USSR headlined #49
+            # Missile Envy and then immediately played #108 Our Man in Tehran on AR1), NEVER mistake
+            # the AR1 floating card for USSR's Headline — read the bottom 'Turn N, Headline Phase' tab FIRST!
+            if ussr_hl_cid is None and live_ar_align >= 1:
+                bot_items_hl = ocr_roi(perceptor, frame, [0.05, 0.94, 0.98, 0.998])
+                cur_t_str_hl = str(int(shadow.get("turn", 0)))
+                hl_tab_x_ar = None
+                for t_b, _sc_b, cxy_b in reversed(bot_items_hl):
+                    fl_b = re.sub(r"[^a-z0-9]", "", t_b.lower())
+                    if "headline" in fl_b and (not cur_t_str_hl or f"turn{cur_t_str_hl}" in fl_b):
+                        hl_tab_x_ar = float(cxy_b[0])
+                        break
+                if hl_tab_x_ar is not None:
+                    for t_b, _sc_b, cxy_b in bot_items_hl:
+                        if abs(float(cxy_b[0]) - hl_tab_x_ar) > 0.14:
+                            continue
+                        if "turn" in t_b.lower() and "headline" in t_b.lower():
+                            continue
+                        for part in re.split(r"[&+]", t_b):
+                            m = _safe_match_card(part, min_score=0.72, excluded_ids=excluded)
+                            if m is not None:
+                                ussr_hl_cid = int(m[0])
+                                break
+                        if ussr_hl_cid is not None:
+                            break
             # 1. Prioritize the top-right USSR Headline thumbnail [0.78..0.92, 0.03..0.18] FIRST!
             #    Join wrapped 2/3-line titles (e.g. ["LONE", "GUNMAN*"] -> "LONE GUNMAN*" #62, ["ABM", "TREATY"] -> #57)
             #    and also check the lower-right floating card dock (Space Box 4) before falling back to bottom bar!
-            if ussr_hl_cid is None:
+            if ussr_hl_cid is None and live_ar_align == 0:
                 tr_lines = [t.strip() for t, _, _ in ocr_roi(perceptor, frame, [0.78, 0.03, 0.92, 0.18]) if t.strip()]
                 tr_cands: list[str] = []
                 if len(tr_lines) >= 2:
@@ -2607,7 +2639,7 @@ def _align_shadow_to_us_event(
                     if m is not None:
                         ussr_hl_cid = int(m[0])
                         break
-            if ussr_hl_cid is None and us_hl_id != 49:
+            if ussr_hl_cid is None and live_ar_align == 0 and us_hl_id != 49:
                 fc_hl = read_floating_event_card(perceptor, frame)
                 if fc_hl is not None and int(fc_hl[0]) not in excluded:
                     ussr_hl_cid = int(fc_hl[0])
@@ -2743,7 +2775,13 @@ def _align_shadow_to_us_event(
                 flush=True,
             )
             return True
-        return False
+        if sh_now.get("phase") == "ACTION_ROUND" and sh_now.get("decision_player") == "USSR":
+            # Headline completed (e.g. USSR #49 Missile Envy -> MISSILE_ENVY_MUST_PLAY_US) and Steam is
+            # already in AR1 USSR event (e.g. #108 Our Man in Tehran) -> fall through to Section 3!
+            shadow = sh_now
+            phase = "ACTION_ROUND"
+        else:
+            return False
 
     # 3. ACTION_ROUND: first check if USSR is merely finishing the event half of a US Resolve-Event-First card (e.g. Che / Lone Gunman / De-Stalinization / Warsaw Pact)!
     if phase == "ACTION_ROUND" and shadow.get("decision_player") == "USSR" and shadow.get("decision_type") != "SELECT_CARD":

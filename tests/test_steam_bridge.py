@@ -7193,6 +7193,76 @@ def test_match10_missile_envy_pre_stolen_hint_and_forfeit_game_over(monkeypatch)
     assert committed_hl == [103]
 
 
+def test_match13_ar1_tehran_while_shadow_in_headline_reads_missile_envy_tab_first(monkeypatch):
+    from scripts import play_vs_steam_ai as pvs
+
+    # Match 13 T5 AR1: Steam is ALREADY in AR1 USSR (#108 Our Man in Tehran floating card) while shadow
+    # is still in T5 HEADLINE (US headlined #31 Red Scare/Purge, USSR headlined #49 Missile Envy which
+    # already moved #49 into US's hand!). _align_shadow_to_us_event MUST read 'Turn 5, Headline Phase:
+    # Missile Envy & Red Scare/Purge' (NOT floating #108!) and then fall through to AR1 #108 EVENT_FIRST!
+    committed: list[int] = []
+    ensured: list[int] = []
+    stage = {"n": 0}
+
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: True)
+    monkeypatch.setattr(pvs, "read_floating_event_card", lambda _p, _f: (108, "Our Man in Tehran", 0.99))
+
+    def fake_ocr(_p, _f, roi):
+        if roi[1] >= 0.90:
+            return [
+                ("Turn 5, Headline Phase", 0.98, [0.78, 0.96]),
+                ("Missile Envy & Red Scare/Purge", 0.97, [0.79, 0.98]),
+            ]
+        return []
+
+    monkeypatch.setattr(pvs, "ocr_roi", fake_ocr)
+
+    def fake_req(url, payload=None):
+        if url.endswith("/ensure_card_in_hand"):
+            ensured.append(int(payload["card_id"]))
+            return {"ok": True}
+        if url.endswith("/legal_actions"):
+            if stage["n"] == 0:
+                return {"actions": [{"target_card_id": 49, "flat_action_id": 48, "action_name": "SelectCard #49"}]}
+            if stage["n"] == 1:
+                return {"actions": [{"target_card_id": 108, "flat_action_id": 107, "action_name": "SelectCard #108"}]}
+            return {"actions": [{"semantic_button": "play_mode_event", "flat_action_id": 110, "action_name": "Resolution: EVENT"}]}
+        if url.endswith("/commit_action"):
+            committed.append(int(payload["flat_action_id"]))
+            stage["n"] += 1
+            return {"record": {"action_name": f"aid={payload['flat_action_id']}", "vp": -6, "defcon": 3}}
+        if url.endswith("/summary"):
+            if stage["n"] == 1:
+                return {"turn": 5, "ar": 1, "phase": "ACTION_ROUND", "decision_player": "USSR", "decision_type": "SELECT_CARD", "us_hand": [{"id": 49}]}
+            if stage["n"] == 2:
+                return {"turn": 5, "ar": 1, "phase": "ACTION_ROUND", "decision_player": "USSR", "decision_type": "SELECT_PLAY_MODE", "us_hand": [{"id": 49}]}
+            return {"turn": 5, "ar": 1, "phase": "ACTION_ROUND", "decision_player": "US", "decision_type": "SELECT_CARD", "resolving_card_id": 108, "us_hand": [{"id": 49}]}
+        raise AssertionError(f"unexpected {url}")
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    shadow = {
+        "turn": 5,
+        "ar": 0,
+        "phase": "HEADLINE",
+        "decision_player": "USSR",
+        "decision_type": "SELECT_CARD",
+        "us_hand": [{"id": 49}, {"id": 58}],
+        "history": [{"side": "US", "action_name": "SelectCard #31 (Red Scare/Purge)"}],
+    }
+    ok = pvs._align_shadow_to_us_event(
+        "http://hud",
+        "http://eng",
+        None,
+        np.zeros((100, 100, 3), dtype=np.uint8),
+        {},
+        {"turn": 5, "ar": 1},
+        shadow,
+    )
+    assert ok is True
+    assert ensured == [49, 108]
+    assert committed == [48, 107, 110]
+
+
 def test_match10_headline_artwork_text_prefix_match_reagan_bombs_libya(monkeypatch):
     from scripts import play_ussr_vs_steam_ai as pussr
 
