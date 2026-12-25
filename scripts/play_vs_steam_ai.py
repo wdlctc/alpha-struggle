@@ -5473,6 +5473,18 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
 
         # Execute US action by intent
         if intent == "country" and prop.get("target_country_id") is not None:
+            # NEVER click map countries while Steam explicitly says 'Waiting for Opponent to decide...'
+            # (e.g. Online opponent resolving a higher-Ops Headline like ABM Treaty before Playdek hands
+            # US its Junta 'Place 2 Influence' prompt — clicking early drops the click on Steam!).
+            if ("waitingforopponent" in top_flat or "waitingforplayer" in top_flat) and waits < 90:
+                if waits < 3 or waits % 10 == 0:
+                    print(
+                        f"[vs_ai] Waiting for Steam map prompt before clicking #{prop['target_country_id']} ({top_txt[:45]!r}, waits={waits})...",
+                        flush=True,
+                    )
+                waits += 1
+                time.sleep(0.55)
+                continue
             # HARD DEFCON-1 SUICIDE GUARD: if Steam is on 'Select Coup Country' and live top-bar DEFCON is already 2
             # while shadow still thinks DEFCON >= 3, NEVER click a battleground country! Sync DEFCON=2 and re-query!
             if "selectcoup" in top_flat and COUNTRIES_BY_ID.get(int(prop["target_country_id"]), {}).get("battleground"):
@@ -6297,6 +6309,31 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                                 time.sleep(0.55)
                                 reopened = True
                             break
+                    if not reopened and re.search(r"place\d+influence", top_flat):
+                        # Preceding event map click (e.g. Junta Stage 0 'Place 2 Influence') never registered on Steam
+                        # while shadow already advanced to SELECT_OP_MODE -> replay US's last PointNode country!
+                        replay_cid = None
+                        for rec_pm in reversed(hist[-6:]):
+                            if rec_pm.get("side") == "US":
+                                m_pn = re.search(r"PointNode #(\d+)", str(rec_pm.get("action_name", "")))
+                                if m_pn and str(int(m_pn.group(1))) in countries:
+                                    replay_cid = str(int(m_pn.group(1)))
+                                    break
+                        if replay_cid is not None:
+                            dy_rp = detect_camera_dy(frame)
+                            rx, ry = countries[replay_cid]
+                            ry_adj = max(0.08, min(0.76, float(ry) + float(dy_rp)))
+                            print(
+                                f"[vs_ai] OpMode '{sem}' saw '{top_txt[:40]}' -> re-clicking prior PointNode #{replay_cid} ({rx:.3f},{ry_adj:.3f})",
+                                flush=True,
+                            )
+                            _req(
+                                f"{hud_url}/api/click_norm",
+                                {"nx": float(rx), "ny": ry_adj, "label": f"Replay Missed PointNode #{replay_cid}"},
+                            )
+                            waits = 0
+                            time.sleep(0.75)
+                            continue
                     if not reopened and (
                         any(k in top_flat for k in ("selectuse", "foroperations", "useforevent")) or "select use" in top_txt
                     ):
