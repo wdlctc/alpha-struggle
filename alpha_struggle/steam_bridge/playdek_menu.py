@@ -704,6 +704,10 @@ def accept_online_invite(
     `GAME LIST`), or already `in_game`.
     """
     perc = perceptor or ScreenPerceptor()
+    try:
+        _http_json(f"{hud_url}/api/dry_run", {"dry_run": False})
+    except Exception:
+        pass
     opp_flat = re.sub(r"[^a-z0-9]", "", opponent.lower()) if opponent else ""
     deadline = time.time() + float(wait_timeout_s)
     empty_polls = 0
