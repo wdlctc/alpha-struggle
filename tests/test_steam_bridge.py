@@ -7124,6 +7124,32 @@ def test_match10_flip_clock_turn09_closing_and_optional_ar8_pass(monkeypatch):
     assert committed == [208]
 
 
+def test_match10_headline_artwork_text_prefix_match_reagan_bombs_libya(monkeypatch):
+    from scripts import play_ussr_vs_steam_ai as pussr
+
+    # Exact Match-10 T9 Headline Space-4 top-left dock OCR for #84 Reagan Bombs Libya*, where photo text
+    # ('BENINAAHDELD', '15ARR') below the card title diluted full-string fuzzy matching!
+    dummy = np.zeros((900, 1600, 3), dtype=np.uint8)
+
+    def fake_ocr(_p, _f, roi):
+        if roi[0] < 0.20 and roi[1] < 0.20:
+            return [
+                ("REAGAN", 0.996, [0.141, 0.049]),
+                ("BOMBSLIBYA*", 0.990, [0.141, 0.064]),
+                ("BENINAAHDELD", 0.725, [0.132, 0.079]),
+                ("15ARR", 0.598, [0.123, 0.087]),
+                ("2", 0.947, [0.141, 0.139]),
+            ]
+        if roi[0] >= 0.60 and roi[1] >= 0.60:
+            return [("THE", 0.997, [0.718, 0.707]), ("REFORMER*", 0.996, [0.718, 0.722])]
+        return []
+
+    monkeypatch.setattr(pussr, "ocr_roi", fake_ocr)
+    us_hl, ussr_hl = pussr._detect_revealed_headline_pair(None, dummy, turn=9, known_ussr_cid=87)
+    assert us_hl == 84   # Reagan Bombs Libya*
+    assert ussr_hl == 87  # The Reformer*
+
+
 
 
 

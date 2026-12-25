@@ -367,6 +367,15 @@ def _detect_revealed_headline_pair(
         hit = _match_card_id(txt, excluded_ids=excl, min_score=min_score)
         if hit is not None:
             return hit
+        # Match-10 T9 Headline regression: Playdek card artwork can contain printed photo text
+        # (e.g. `#88 Reagan Bombs Libya*` prints 'BENINA AIRFIELD / 15 APR 86' below the title!),
+        # which dilutes full-join fuzzy matching below `min_score`. Retry top title prefixes!
+        if len(kept) >= 2:
+            for k_pref in (2, 3, 1):
+                if k_pref < len(kept):
+                    hit_p = _match_card_id(" ".join(kept[:k_pref]), excluded_ids=excl, min_score=min_score)
+                    if hit_p is not None:
+                        return hit_p
         flat_txt = re.sub(r"[^a-z]", "", txt.lower())
         if has_scoring_hdr or "oring" in flat_txt or "scori" in flat_txt:
             if "southeast" in flat_txt:
@@ -2598,9 +2607,9 @@ def run_ussr_vs_steam_ai(
             and (hud.get("turn") is None or int(hud["turn"]) == int(shadow["turn"]))
             and ("headline" in top_flat or hud.get("phase") == "HEADLINE" or hud.get("is_headline"))
         ):
-            if has_zoomed_scoring_card_overlay(frame) or has_center_card_preview(frame):
-                print("[vs_ai_ussr] Clearing zoomed card preview during Headline->AR1 transition -> (0.500, 0.450)", flush=True)
-                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Zoomed Card"})
+            if has_zoomed_scoring_card_overlay(frame):
+                print("[vs_ai_ussr] Clearing zoomed scoring card overlay during Headline->AR1 transition -> (0.500, 0.450)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Zoomed Scoring Card"})
                 time.sleep(0.55)
                 continue
             if has_modal_confirm_circle(frame):
@@ -2608,6 +2617,11 @@ def run_ussr_vs_steam_ai(
                 print(f"[vs_ai_ussr] Dismissing remaining Headline modal before AR1 -> ({mx:.3f}, {my:.3f})", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Headline Modal"})
                 time.sleep(0.95)
+                continue
+            if has_center_card_preview(frame):
+                print("[vs_ai_ussr] Clearing zoomed card preview during Headline->AR1 transition -> (0.500, 0.450)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Zoomed Card"})
+                time.sleep(0.55)
                 continue
             # Match-9 T2 Headline regression: if USSR Headlined #104 The Cambridge Five and shadow committed
             # a country from the wrong region (e.g. Europe when US revealed Asia Scoring), Playdek remains on
@@ -2650,15 +2664,15 @@ def run_ussr_vs_steam_ai(
             and int(shadow.get("resolving_card_id") or 0) == 0
             and (hud.get("active_side") == "US" or "waitingforopponent" in top_flat)
         ):
-            # Match-9 T4 AR4 regression: dismiss any zoomed Scoring card preview (e.g. #38 Southeast Asia Scoring*)
-            # BEFORE checking `has_modal_confirm_circle`, otherwise the overlay obscures the modal and causes
-            # `find_modal_confirm_xy` to click inside the Scoring panel (~0.766) instead of the right checkmark!
-            if has_zoomed_scoring_card_overlay(frame) or has_center_card_preview(frame):
+            # Match-9 T4 AR4 & Match-10 T6 AR5 regression: use STRICT `has_zoomed_scoring_card_overlay(frame)`
+            # (0% false positives on uncovered Scoring Summary panels, unlike generic `has_center_card_preview`)
+            # BEFORE `has_modal_confirm_circle(frame)`!
+            if has_zoomed_scoring_card_overlay(frame):
                 print(
-                    "[vs_ai_ussr] Dismissing zoomed card preview over US AR modal -> (0.500, 0.450)",
+                    "[vs_ai_ussr] Dismissing zoomed scoring card overlay over US AR modal -> (0.500, 0.450)",
                     flush=True,
                 )
-                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Zoomed US Modal Card"})
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Zoomed US Scoring Overlay"})
                 waits = 0
                 time.sleep(0.6)
                 continue
@@ -3351,6 +3365,57 @@ def run_ussr_vs_steam_ai(
                             )
             if int(shadow.get("resolving_card_id") or 0) != 104 and cambridge5_allowed_cids:
                 cambridge5_allowed_cids = set()
+
+            # Match-10 T8 AR7 Chernobyl (#94) live banned-region guard: if US chose a different Chernobyl
+            # region than shadow assumed (e.g. US banned South America while shadow defaulted to Europe),
+            # every non-banned region glows bright white while the banned region has 0 glowing countries!
+            if (
+                int(shadow.get("resolving_card_id") or 0) == 0
+                and prop.get("target_country_id") is not None
+                and (
+                    int(shadow.get("pending_op_card_id") or 0) == 94
+                    or any("CHERNOBYL" in str(e).upper() for e in (shadow.get("active_effects") or []))
+                )
+            ):
+                _cdx_ch, _cdy_ch = detect_camera_offset(frame)
+                glow_ch = set(_find_glowing_with_dy(frame, countries, _cdy_ch))
+                if len(glow_ch) >= 5:
+                    glow_regs = {COUNTRIES_BY_ID[c]["region"] for c in glow_ch if c in COUNTRIES_BY_ID}
+                    want_reg = (COUNTRIES_BY_ID.get(int(prop["target_country_id"])) or {}).get("region")
+                    if want_reg and want_reg not in glow_regs:
+                        legal_ch = _req(f"{engine_url}/legal_actions")["actions"]
+                        ch_pick = next(
+                            (
+                                next((la for la in legal_ch if la.get("flat_action_id") == a.get("flat_action_id")), None)
+                                for a in (prop.get("top_actions") or [])
+                                if a.get("target_country_id") is not None
+                                and (COUNTRIES_BY_ID.get(int(a["target_country_id"])) or {}).get("region") in glow_regs
+                                and next((la for la in legal_ch if la.get("flat_action_id") == a.get("flat_action_id")), None) is not None
+                            ),
+                            next(
+                                (
+                                    a
+                                    for a in legal_ch
+                                    if a.get("target_country_id") is not None
+                                    and int(a["target_country_id"]) in glow_ch
+                                ),
+                                next(
+                                    (
+                                        a
+                                        for a in legal_ch
+                                        if a.get("target_country_id") is not None
+                                        and (COUNTRIES_BY_ID.get(int(a["target_country_id"])) or {}).get("region") in glow_regs
+                                    ),
+                                    None,
+                                ),
+                            ),
+                        )
+                        if ch_pick is not None:
+                            print(
+                                f"[vs_ai_ussr] Chernobyl (#94) live region guard: #{prop['target_country_id']} ({want_reg}) is NOT glowing (active={sorted(glow_regs)}) -> using {ch_pick['action_name']}",
+                                flush=True,
+                            )
+                            prop = {**prop, **ch_pick}
 
             cam_dx, cam_dy = detect_camera_offset(frame)
             if abs(cam_dy) >= 0.075:
