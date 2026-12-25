@@ -950,6 +950,67 @@ def _sync_us_from_gamelog_lines(
     return True
 
 
+def _sync_missile_envy_headline_before_give(
+    engine_url: str,
+    shadow: dict[str, Any],
+    pending_ussr_hl_cid: int | None,
+    pending_ussr_hl_turn: int,
+) -> tuple[bool, dict[str, Any]]:
+    """When Playdek prompts USSR 'Select Card to Give' during HEADLINE before US's Revealed
+    Headline has been committed to shadow, US's Headline card is guaranteed to be #49 Missile Envy*.
+    Commit US=#49 + USSR's pending Headline card FIRST so shadow NEVER mis-syncs the given card
+    (e.g. #56 Muslim Revolution) as US's Headline card!
+    """
+    if (
+        shadow.get("phase") != "HEADLINE"
+        or shadow.get("decision_player") != "US"
+        or shadow.get("decision_type") != "SELECT_CARD"
+        or int(shadow.get("resolving_card_id") or 0) != 0
+    ):
+        return False, shadow
+    cur_t = int(shadow.get("turn", 0))
+    use_ussr_hl = pending_ussr_hl_cid if (pending_ussr_hl_cid is not None and pending_ussr_hl_turn == cur_t) else None
+    if use_ussr_hl is None:
+        for rec_h in reversed(shadow.get("history", [])[-4:]):
+            if int(rec_h.get("turn", 0)) == cur_t and rec_h.get("side") == "USSR":
+                m_uh = re.search(r"SelectCard #(\d+)", str(rec_h.get("action_name", "")))
+                if m_uh:
+                    use_ussr_hl = int(m_uh.group(1))
+                    break
+    if use_ussr_hl is None:
+        return False, shadow
+
+    _req(f"{engine_url}/ensure_card_in_hand", {"side": "US", "card_id": 49, "force_from_opp": True})
+    rec_us = _commit_legal(
+        engine_url,
+        lambda a: a.get("ui_intent") == "select_card" and a.get("target_card_id") == 49,
+        "US Revealed Headline #49 (Missile Envy)",
+    )
+    sh_mid = _req(f"{engine_url}/summary")
+    rec_su = None
+    if (
+        sh_mid.get("phase") == "HEADLINE"
+        and sh_mid.get("decision_player") == "USSR"
+        and sh_mid.get("decision_type") == "SELECT_CARD"
+        and int(sh_mid.get("resolving_card_id") or 0) == 0
+    ):
+        _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": int(use_ussr_hl)})
+        rec_su = _commit_legal(
+            engine_url,
+            lambda a, tc=int(use_ussr_hl): a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
+            f"USSR Revealed Headline #{use_ussr_hl}",
+        )
+    sh_after = _req(f"{engine_url}/summary")
+    if rec_us is not None or rec_su is not None:
+        print(
+            f"[vs_ai_ussr] Synced T{cur_t} Revealed Headlines via Missile Envy prompt: US=#49 vs USSR=#{use_ussr_hl} "
+            f"-> next=({sh_after.get('decision_player')} {sh_after.get('decision_type')} rcid={sh_after.get('resolving_card_id')})",
+            flush=True,
+        )
+        return True, sh_after
+    return False, sh_after
+
+
 def _should_reimport_before_ar_pass(
     shadow: dict[str, Any],
     top_flat: str,
@@ -1213,9 +1274,25 @@ def run_ussr_vs_steam_ai(
             waits = 0
             continue
 
-        # 4B. Missile Envy (#49) 'Select Card to Give': ts_engine auto-exchanges USSR's unique highest-Op card
-        #     without a USSR SELECT_CARD step, whereas Playdek STILL requires USSR to manually click that glowing
-        #     card and confirm! Handle the forced single-choice Steam click directly without touching shadow.
+        # 4B. Missile Envy (#49) 'Select Card to Give':
+        #     First, if shadow is still waiting to sync US's Revealed Headline card, commit US=#49 + USSR's
+        #     pending Headline BEFORE touching Steam so Block 7B never mis-syncs the given card as US's Headline!
+        #     If USSR has tied highest-Op cards, shadow enters `USSR SELECT_CARD rcid=49` and Block 8A lets
+        #     AlphaStruggle choose the optimal card. If USSR has a unique highest-Op card, ts_engine auto-exchanges
+        #     it and we click that glowing card on Steam directly.
+        if "selectcardtogive" in top_flat or "cardtogive" in top_flat:
+            me_synced, shadow = _sync_missile_envy_headline_before_give(
+                engine_url, shadow, pending_ussr_hl_cid, pending_ussr_hl_turn
+            )
+            if me_synced:
+                pending_ussr_hl_cid = None
+                if (
+                    shadow.get("decision_player") == "USSR"
+                    and shadow.get("decision_type") == "SELECT_CARD"
+                    and int(shadow.get("resolving_card_id") or 0) == 49
+                ):
+                    waits = 0
+                    continue
         if (
             ("selectcardtogive" in top_flat or "cardtogive" in top_flat)
             and not (
@@ -2649,6 +2726,47 @@ def run_ussr_vs_steam_ai(
                         mx, my = find_modal_confirm_xy(frame)
                         _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Clear Blocking Modal"})
                     waits = 0
+                elif waits >= 8 and re.search(r"place\d+influence", top_flat):
+                    # Preceding event map click (e.g. Junta Stage 0 'Place 2 Influence') never registered on Steam
+                    # while shadow already advanced to SELECT_OP_MODE -> replay USSR's last PointNode country!
+                    hist_pm = shadow.get("history") or []
+                    replay_cid = None
+                    for rec_pm in reversed(hist_pm[-4:]):
+                        if rec_pm.get("side") == "USSR":
+                            m_pn = re.search(r"PointNode #(\d+)", str(rec_pm.get("action_name", "")))
+                            if m_pn and str(int(m_pn.group(1))) in countries:
+                                replay_cid = str(int(m_pn.group(1)))
+                                break
+                    if replay_cid is not None:
+                        rx, ry = countries[replay_cid]
+                        print(
+                            f"[vs_ai_ussr] PlayMode '{sem}' saw '{top_txt[:40]}' (waits={waits}) -> re-clicking prior PointNode #{replay_cid} ({rx:.3f},{ry:.3f})",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": rx, "ny": ry, "label": f"Replay Missed PointNode #{replay_cid}"})
+                        waits = 0
+                        time.sleep(0.8)
+                        continue
+                elif waits >= 12 and shadow.get("phase") == "ACTION_ROUND":
+                    print(
+                        f"[vs_ai_ussr] PlayMode '{sem}' missing right menu for {waits} polls (top={top_txt[:45]!r}) -> re-importing live USSR state!",
+                        flush=True,
+                    )
+                    import_live_steam_state(
+                        hud_url,
+                        engine_url,
+                        allow_turn_regression=False,
+                        full_scan=False,
+                        my_side="USSR",
+                    )
+                    waits = 0
+                    time.sleep(0.6)
+                    continue
+                elif waits % 10 == 0:
+                    print(
+                        f"[vs_ai_ussr] PlayMode '{sem}' still waiting for right menu (waits={waits}, top={top_txt[:45]!r}, phase={shadow.get('phase')}, rcid={shadow.get('resolving_card_id')})",
+                        flush=True,
+                    )
                 time.sleep(0.5)
                 continue
 
@@ -2663,13 +2781,14 @@ def run_ussr_vs_steam_ai(
 
         # 8C. COUNTRY (`POINT_NODE`)
         if intent == "country" and prop.get("target_country_id") is not None:
-            # NEVER click map countries while Steam still says 'Waiting for opponent to decide' (e.g. US AI still
-            # animating its 3 Ops of Socialist Governments before Playdek hands 'Remove 3 Influence' to USSR!).
-            if ("waitingforopponent" in top_flat or "waitingforplayer" in top_flat) and waits < 12:
-                print(
-                    f"[vs_ai_ussr] Waiting for Steam map prompt before clicking #{prop['target_country_id']} ({top_txt[:45]!r})...",
-                    flush=True,
-                )
+            # NEVER click map countries while Steam explicitly says 'Waiting for Opponent to decide...'
+            # (e.g. online opponent resolving 4 Ops from Missile Envy or Socialist Governments takes 15-30s!).
+            if ("waitingforopponent" in top_flat or "waitingforplayer" in top_flat) and waits < 90:
+                if waits < 3 or waits % 10 == 0:
+                    print(
+                        f"[vs_ai_ussr] Waiting for Steam map prompt before clicking #{prop['target_country_id']} ({top_txt[:45]!r}, waits={waits})...",
+                        flush=True,
+                    )
                 waits += 1
                 time.sleep(0.55)
                 continue

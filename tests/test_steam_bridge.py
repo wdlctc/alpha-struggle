@@ -5860,6 +5860,71 @@ def test_ussr_ar_pass_guard_allows_genuine_zero_card_pass_without_looping():
     )
 
 
+def test_ussr_missile_envy_headline_syncs_card_49_before_give(monkeypatch):
+    """Regression for Match 4 T5 Headline timeout: US Headlined #49 Missile Envy* vs USSR #47 Junta
+    while USSR held tied 4-Op cards (#56 Muslim Revolution & #57 ABM Treaty). Block 4B MUST commit
+    US=#49 + USSR=#47 BEFORE clicking Steam so shadow lands on `USSR SELECT_CARD rcid=49` instead of
+    mis-syncing #56 as US's Headline card!"""
+    from scripts import play_ussr_vs_steam_ai as pvu
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 5,
+            "ar": 0,
+            "phase": "HEADLINE",
+            "decision_player": "US",
+            "vp": -9,
+            "defcon": 3,
+            "countries": {"25": [4, 6], "26": [3, 2], "64": [2, 0], "67": [0, 4]},
+            "ussr_hand": [47, 56, 52, 57, 67, 74, 80, 77, 75],
+            "us_hand": [49, 1, 2],
+        }
+    )
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(
+                body["side"], int(body["card_id"]), force_from_opp=bool(body.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(int(body["flat_action_id"]))}
+        return {"ok": True}
+
+    def _fake_commit(engine_url, pred, label):
+        for a in bridge.legal_actions():
+            if pred(a):
+                return bridge.commit_action(int(a["flat_action_id"]))
+        return None
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    monkeypatch.setattr(pvu, "_commit_legal", _fake_commit)
+
+    synced, sh_after = pvu._sync_missile_envy_headline_before_give(
+        "http://mock", bridge.summary(), pending_ussr_hl_cid=47, pending_ussr_hl_turn=5
+    )
+    assert synced is True
+    assert sh_after["phase"] == "HEADLINE"
+    assert sh_after["decision_player"] == "USSR"
+    assert sh_after["decision_type"] == "SELECT_CARD"
+    assert int(sh_after["resolving_card_id"]) == 49
+    legal_cids = {int(a["target_card_id"]) for a in bridge.legal_actions() if a.get("target_card_id") is not None}
+    assert 56 in legal_cids
+
+    # After USSR gives #56 Muslim Revolution (USSR-associated), US gets 4 Ops (NOT USSR Muslim Revolution Event!)
+    a56 = next(a for a in bridge.legal_actions() if a.get("target_card_id") == 56)
+    bridge.commit_action(int(a56["flat_action_id"]))
+    sh_us_ops = bridge.summary()
+    assert sh_us_ops["phase"] == "HEADLINE"
+    assert sh_us_ops["decision_player"] == "US"
+    assert sh_us_ops["decision_type"] == "SELECT_OP_MODE"
+
+
+
 
 
 
