@@ -1800,8 +1800,8 @@ def _read_latest_ussr_gamelog(
                 unchanged_drags = 0
             if log_tabs and unchanged_drags < 2:
                 last_rightmost_sig = cur_rightmost
-                print(f"[vs_ai] Scrolling bottom Game Log bar right (attempt {attempt + 1}) -> drag (0.86->0.14, 0.972)", flush=True)
-                if _drag_norm(hud_url, 0.86, 0.972, 0.14, 0.972, label="Scroll Game Log Far Right", duration=0.35):
+                print(f"[vs_ai] Scrolling bottom Game Log bar right (attempt {attempt + 1}) -> drag (0.78->0.14, 0.972)", flush=True)
+                if _drag_norm(hud_url, 0.78, 0.972, 0.14, 0.972, label="Scroll Game Log Far Right", duration=0.35):
                     time.sleep(0.42)
                     continue
             else:

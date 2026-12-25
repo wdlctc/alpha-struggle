@@ -6468,6 +6468,92 @@ def test_match_right_button_tolerates_place_lnfluence_and_conduct_operations():
     assert hit3 is not None and hit3[0] == "Conduct Operations"
 
 
+def test_coup_modal_never_matches_north_korea_as_korean_war_and_realign_gamelog_parses_fullwidth_rolls(monkeypatch):
+    """Regressions for Match 7 T1 AR4 & T4 AR1:
+    1. Coup modal targeting 'North Korea' (#43) without a card title must NOT fuzzy-match #11 Korean War!
+    2. Game Log multi-roll Realignment with full-width Chinese parens ('USrolls5（+1)=6') must commit
+       all exact (us_die, ussr_die) pairs cleanly!"""
+    from scripts import play_ussr_vs_steam_ai as pvu
+
+    dummy = np.zeros((900, 1600, 3), dtype=np.uint8)
+    monkeypatch.setattr(pvu, "count_playdek_die_pips", lambda *_a, **_kw: 6)
+    monkeypatch.setattr(
+        pvu,
+        "ocr_roi",
+        lambda *_a, **_kw: [
+            ("MILITARY COUP", 0.99, [0.50, 0.20]),
+            ("Target Summary:", 0.99, [0.35, 0.26]),
+            ("North Korea", 0.99, [0.35, 0.38]),
+            ("Result Summary:", 0.99, [0.65, 0.26]),
+            ("SUCCESS", 0.99, [0.65, 0.55]),
+        ],
+    )
+    kind, _lines, cid, country_id, die1, _die2 = pvu._inspect_modal(object(), dummy, turn=1, roller_side="US")
+    assert kind == "coup_result"
+    assert country_id == 43
+    assert cid is None, f"Target country 'North Korea' must NOT match card #{cid}!"
+    assert die1 == 6
+
+    # Part 2: Game Log multi-roll Realignment with full-width '（' parens
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 4,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": 6,
+            "defcon": 2,
+            "us_hand": [49, 1, 2],
+            "ussr_hand": [108, 4],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"79": [1, 3]})  # Brazil
+    committed_rolls: list[tuple[int, int]] = []
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(
+                body["side"], int(body["card_id"]), force_from_opp=bool(body.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(int(body["flat_action_id"]))}
+        if url.endswith("/commit_die_roll"):
+            committed_rolls.append((int(body["roller_die"]), int(body.get("opp_die", 0))))
+            return {"record": bridge.commit_die_roll(int(body["roller_die"]), int(body.get("opp_die", 0)))}
+        if url.endswith("/sync_board_countries"):
+            return bridge.sync_board_countries(body.get("countries", {}))
+        return {"ok": True}
+
+    def _fake_commit(_u, pred, _lbl):
+        for a in bridge.legal_actions():
+            if pred(a):
+                return bridge.commit_action(int(a["flat_action_id"]))
+        return None
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    monkeypatch.setattr(pvu, "_commit_legal", _fake_commit)
+    gl = [
+        "MissileEnvy",
+        "Realignment(2Ops):",
+        "Target:Brazil",
+        "USSRrolls6(+1)=7",
+        "USrolls5（+1)=6",
+        "Target:Brazil",
+        "USSRrolls1（+1)=2",
+        "USrolls2（+1)=3",
+        "USSR-1inBrazil[1][2]",
+    ]
+    assert pvu._sync_us_from_gamelog_lines("http://mock", gl, bridge.summary()) is True
+    assert committed_rolls == [(5, 6), (2, 1)], f"Expected [(5, 6), (2, 1)], got {committed_rolls}"
+
+
+
 
 def test_classify_us_die_panel_blocks_premature_preview_and_accepts_result_summary():
     """Match 6 regression (T1 AR2 Malaysia, T1 AR3 Egypt, T3 AR1 Iran):

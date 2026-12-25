@@ -161,19 +161,6 @@ def _inspect_modal(
                             break
                 if cid is not None:
                     break
-    for idx, ln in enumerate(lines):
-        if cid is None and kind != "scoring_result":
-            c_hit = _match_card_id(ln, excluded_ids=excl, min_score=0.78)
-            if c_hit is not None:
-                cid = c_hit
-            elif idx + 1 < len(lines):
-                c_hit2 = _match_card_id(f"{ln} {lines[idx+1]}", excluded_ids=excl, min_score=0.80)
-                if c_hit2 is not None:
-                    cid = c_hit2
-                elif idx + 2 < len(lines):
-                    c_hit3 = _match_card_id(" ".join(lines[idx : idx + 3]), excluded_ids=excl, min_score=0.80)
-                    if c_hit3 is not None:
-                        cid = c_hit3
     if kind in ("coup_result", "realign_result", "war_result"):
         # Pass 1: prioritize explicit modal target phrases (e.g. 'COUP ATTEMPT IN SAHARAN STATES', 'Target: Panama')
         # so exposed background map labels (like 'Gulf States 3') NEVER shadow the real modal target!
@@ -234,6 +221,34 @@ def _inspect_modal(
                 if cm2 is not None:
                     country_id = cm2
                     break
+
+    def _is_target_country_line(text_ln: str) -> bool:
+        """On coup/realign modals, never fuzzy-match the target country name (e.g. 'North Korea',
+        'Vietnam', 'Panama') into a War/Event card like #11 Korean War or #9 Vietnam Revolts!"""
+        if kind not in ("coup_result", "realign_result"):
+            return False
+        s_clean = re.sub(r"^(?:target|coup\s+attempt\s+in|coup\s+in|realignment\s+in)\s*[:\s]*", "", text_ln.strip(), flags=re.IGNORECASE)
+        s_clean = re.sub(r"\s+[1-5]$", "", s_clean).strip()
+        if not s_clean:
+            return False
+        cm_chk = match_country_name(s_clean)
+        return cm_chk is not None and (country_id is None or cm_chk == country_id)
+
+    for idx, ln in enumerate(lines):
+        if cid is None and kind != "scoring_result":
+            if _is_target_country_line(ln):
+                continue
+            c_hit = _match_card_id(ln, excluded_ids=excl, min_score=0.78)
+            if c_hit is not None:
+                cid = c_hit
+            elif idx + 1 < len(lines) and not _is_target_country_line(lines[idx + 1]):
+                c_hit2 = _match_card_id(f"{ln} {lines[idx+1]}", excluded_ids=excl, min_score=0.80)
+                if c_hit2 is not None:
+                    cid = c_hit2
+                elif idx + 2 < len(lines) and not _is_target_country_line(lines[idx + 2]):
+                    c_hit3 = _match_card_id(" ".join(lines[idx : idx + 3]), excluded_ids=excl, min_score=0.80)
+                    if c_hit3 is not None:
+                        cid = c_hit3
     die1: int | None = None
     die2: int | None = None
     if kind in ("realign_result", "olympic_result", "summit_result"):
@@ -452,8 +467,9 @@ def _read_latest_us_gamelog(
                 hit_xy = cxy
                 break
         if hit_xy is None and attempt < retries - 1:
-            print(f"[vs_ai_ussr] Scrolling bottom Game Log bar right (attempt {attempt+1}) -> drag (0.86->0.14, 0.972)", flush=True)
-            _drag_norm(hud_url, 0.86, 0.972, 0.14, 0.972, label=f"Scroll Game Log #{attempt+1}", duration=0.35)
+            # Start drag at x=0.78 (not 0.86) to avoid bottom-right Steam overlay notifications [0.82..0.99]!
+            print(f"[vs_ai_ussr] Scrolling bottom Game Log bar right (attempt {attempt+1}) -> drag (0.78->0.14, 0.972)", flush=True)
+            _drag_norm(hud_url, 0.78, 0.972, 0.14, 0.972, label=f"Scroll Game Log #{attempt+1}", duration=0.35)
             time.sleep(0.55)
             continue
         if hit_xy is None:
@@ -1016,11 +1032,41 @@ def _sync_us_from_gamelog_lines(
         if mode in ("coup", "realign") and explicit_targets:
             country_ops = explicit_targets
 
-    for c_target in country_ops:
+    # Parse Game Log multi-roll Realignment pairs (normalizing full-width Chinese parentheses '（'/'）')
+    # e.g. ['Target:Brazil', 'USSRrolls6(+1)=7', 'USrolls5（+1)=6', 'Target:Brazil', 'USSRrolls1（+1)=2', 'USrolls2（+1)=3']
+    gl_realign_pairs: list[tuple[int, int]] = []
+    if mode == "realign" and modal_die is None:
+        norm_gl_lines = [ln.replace("（", "(").replace("）", ")") for ln in lines]
+        cur_us_r: int | None = None
+        cur_sr_r: int | None = None
+        for r_ln in norm_gl_lines:
+            r_low = re.sub(r"\s+", "", r_ln.lower())
+            m_sr = re.search(r"ussrrolls?([1-6])", r_low)
+            m_us = re.search(r"(?<!s)usrolls?([1-6])", r_low)
+            if m_sr:
+                cur_sr_r = int(m_sr.group(1))
+            if m_us:
+                cur_us_r = int(m_us.group(1))
+            if cur_us_r is not None and cur_sr_r is not None:
+                gl_realign_pairs.append((cur_us_r, cur_sr_r))
+                cur_us_r = None
+                cur_sr_r = None
+
+    for c_idx, c_target in enumerate(country_ops):
         summary = _req(f"{engine_url}/summary")
         if summary.get("decision_player") != "US" or summary.get("decision_type") != "POINT_NODE":
             break
         _commit_legal(engine_url, lambda a, tc=c_target: a.get("target_country_id") == tc, f"US Country #{c_target}")
+        if mode == "realign" and modal_die is None and c_idx < len(gl_realign_pairs):
+            sh_r = _req(f"{engine_url}/summary")
+            di_r = sh_r.get("waiting_for_die")
+            if di_r and di_r.get("actor") == "US":
+                us_d, sr_d = gl_realign_pairs[c_idx]
+                rec_r = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(us_d), "opp_die": int(sr_d)})["record"]
+                print(
+                    f"[vs_ai_ussr] Synced US Game Log Realignment roll #{c_idx+1} -> {rec_r['action_name']} (VP={rec_r['vp']}, DEFCON={rec_r['defcon']})",
+                    flush=True,
+                )
 
     # 5. Branch / DEFCON choices BEFORE die roll! (e.g. Olympic Games `Participate` unlocks `OLYMPIC_GAMES` die roll!)
     summary = _req(f"{engine_url}/summary")
