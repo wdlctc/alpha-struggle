@@ -1047,6 +1047,16 @@ def _sync_ussr_from_gamelog_lines(
         # For discard-pile pick events (SALT Negotiations #43 / Star Wars #85), the chosen card lives
         # in DISCARD_PILE, NOT USSR's hand — calling ensure_card_in_hand would pull it out of discard!
         if cur_rcid not in (43, 85):
+            if int(cid) == 6:
+                # Match 7 T5 AR1 regression: if a board sync already observed China Card flipped face-down
+                # to US on Steam BEFORE USSR's China Card AR Game Log was committed, temporarily restore
+                # USSR China Card ownership so SelectCard #6 is legal (committing #6 flips it back to US!).
+                legal_now = _req(f"{engine_url}/legal_actions")["actions"]
+                if not any(a.get("ui_intent") == "select_card" and a.get("target_card_id") == 6 for a in legal_now):
+                    _req(
+                        f"{engine_url}/sync_board_countries",
+                        {"countries": {}, "china_card_holder": "USSR", "china_card_playable": True},
+                    )
             ens = _req(
                 f"{engine_url}/ensure_card_in_hand",
                 {"side": "USSR", "card_id": cid, "force_from_opp": bool(from_gamelog_title and cid in us_hand_ids)},

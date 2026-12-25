@@ -6664,6 +6664,63 @@ def test_detect_camera_offset_tracks_2d_horizontal_and_vertical_pan():
     assert abs(dy2 - (-0.050)) <= 0.004, f"Expected dy~-0.050, got {dy2}"
 
 
+def test_sync_ussr_china_card_restores_ownership_when_already_flipped_to_us(monkeypatch):
+    """Match 7 T5 AR1 regression: if China Card was already flipped to US in shadow before USSR's
+    T5 AR1 China Card Game Log is replayed, _sync_ussr_from_gamelog_lines MUST temporarily restore
+    USSR China Card ownership so SelectCard #6 commits cleanly instead of failing as illegal!"""
+    from scripts import play_vs_steam_ai as pvs
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 5,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "vp": 4,
+            "defcon": 2,
+            "china_card_holder": "US",
+            "china_card_playable": False,
+            "us_hand": [61, 78, 36, 19, 80, 55, 64, 62],
+            "ussr_hand": [65, 57, 71, 81, 77, 41, 29, 53],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"77": [2, 2], "79": [0, 0]})
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(body["side"], int(body["card_id"]))
+        if url.endswith("/sync_board_countries"):
+            return bridge.sync_board_countries(
+                body.get("countries", {}),
+                china_card_holder=body.get("china_card_holder"),
+                china_card_playable=body.get("china_card_playable"),
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(int(body["flat_action_id"]))}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    gl = [
+        "Turn5,USSRAR1",
+        "The China Card",
+        "Place Influence(4 Ops):",
+        "USSR+2inBrazil[0][2]",
+        "USSR+2inVenezuela[2][4]",
+    ]
+    assert pvs._sync_ussr_from_gamelog_lines("http://mock", gl, bridge.summary()) is True
+    sh = bridge.summary()
+    assert sh["decision_player"] == "US"
+    assert sh["countries"].get("79") == [0, 2]
+    assert sh["countries"].get("77") == [2, 4]
+
+
+
 
 
 
