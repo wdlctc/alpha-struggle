@@ -199,10 +199,11 @@ def classify_playdek_screen(lines: list[str]) -> str:
     # 2. Online post-game "PLAYER RATINGS" ("Previous Rating:", "New Rating:", "END GAME", "REMATCH")
     # MUST ALWAYS classify as game_over even if cards or top bar remain visible behind the dialog!
     if "waitingforopponent" not in flat and (
-        ("gameresults" in flat and any(k in flat for k in ("vanquishes", "forfeited", "thegamewasendedby", "victory", "winner", "wins")))
+        ("gameresults" in flat and any(k in flat for k in ("vanquishes", "triumphs", "forfeited", "thegamewasendedby", "victory", "winner", "wins")))
         or ("playerratings" in flat and any(k in flat for k in ("endgame", "rematch", "previousrating", "newrating")))
         or ("previousrating" in flat and "newrating" in flat and ("endgame" in flat or "rematch" in flat))
         or "youhaveforfeitedthegame" in flat
+        or "youropponenthasforfeitedthegame" in flat
         or "thegamewasendedby" in flat
     ):
         return "game_over"

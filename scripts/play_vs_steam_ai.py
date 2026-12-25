@@ -5282,6 +5282,17 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     waits = 0
                     time.sleep(0.85)
                     continue
+                if waits >= 2 or waits >= 120:
+                    full_lines_to = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])]
+                    scr_to = classify_playdek_screen(full_lines_to)
+                    if scr_to in ("game_over", "offline_game_list", "online_menu"):
+                        print(
+                            f"[vs_ai] === STEAM GAME OVER DETECTED === T{shadow['turn']} AR{shadow['ar']} | "
+                            f"VP={hud.get('vp', shadow['vp'])} | DEFCON={hud.get('defcon', shadow['defcon'])} | screen={scr_to} | lines={full_lines_to[:10]}",
+                            flush=True,
+                        )
+                        game_completed = True
+                        break
                 print(f"[vs_ai] Waiting for Steam AI to complete T{shadow['turn']} AR{shadow['ar']} (top='{top_txt}')...", flush=True)
                 time.sleep(0.95)
                 if waits >= 120:
