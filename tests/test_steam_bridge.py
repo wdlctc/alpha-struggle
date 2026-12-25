@@ -6810,6 +6810,77 @@ def test_sync_ussr_china_card_restores_ownership_when_already_flipped_to_us(monk
     assert sh["countries"].get("77") == [2, 4]
 
 
+def test_execute_cmc_cancel_clicks_use_ability_modal_option_button(monkeypatch):
+    """Match 8 T7 AR2 regression: clicking the active Cuban Missile Crisis (#40) icon opens Playdek's
+    center dialog '★ CUBAN MISSILE CRISIS ★ — Use Ability: — OPTIONS -> Remove 2 Influence from West Germany'
+    with an 'X' close button at (0.205, 0.423). _execute_cmc_cancel_or_pass MUST click that blue option
+    button and commit cancel in shadow — NEVER leave the modal stuck open covering the map!"""
+    from scripts import play_vs_steam_ai as pvs
+
+    dummy = np.zeros((1280, 2048, 3), dtype=np.uint8)
+    clicks: list[tuple[float, float, str]] = []
+    committed: list[int] = []
+    stage = {"n": 0}
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/api/click_norm"):
+            clicks.append((float(body["nx"]), float(body["ny"]), str(body.get("label", ""))))
+            stage["n"] += 1
+            return {"ok": True}
+        if url.endswith("/commit_action"):
+            committed.append(int(body["flat_action_id"]))
+            return {"record": {"action_name": "PointNode #7 (West Germany)"}}
+        return {"ok": True}
+
+    def _fake_ocr(_p, _f, _roi):
+        if stage["n"] == 1:
+            return [
+                ("CUBAN", 0.99, [0.327, 0.186]),
+                ("MISSILE", 0.99, [0.492, 0.186]),
+                ("CRISIS", 0.99, [0.667, 0.186]),
+                ("Use Ability:", 0.98, [0.500, 0.241]),
+                ("OPTIONS", 0.99, [0.628, 0.287]),
+                ("X", 0.90, [0.205, 0.423]),
+                ("Remove 2 Influence from", 0.97, [0.628, 0.464]),
+                ("West Germany", 0.98, [0.627, 0.504]),
+            ]
+        return []
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: dummy)
+    monkeypatch.setattr(pvs, "ocr_roi", _fake_ocr)
+    monkeypatch.setattr(
+        pvs,
+        "detect_active_effect_icon_slots",
+        lambda _f: [{"side": "right", "slot": 0, "sig": "cmc_sig", "click_xy": (0.984, 0.181)}],
+    )
+    monkeypatch.setattr(pvs, "_has_glowing_right_circle", lambda _f: False)
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda _f: False)
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    prop = {
+        "ui_intent": "country",
+        "target_country_id": 7,
+        "target_country_name": "West Germany",
+        "flat_action_id": 123,
+    }
+    ok = pvs._execute_cmc_cancel_or_pass(
+        "http://hud",
+        "http://eng",
+        None,
+        dummy,
+        {"7": [0.431, 0.177]},
+        prop,
+        {"cmc_sig": 40},
+    )
+    assert ok is True
+    assert committed == [123]
+    assert len(clicks) == 2
+    assert clicks[0][2] == "Open CMC Cancel Prompt"
+    assert abs(clicks[1][0] - 0.627) < 0.01 and abs(clicks[1][1] - 0.504) < 0.01
+
+
+
 
 
 

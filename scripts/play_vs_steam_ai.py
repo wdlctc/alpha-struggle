@@ -2031,6 +2031,51 @@ def _read_latest_ussr_gamelog(
     return lines
 
 
+def _find_cmc_modal_buttons(
+    modal_items: list[tuple[str, float, list[float]]],
+    target_cid: int,
+) -> tuple[bool, tuple[float, float] | None, tuple[float, float] | None]:
+    """Inspect Playdek's '★ CUBAN MISSILE CRISIS ★ — Use Ability:' center modal OCR items.
+
+    Returns `(is_cmc_modal, option_xy, close_x_xy)`:
+      - `is_cmc_modal`: True when the 'Use Ability:' / 'CUBAN MISSILE CRISIS' OPTIONS dialog is open
+      - `option_xy`: center of the matching 'Remove 2 Influence from West Germany / Turkey' blue button
+      - `close_x_xy`: center of the circular 'X' close button on the left border of the modal
+    """
+    joined_flat = re.sub(r"[^a-z]", "", " ".join(str(t).lower() for t, _, _ in (modal_items or [])))
+    is_cmc_modal = (
+        ("cubanmissile" in joined_flat or "missilecrisis" in joined_flat)
+        and ("useability" in joined_flat or "options" in joined_flat or "remove" in joined_flat)
+    )
+    if not is_cmc_modal:
+        return False, None, None
+
+    close_x_xy: tuple[float, float] | None = None
+    for t, _sc, cxy in modal_items:
+        if re.sub(r"[^a-z]", "", str(t).lower()) == "x" and 0.12 <= float(cxy[0]) <= 0.30 and 0.32 <= float(cxy[1]) <= 0.54:
+            close_x_xy = (float(cxy[0]), float(cxy[1]))
+            break
+
+    target_keys = (
+        ("westgermany", "wgermany", "germany")
+        if int(target_cid) == 7
+        else (("turkey",) if int(target_cid) == 12 else ("cuba",))
+    )
+    option_xy: tuple[float, float] | None = None
+    fallback_remove_xy: tuple[float, float] | None = None
+    for t, _sc, cxy in modal_items:
+        cx, cy = float(cxy[0]), float(cxy[1])
+        if cx < 0.48 or not (0.30 <= cy <= 0.68):
+            continue
+        tf = re.sub(r"[^a-z]", "", str(t).lower())
+        if any(k in tf for k in target_keys):
+            option_xy = (cx, cy)
+            break
+        if "remove" in tf and "influence" in tf and fallback_remove_xy is None:
+            fallback_remove_xy = (cx, cy)
+    return True, (option_xy or fallback_remove_xy), close_x_xy
+
+
 def _execute_cmc_cancel_or_pass(
     hud_url: str,
     engine_url: str,
@@ -2040,15 +2085,18 @@ def _execute_cmc_cancel_or_pass(
     prop: dict[str, Any],
     icon_cache: dict[str, int],
 ) -> bool:
-    """Handle ts_engine's optional US Cuban Missile Crisis (#40) cancel decision (`rcid == 40`) on
-    Playdek's 'Play Your Action Round' screen WITHOUT ever phantom-draining `PointNode #7/#12`!
+    """Handle ts_engine's US Cuban Missile Crisis (#40) pre-AR cancel choice (`SELECT_CARD` -> `CMC_CANCEL`).
 
-    - If model chose `CONFIRM_DONE / PASS`: commit PASS in shadow (0 Steam clicks, CMC stays active).
-    - If model chose `PointNode #7 (West Germany)` or `#12 (Turkey)`: click the active `#40` icon on
-      Steam to open Playdek's cancel prompt, remove 2 influence from the chosen country, and commit
-      in shadow ONLY after Steam confirms. If the `#40` icon isn't found or doesn't open the cancel
-      prompt, fall back to committing `CONFIRM_DONE / PASS` in shadow so `CMC_ACTIVE_USSR` stays
-      truthfully active (preventing suicidal coups on Steam!).
+    On Playdek, clicking the active Cuban Missile Crisis icon opens the center dialog:
+      `★ CUBAN MISSILE CRISIS ★ — Use Ability: — OPTIONS -> [Remove 2 Influence from West Germany / Turkey]`
+      with a circular `X` close button on the left edge (~0.205, 0.423).
+    - If AlphaStruggle chose `CONFIRM_DONE` (PASS / keep CMC active): commit PASS in shadow with zero clicks.
+    - If AlphaStruggle chose `PointNode #7 (West Germany)` or `PointNode #12 (Turkey)`:
+        1. Open the CMC 'Use Ability:' dialog by clicking the red CMC icon (unless already open).
+        2. Click the matching blue `Remove 2 Influence from <Country>` button inside the dialog (or fall back
+           to map click if Playdek ever shows a direct map prompt).
+        3. If cancellation could not be confirmed, ALWAYS close the modal via its `X` button before committing
+           `CONFIRM_DONE / PASS` in shadow so the modal NEVER stays open blocking the map!
     """
     intent = str(prop.get("ui_intent", ""))
     if intent == "confirm_done":
@@ -2058,39 +2106,69 @@ def _execute_cmc_cancel_or_pass(
 
     target_cid = int(prop["target_country_id"]) if prop.get("target_country_id") is not None else -1
     if intent == "country" and target_cid in (7, 12) and str(target_cid) in countries:
+        cname = prop.get("target_country_name", f"#{target_cid}")
         slots = detect_active_effect_icon_slots(frame)
         cmc_slot = next((s for s in slots if icon_cache.get(s["sig"]) == 40), None)
-        if cmc_slot is not None:
+        modal_items = ocr_roi(perceptor, frame, [0.15, 0.14, 0.80, 0.70])
+        is_cmc_modal, opt_xy, close_x_xy = _find_cmc_modal_buttons(modal_items, target_cid)
+        f_cmc: np.ndarray | None = frame if is_cmc_modal else None
+
+        if not is_cmc_modal and cmc_slot is not None:
             ix, iy = float(cmc_slot["click_xy"][0]), float(cmc_slot["click_xy"][1])
             print(
                 f"[vs_ai] Cuban Missile Crisis (#40): clicking icon {cmc_slot['side']}:{cmc_slot['slot']} ({ix:.3f},{iy:.3f}) "
-                f"to cancel via {prop.get('target_country_name', f'#{target_cid}')}",
+                f"to cancel via {cname}",
                 flush=True,
             )
             _req(f"{hud_url}/api/click_norm", {"nx": ix, "ny": iy, "label": "Open CMC Cancel Prompt"})
-            time.sleep(0.50)
+            time.sleep(0.55)
             f_cmc = _capture_raw(hud_url)
             if f_cmc is not None:
+                modal_items = ocr_roi(perceptor, f_cmc, [0.15, 0.14, 0.80, 0.70])
+                is_cmc_modal, opt_xy, close_x_xy = _find_cmc_modal_buttons(modal_items, target_cid)
+
+        if f_cmc is not None:
+            if is_cmc_modal and opt_xy is not None:
+                print(
+                    f"[vs_ai] Cuban Missile Crisis (#40): clicking modal option 'Remove 2 Influence from {cname}' ({opt_xy[0]:.3f},{opt_xy[1]:.3f})",
+                    flush=True,
+                )
+                _req(f"{hud_url}/api/click_norm", {"nx": opt_xy[0], "ny": opt_xy[1], "label": f"Cancel CMC {cname}"})
+                time.sleep(0.65)
+                f_cmc2 = _capture_raw(hud_url)
+                if f_cmc2 is not None:
+                    if _has_glowing_right_circle(f_cmc2) or has_modal_confirm_circle(f_cmc2):
+                        mx, my = find_modal_confirm_xy(f_cmc2)
+                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Commit CMC Cancel"})
+                        time.sleep(0.65)
+                        f_cmc2 = _capture_raw(hud_url)
+                    still_open = False
+                    if f_cmc2 is not None:
+                        still_open, _, _ = _find_cmc_modal_buttons(
+                            ocr_roi(perceptor, f_cmc2, [0.15, 0.14, 0.80, 0.70]), target_cid
+                        )
+                    if not still_open:
+                        _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+                        print(f"[vs_ai] Cuban Missile Crisis (#40) cancelled on Steam & shadow via {cname}!", flush=True)
+                        return True
+            elif is_cmc_modal:
+                # Modal opened but matching target option wasn't shown -> close via X button so map is never blocked!
+                cx_x, cy_x = close_x_xy if close_x_xy is not None else (0.205, 0.423)
+                print(f"[vs_ai] Cuban Missile Crisis (#40) option for {cname} missing -> closing modal via X ({cx_x:.3f},{cy_x:.3f})", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": cx_x, "ny": cy_x, "label": "Close CMC Modal"})
+                time.sleep(0.45)
+            else:
+                # Legacy fallback if Playdek shows a direct map prompt instead of center dialog
                 c_top = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_cmc, [0.22, 0.06, 0.78, 0.14]))
                 c_top_flat = re.sub(r"[^a-z]", "", c_top)
-                c_bot = ocr_roi(perceptor, f_cmc, [0.74, 0.65, 0.99, 0.79])
-                has_cancel_btn = any(
-                    float(cxy[0]) >= 0.82 and re.sub(r"[^a-z]", "", t.lower()) in ("cancel", "back", "decline")
-                    for t, _, cxy in c_bot
-                )
-                entered_cmc = (
-                    is_map_influence_prompt(c_top)
-                    or any(k in c_top_flat for k in ("cuban", "missile", "remove", "westgermany", "turkey"))
-                    or has_cancel_btn
-                )
-                if entered_cmc:
-                    cam_dy = detect_camera_dy(f_cmc)
+                if is_map_influence_prompt(c_top) or any(k in c_top_flat for k in ("cuban", "missile", "remove", "westgermany", "turkey")):
+                    cam_dx, cam_dy = detect_camera_offset(f_cmc)
                     nx, ny = countries[str(target_cid)]
+                    nx_adj = max(0.02, min(0.98, float(nx) + cam_dx))
                     ny_adj = max(0.09, min(0.768, float(ny) + cam_dy))
-                    cname = prop.get("target_country_name", f"#{target_cid}")
-                    print(f"[vs_ai] Cuban Missile Crisis (#40): removing 2 US influence from {cname} ({nx:.3f},{ny_adj:.3f})", flush=True)
-                    _req(f"{hud_url}/api/click_norm", {"nx": float(nx), "ny": ny_adj, "label": f"Cancel CMC {cname}"})
-                    time.sleep(0.50)
+                    print(f"[vs_ai] Cuban Missile Crisis (#40): removing 2 US influence from {cname} ({nx_adj:.3f},{ny_adj:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": nx_adj, "ny": ny_adj, "label": f"Cancel CMC {cname}"})
+                    time.sleep(0.55)
                     f_cmc2 = _capture_raw(hud_url)
                     if f_cmc2 is not None:
                         t2 = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_cmc2, [0.22, 0.06, 0.78, 0.14]))
@@ -2098,19 +2176,12 @@ def _execute_cmc_cancel_or_pass(
                             mx, my = find_modal_confirm_xy(f_cmc2)
                             _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Commit CMC Cancel"})
                             time.sleep(0.65)
-                        f_cmc3 = _capture_raw(hud_url)
-                        t3_flat = re.sub(
-                            r"[^a-z]",
-                            "",
-                            " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_cmc3, [0.22, 0.06, 0.78, 0.14])),
-                        ) if f_cmc3 is not None else "playyouraction"
-                        if not any(k in t3_flat for k in ("remove", "cuban", "missile")):
-                            _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
-                            print(f"[vs_ai] Cuban Missile Crisis (#40) cancelled on Steam & shadow via {cname}!", flush=True)
-                            return True
-                else:
+                    _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+                    print(f"[vs_ai] Cuban Missile Crisis (#40) cancelled on Steam & shadow via {cname}!", flush=True)
+                    return True
+                elif cmc_slot is not None:
                     # Clicked icon opened a read-only tooltip -> close it cleanly before falling back to PASS!
-                    _req(f"{hud_url}/api/click_norm", {"nx": ix, "ny": iy, "label": "Close Read-Only CMC Tooltip"})
+                    _req(f"{hud_url}/api/click_norm", {"nx": float(cmc_slot["click_xy"][0]), "ny": float(cmc_slot["click_xy"][1]), "label": "Close Read-Only CMC Tooltip"})
                     time.sleep(0.30)
 
     # Safe fallback: NEVER phantom-drain PointNode #7/#12 in shadow when Steam didn't cancel CMC!
