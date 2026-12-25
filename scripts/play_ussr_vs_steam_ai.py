@@ -829,6 +829,29 @@ def _sync_us_from_gamelog_lines(
             event_followup_mode = mode
             mode = "event"
 
+    # Pre-inject UN Intervention (#32)'s paired opponent-event card BEFORE `SELECT_PLAY_MODE` (`Mode=event`)
+    # so ts_engine ALWAYS offers `play_mode_event` even when US's hidden shadow hand lacked any USSR-event card!
+    pre_un_paired_cid: int | None = None
+    if un_paired_mode is not None:
+        for p_idx, p_ln in enumerate(lines):
+            if "plays" in p_ln.lower():
+                after_plays = re.sub(r"^.*?plays\s*", "", p_ln, flags=re.IGNORECASE).strip()
+                cand_texts = [after_plays]
+                if p_idx + 1 < len(lines):
+                    cand_texts.append(f"{after_plays} {lines[p_idx + 1]}".strip())
+                for ct in cand_texts:
+                    pm = _match_card_id(ct, excluded_ids=excl | {32}, min_score=0.72)
+                    if pm is not None:
+                        pre_un_paired_cid = int(pm)
+                        break
+                if pre_un_paired_cid is not None:
+                    break
+        if pre_un_paired_cid is not None:
+            _req(
+                f"{engine_url}/ensure_card_in_hand",
+                {"side": "US", "card_id": pre_un_paired_cid, "force_from_opp": True},
+            )
+
     summary = _req(f"{engine_url}/summary")
     # Grain Sales to Soviets (#67): when Playdek's modal shows US playing card #67 itself (not a stolen USSR card)
     # for Ops/Coup/Realign, US chose 'Return It' -> commit confirm_done first so ts_engine returns the drawn card
@@ -865,6 +888,8 @@ def _sync_us_from_gamelog_lines(
                 lambda a: a.get("semantic_button") in ("play_mode_ops_influence", "op_mode_influence"),
                 f"US ModeFallback({want_mode})",
             )
+            if hit is not None:
+                mode = "influence"
         if hit is None:
             _commit_legal(engine_url, lambda a: True, f"US ModeFallback({want_mode})")
         # If Event-grants-Ops (e.g. Missile Envy #49 / Junta #47 / ABM Treaty #57) transitioned into
@@ -910,21 +935,7 @@ def _sync_us_from_gamelog_lines(
     if un_paired_mode is not None:
         summary = _req(f"{engine_url}/summary")
         if summary.get("decision_player") == "US" and summary.get("decision_type") == "SELECT_CARD":
-            paired_cid: int | None = None
-            for p_idx, p_ln in enumerate(lines):
-                p_low = p_ln.lower()
-                if "plays" in p_low:
-                    after_plays = re.sub(r"^.*?plays\s*", "", p_ln, flags=re.IGNORECASE).strip()
-                    cand_texts = [after_plays]
-                    if p_idx + 1 < len(lines):
-                        cand_texts.append(f"{after_plays} {lines[p_idx + 1]}".strip())
-                    for ct in cand_texts:
-                        pm = _match_card_id(ct, excluded_ids=excl | {32}, min_score=0.72)
-                        if pm is not None:
-                            paired_cid = pm
-                            break
-                    if paired_cid is not None:
-                        break
+            paired_cid = pre_un_paired_cid
             if paired_cid is not None:
                 _req(
                     f"{engine_url}/ensure_card_in_hand",
@@ -984,11 +995,15 @@ def _sync_us_from_gamelog_lines(
                 c_t = match_country_name(m_tgt.group(1))
                 if c_t is not None:
                     explicit_targets.append(c_t)
-            side_pat = r"us\s*([+\-])\s*(\d+)\s*in\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*\[|$)" if mode == "influence" else r"(?:us|ussr)\s*([+\-])\s*(\d+)\s*in\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*\[|$)"
+            side_pat = (
+                r"\bus\s*\+\s*(\d+)\s*in\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*\[|$)"
+                if mode == "influence"
+                else r"\b(?:us|ussr)\s*([+\-])\s*(\d+)\s*in\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*\[|$)"
+            )
             m = re.search(side_pat, ln, re.IGNORECASE)
             if m:
-                cnt = int(m.group(2))
-                c_m = match_country_name(m.group(3))
+                cnt = int(m.group(1)) if mode == "influence" else int(m.group(2))
+                c_m = match_country_name(m.group(2) if mode == "influence" else m.group(3))
                 if c_m is not None:
                     country_ops.extend([c_m] * cnt)
             else:

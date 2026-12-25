@@ -1081,6 +1081,12 @@ def _sync_ussr_from_gamelog_lines(
                 or (pend_cid == 49 and "reveals" in low_ns)
             ):
                 cur_mode = "event"
+                if pend_cid == 32:
+                    # Pre-inject UN Intervention's paired US-event card into USSR shadow hand BEFORE Mode=event
+                    # so ts_engine always offers `play_mode_event` even if USSR's hidden hand lacked a US-event card!
+                    pre_p32 = _extract_paired_card_from_gamelog(lines, us_hand_ids | {32})
+                    if pre_p32 is not None:
+                        _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": int(pre_p32)})
             elif (
                 dt == "SELECT_PLAY_MODE"
                 and pend_cid == 57

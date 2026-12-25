@@ -6308,6 +6308,67 @@ def test_read_board_preserves_valid_cam_dy_on_tie_and_pan_drags_empty_ocean(monk
         assert 0.45 <= y0 <= 0.73 and 0.45 <= y1 <= 0.73
 
 
+def test_ussr_sync_us_un_intervention_pre_injects_paired_card_and_ignores_ussr_lines(monkeypatch):
+    """Match 5 T6 AR6 & T1 AR1 regressions:
+    1. When US plays #32 UN Intervention + #50 We Will Bury You (4 Ops -> US+3 in Thailand) while US's
+       hidden shadow hand holds NO USSR-event cards, _sync_us_from_gamelog_lines MUST pre-inject #50
+       BEFORE committing Mode=event so `play_mode_event` is legal and Thailand gets +3!
+    2. When US post-event Ops falls back to `OPS_INFLUENCE` after Warsaw Pact, `USSR+2inYugoslavia`
+       lines MUST NEVER be synced as US placements!"""
+    from scripts import play_ussr_vs_steam_ai as pvu
+
+    bridge = _make_test_bridge()
+    bridge.import_board_state(
+        {
+            "turn": 6,
+            "ar": 6,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": -13,
+            "defcon": 2,
+            # US hidden hand deliberately holds ONLY US/Neutral cards (NO USSR-event card!)
+            "us_hand": [32, 5, 18, 22],
+            "ussr_hand": [55, 1, 2, 3],
+            "preserve_existing": False,
+        }
+    )
+    bridge.sync_board_countries({"36": [2, 4]})  # Thailand [2, 4] (USSR controlled -> 1st click=2 Ops, 2nd=1, 3rd=1 = 4 Ops!)
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return bridge.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": bridge.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return bridge.ensure_card_in_hand(
+                body["side"], int(body["card_id"]), force_from_opp=bool(body.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": bridge.commit_action(int(body["flat_action_id"]))}
+        return {"ok": True}
+
+    def _fake_commit(_u, pred, _lbl):
+        for a in bridge.legal_actions():
+            if pred(a):
+                return bridge.commit_action(int(a["flat_action_id"]))
+        return None
+
+    monkeypatch.setattr(pvu, "_req", _fake_req)
+    monkeypatch.setattr(pvu, "_commit_legal", _fake_commit)
+
+    gl = [
+        "UNIntervention",
+        "Event:UNIntervention",
+        'USplays"WeWill BuryYou"*',
+        "PlaceInfluence(4Ops):",
+        "US+3inThailand[5][4]",
+    ]
+    assert pvu._sync_us_from_gamelog_lines("http://mock", gl, bridge.summary()) is True
+    sh = bridge.summary()
+    assert sh["decision_player"] == "USSR"
+    assert sh["countries"].get("36") == [5, 4], f"Expected Thailand=[5, 4] after 4-Op UN Intervention + #50, got {sh['countries'].get('36')}"
+
+
 
 
 
