@@ -773,6 +773,24 @@ def accept_online_invite(
                 time.sleep(1.0)
                 continue
 
+        # Safety: if we ever landed on a public 'VIEW GAME:' preview for a non-target player -> click BACK!
+        if "viewgame" in flat_all and "back" in flat_all and (opp_flat and opp_flat not in flat_all):
+            b_hit = _find_text_xy(items, ("back",))
+            if b_hit:
+                log_fn(f"[menu:online] Exiting unrelated VIEW GAME screen -> BACK {b_hit}")
+                _click(hud_url, b_hit[0], b_hit[1], "Back From Unrelated View Game")
+                time.sleep(1.2)
+                continue
+
+        # Safety: if we ever landed on public 'FIND GAMES' tab instead of private 'GAME LIST' -> click GAME LIST!
+        if "findgames" in flat_all and "gamelist" in flat_all:
+            gl_hit = _find_text_xy(items, ("game list", "gamelist"))
+            if gl_hit:
+                log_fn(f"[menu:online] Switching from public FIND GAMES tab -> GAME LIST {gl_hit}")
+                _click(hud_url, gl_hit[0], gl_hit[1], "Switch To Game List Tab")
+                time.sleep(1.2)
+                continue
+
         # Handle Playdek's center modal: 'Do you want to accept the game invite?' -> CONFIRM!
         if ("acceptthegameinvite" in flat_all or ("accept" in flat_all and "invite" in flat_all and "confirm" in flat_all)):
             conf_hit = _find_text_xy(items, ("confirm", "accept", "yes"))
@@ -798,8 +816,12 @@ def accept_online_invite(
                     for t, _, cxy in items
                     if opp_flat in re.sub(r"[^a-z0-9]", "", t.lower())
                 ]
-                if opp_ys:
+                if not opp_ys:
+                    # NEVER click JOIN GAME / ACCEPT for an unrelated public player when opponent filter is set!
+                    accept_btns = []
+                else:
                     pick_acc = min(accept_btns, key=lambda b: min(abs(float(b[1][1]) - oy) for oy in opp_ys))
+        if accept_btns:
             log_fn(f"[menu:online] Clicking '{pick_acc[0]}' at {pick_acc[1]} to accept Online invite!")
             _click(hud_url, float(pick_acc[1][0]), float(pick_acc[1][1]), f"Accept Invite ({pick_acc[0]})")
             empty_polls = 0

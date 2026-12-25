@@ -221,7 +221,7 @@ def _detect_auto_mode(hud_url: str, allow_launch: bool = True, prefer_new: bool 
     from alpha_struggle.steam_bridge.playdek_ui import ocr_roi
 
     scr = _ensure_game_ready(hud_url, allow_launch=allow_launch)
-    if scr in ("main_menu", "offline_game_list", "create_game", "game_over"):
+    if scr in ("main_menu", "offline_game_list", "online_menu", "create_game", "game_over"):
         print(f"[launch] Mode=auto detected screen='{scr}' -> starting fresh Offline game (mode=new)", flush=True)
         return "new"
     perceptor = ScreenPerceptor()
@@ -552,9 +552,13 @@ def main(argv: list[str] | None = None) -> int:
         force_startup_next = False
         while game_idx <= target_games:
             cur_mode = (
-                "startup"
-                if force_startup_next
-                else (args.mode if (game_idx == 1 or args.mode == "online_accept") else "new")
+                "online_accept"
+                if args.mode == "online_accept"
+                else (
+                    "startup"
+                    if force_startup_next
+                    else (args.mode if game_idx == 1 else "new")
+                )
             )
             force_startup_next = False
             if target_games > 1 or crash_recoveries > 0:
@@ -587,6 +591,13 @@ def main(argv: list[str] | None = None) -> int:
                         on_game_entered=_ensure_recorder_started if args.record else None,
                     )
                 except Exception as sync_exc:
+                    if args.mode == "online_accept" and "timed out waiting to accept online game invite" in str(sync_exc).lower():
+                        print(
+                            f"[launch] Online invite still not arrived ({sync_exc}) -> continuing to wait in Online GAME LIST...",
+                            flush=True,
+                        )
+                        time.sleep(3.0)
+                        continue
                     if not args.no_launch_game and crash_recoveries < max(0, int(args.max_crash_recoveries)):
                         crash_recoveries += 1
                         print(
