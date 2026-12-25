@@ -4432,10 +4432,20 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                                     modal_die = 2
                                     needs_post_ussr_board_sync = True
 
-                    if modal_country_id is None:
-                        mid_boxes = ocr_roi(perceptor, frame, [0.35, 0.20, 0.72, 0.42])
-                        for t, _, _ in mid_boxes:
-                            mc = match_country_name(t)
+                    if modal_country_id is None and modal_kind in ("coup_result", "realign_result", "war_result"):
+                        mid_boxes = ocr_roi(perceptor, frame, [0.35, 0.20, 0.72, 0.46])
+                        for idx_m, (t, _, _) in enumerate(mid_boxes):
+                            s_m = t.strip()
+                            if not s_m or re.search(r"\s+[1-5]$", s_m):
+                                continue
+                            if idx_m + 1 < len(mid_boxes):
+                                s_m2 = mid_boxes[idx_m + 1][0].strip()
+                                if s_m2 and not re.search(r"\s+[1-5]$", s_m2):
+                                    mc_pair = match_country_name(f"{s_m} {s_m2}")
+                                    if mc_pair is not None:
+                                        modal_country_id = mc_pair
+                                        break
+                            mc = match_country_name(s_m)
                             if mc is not None:
                                 modal_country_id = mc
                                 break

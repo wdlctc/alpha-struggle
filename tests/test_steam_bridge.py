@@ -6121,6 +6121,61 @@ def test_match_country_name_rejects_ambiguous_states_and_matches_saharan_states(
     assert die1 == 2
 
 
+def test_online_player_ratings_screen_classified_as_game_over_and_clicks_end_game(monkeypatch):
+    """Regression for Match 4 post-game screen: Playdek Online displays a second 'PLAYER RATINGS'
+    modal ('Previous Rating:', 'New Rating:', 'END GAME', 'REMATCH') with the board/hand still visible
+    behind it. classify_playdek_screen MUST return 'game_over' and accept_online_invite MUST click 'END GAME'."""
+    from alpha_struggle.steam_bridge import playdek_menu as pm
+
+    ratings_lines = [
+        "americanbot",
+        "USSR",
+        "Headline",
+        "00:00:00",
+        "PLAYER",
+        "RATINGS",
+        "Previous Rating:",
+        "Change:",
+        "New Rating:",
+        "END GAME",
+        "REMATCH",
+        "PLAYERHAND",
+        "DISCARD",
+        "REMOVED",
+    ]
+    assert pm.classify_playdek_screen(ratings_lines) == "game_over"
+
+    dummy = np.zeros((1280, 2048, 3), dtype=np.uint8)
+    clicks: list[tuple[float, float, str]] = []
+    stages = iter(["ratings", "in_game"])
+    cur = {"stage": "ratings"}
+
+    monkeypatch.setattr(pm, "_capture_raw", lambda _u: cur.update(stage=next(stages, "in_game")) or dummy)
+    monkeypatch.setattr(pm, "_click", lambda _u, nx, ny, lbl: clicks.append((nx, ny, lbl)) or {"ok": True})
+    monkeypatch.setattr(pm.time, "sleep", lambda _s: None)
+
+    def _fake_ocr(_p, _f, roi):
+        if cur["stage"] == "ratings":
+            return [
+                ("PLAYER RATINGS", 0.99, [0.50, 0.25]),
+                ("Previous Rating:", 0.99, [0.35, 0.40]),
+                ("New Rating:", 0.99, [0.35, 0.50]),
+                ("END GAME", 0.99, [0.38, 0.65]),
+                ("REMATCH", 0.99, [0.62, 0.65]),
+                ("PLAYERHAND", 0.99, [0.12, 0.80]),
+            ]
+        return [("PLAYER HAND", 0.99, [0.12, 0.80]), ("Setup", 0.99, [0.50, 0.06])]
+
+    class _FakePerc:
+        def detect_hand_cards(self, _f, _roi):
+            return [object()] * 8
+
+    monkeypatch.setattr(pm, "ocr_roi", _fake_ocr)
+    assert pm.accept_online_invite("http://fake", _FakePerc(), opponent="sovietunion_robot", wait_timeout_s=10.0) is True
+    assert len(clicks) == 1
+    assert clicks[0][0] == 0.38 and clicks[0][1] == 0.65 and clicks[0][2] == "Dismiss Online Game Over"
+
+
 
 
 

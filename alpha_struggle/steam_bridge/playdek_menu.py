@@ -194,11 +194,14 @@ def classify_playdek_screen(lines: list[str]) -> str:
             )
         ) or ("finalscoring" in flat and ("clickonaregion" in flat or "endofturn" in flat)):
             return "game_over"
-    # Unambiguous Playdek end-of-game modal ("GAME RESULTS:", "You have Forfeited the Game!",
-    # "...vanquishes the forces of...", "The game was ended by...") MUST ALWAYS classify as game_over
-    # even if cards like SUMMIT or Korean War remain visible in the bottom hand tray behind the dialog!
+    # Unambiguous Playdek end-of-game modals:
+    # 1. "GAME RESULTS:", "You have Forfeited the Game!", "...vanquishes the forces of...", "The game was ended by..."
+    # 2. Online post-game "PLAYER RATINGS" ("Previous Rating:", "New Rating:", "END GAME", "REMATCH")
+    # MUST ALWAYS classify as game_over even if cards or top bar remain visible behind the dialog!
     if "waitingforopponent" not in flat and (
         ("gameresults" in flat and any(k in flat for k in ("vanquishes", "forfeited", "thegamewasendedby", "victory", "winner", "wins")))
+        or ("playerratings" in flat and any(k in flat for k in ("endgame", "rematch", "previousrating", "newrating")))
+        or ("previousrating" in flat and "newrating" in flat and ("endgame" in flat or "rematch" in flat))
         or "youhaveforfeitedthegame" in flat
         or "thegamewasendedby" in flat
     ):
@@ -739,7 +742,7 @@ def accept_online_invite(
             continue
 
         if scr == "game_over":
-            hit = _find_text_xy(items, ("done", "exit", "continue", "ok", "main menu", "back"))
+            hit = _find_text_xy(items, ("end game", "done", "exit", "continue", "ok", "main menu", "back"))
             if hit:
                 log_fn(f"[menu:online] Game Over -> clicking {hit}")
                 _click(hud_url, hit[0], hit[1], "Dismiss Online Game Over")

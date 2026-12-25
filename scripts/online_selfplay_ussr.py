@@ -55,8 +55,15 @@ def invite_friend_and_create_online_game(
             print("[online_invite] Already in Turn 1 Setup!", flush=True)
             return True
 
-        # 1. Dismiss Game Results modal if leftover from previous match
-        #    Playdek's GAME RESULTS checkmark sits at (0.840, 0.422) on 16:9 and (0.878, 0.424) on 16:10.
+        # 1. Dismiss Game Results / Player Ratings modals if leftover from previous match
+        #    Playdek Online shows GAME RESULTS (checkmark at 0.840/0.878) followed by PLAYER RATINGS (END GAME / REMATCH).
+        if "playerratings" in all_flat or ("previousrating" in all_flat and "endgame" in all_flat):
+            eg_xy = next((cxy for t, _, cxy in items if "endgame" in _flat(t)), None)
+            if eg_xy is not None:
+                print(f"[online_invite] Dismissing previous PLAYER RATINGS modal -> END GAME {eg_xy}", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": float(eg_xy[0]), "ny": float(eg_xy[1]), "label": "End Game Player Ratings"})
+                time.sleep(2.0)
+                continue
         if "gameresults" in all_flat:
             fh, fw = frame.shape[:2]
             gx, gy = (0.840, 0.422) if (fw / max(1, fh)) >= 1.70 else (0.878, 0.424)
