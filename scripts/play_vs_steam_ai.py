@@ -2508,6 +2508,7 @@ def _align_shadow_to_us_event(
     hud: dict[str, Any],
     shadow: dict[str, Any],
     ev_cid_hint: int | None = None,
+    pre_stolen_cid_hint: int | None = None,
 ) -> bool:
     """Align shadow engine directly into US's active event decision so DeepStruggle 1573 Elo plays the event itself!
 
@@ -2577,7 +2578,7 @@ def _align_shadow_to_us_event(
                     if m is not None:
                         ussr_hl_cid = int(m[0])
                         break
-            if ussr_hl_cid is None:
+            if ussr_hl_cid is None and us_hl_id != 49:
                 fc_hl = read_floating_event_card(perceptor, frame)
                 if fc_hl is not None and int(fc_hl[0]) not in excluded:
                     ussr_hl_cid = int(fc_hl[0])
@@ -2607,16 +2608,30 @@ def _align_shadow_to_us_event(
                             break
                     if ussr_hl_cid is not None:
                         break
-            # Special case: when US headlined #49 Missile Envy and Playdek's floating dock already reveals
-            # the card USSR gave to US (e.g. #56 Muslim Revolution), ensure that stolen card is in USSR's
-            # shadow hand BEFORE committing USSR's Headline so ts_engine cannot auto-steal a wrong dummy card!
+            # Special case: when US headlined #49 Missile Envy and Playdek's zoomed preview or floating dock
+            # already reveals the card USSR gave to US (e.g. #28 Suez Crisis / #56 Muslim Revolution), ensure
+            # that stolen card is in USSR's shadow hand AND cap other USSR cards <= its Ops BEFORE committing
+            # USSR's Headline so ts_engine cannot auto-steal a wrong 4-Op dummy card!
             if us_hl_id == 49:
                 try:
-                    fc_pre_me = read_floating_event_card(perceptor, frame)
-                    if fc_pre_me is not None:
-                        pre_stolen_cid = int(fc_pre_me[0])
-                        if pre_stolen_cid not in us_hand_ids and pre_stolen_cid != ussr_hl_cid and pre_stolen_cid != 49:
-                            _preinject_missile_envy_stolen_card(engine_url, shadow, pre_stolen_cid, ussr_hl_cid=ussr_hl_cid)
+                    pre_stolen_cid: int | None = pre_stolen_cid_hint
+                    if pre_stolen_cid is None:
+                        fc_pre_me = read_floating_event_card(perceptor, frame)
+                        if fc_pre_me is not None:
+                            pre_stolen_cid = int(fc_pre_me[0])
+                    if pre_stolen_cid is None:
+                        pre_stolen_cid = _read_grain_sales_stolen_card(
+                            perceptor,
+                            frame,
+                            us_hand_ids=us_hand_ids | ({int(ussr_hl_cid)} if ussr_hl_cid is not None else set()) | {49},
+                        )
+                    if (
+                        pre_stolen_cid is not None
+                        and pre_stolen_cid not in us_hand_ids
+                        and pre_stolen_cid != ussr_hl_cid
+                        and pre_stolen_cid != 49
+                    ):
+                        _preinject_missile_envy_stolen_card(engine_url, shadow, pre_stolen_cid, ussr_hl_cid=ussr_hl_cid)
                 except Exception:
                     pass
             if ussr_hl_cid is not None:
@@ -4325,6 +4340,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         )
             cur_right_items = ocr_roi(perceptor, frame, [0.65, 0.22, 0.99, 0.72])
             _right_menu_ready = _right_menu_ocr_ready(cur_right_items)
+            pre_stolen_me_cid: int | None = None
+            if (
+                shadow.get("phase") == "HEADLINE"
+                and shadow.get("decision_player") == "USSR"
+                and has_center_card_preview(frame)
+            ):
+                us_hand_me = {int(c["id"]) for c in (shadow.get("us_hand") or [])} | {49}
+                pre_stolen_me_cid = _read_grain_sales_stolen_card(
+                    perceptor,
+                    frame,
+                    us_hand_ids=us_hand_me,
+                    top_txt=top_txt,
+                )
             if not _right_menu_ready and has_center_card_preview(frame):
                 print("[vs_ai] Closing zoomed card preview before 'Select Use' floating card -> (0.500, 0.450)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview For Floating Card"})
@@ -4342,9 +4370,18 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 rec_w = _req(f"{engine_url}/commit_die_roll", {"roller_die": 3, "opp_die": 3})["record"]
                 print(f"[vs_ai] Auto-completed resolved USSR event die before 'Select Use' -> {rec_w['action_name']}", flush=True)
                 shadow = _req(f"{engine_url}/summary")
-            # If USSR played a card granting US free Ops (e.g. CIA Created* #26), hand off to shadow US SELECT_OP_MODE first!
+            # If USSR played a card granting US free Ops (e.g. CIA Created* #26 or Missile Envy #49 stealing a USSR card), hand off to shadow US SELECT_OP_MODE first!
             if shadow["decision_player"] == "USSR":
-                if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
+                if _align_shadow_to_us_event(
+                    hud_url,
+                    engine_url,
+                    perceptor,
+                    frame,
+                    countries,
+                    hud,
+                    shadow,
+                    pre_stolen_cid_hint=pre_stolen_me_cid,
+                ):
                     shadow = _req(f"{engine_url}/summary")
             fx, fy = find_floating_event_card_xy(frame)
             _skip_floating_for_done = False

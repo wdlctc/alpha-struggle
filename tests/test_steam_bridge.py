@@ -7124,6 +7124,75 @@ def test_match10_flip_clock_turn09_closing_and_optional_ar8_pass(monkeypatch):
     assert committed == [208]
 
 
+def test_match10_missile_envy_pre_stolen_hint_and_forfeit_game_over(monkeypatch):
+    from alpha_struggle.steam_bridge.playdek_menu import classify_playdek_screen
+    from scripts import play_vs_steam_ai as pvs
+
+    # 1. Opponent timeout / forfeit GAME RESULTS modal MUST classify as game_over
+    forfeit_lines = [
+        "GAME",
+        "RESULTS:",
+        "american bot",
+        "against all odds,",
+        "triumphs over the",
+        "socialist forces of",
+        "sovietunion_robot",
+        "Your Opponent has Forfeited the Game!",
+    ]
+    assert classify_playdek_screen(forfeit_lines) == "game_over"
+
+    # 2. Match 10 T5 Headline: US headlined #49 Missile Envy vs USSR #104 The Cambridge Five;
+    # stolen card #28 Suez Crisis passed via pre_stolen_cid_hint (read from zoomed preview before closing)
+    # MUST be pre-injected BEFORE committing USSR's #104 Headline even when floating dock OCR returns None!
+    preinjected: list[tuple[int, int | None]] = []
+    committed_hl: list[int] = []
+
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: True)
+    monkeypatch.setattr(pvs, "ocr_roi", lambda _p, _f, roi: [("The Cambridge Five", 0.95, [0.84, 0.08])] if roi[0] > 0.7 else [])
+    monkeypatch.setattr(pvs, "read_floating_event_card", lambda _p, _f: None)
+    monkeypatch.setattr(
+        pvs,
+        "_preinject_missile_envy_stolen_card",
+        lambda _eng, _sh, cid, ussr_hl_cid=None: preinjected.append((int(cid), ussr_hl_cid)) or True,
+    )
+
+    def fake_req(url, payload=None):
+        if url.endswith("/ensure_card_in_hand"):
+            return {"ok": True}
+        if url.endswith("/legal_actions"):
+            return {"actions": [{"target_card_id": 104, "flat_action_id": 103, "action_name": "SelectCard #104"}]}
+        if url.endswith("/commit_action"):
+            committed_hl.append(int(payload["flat_action_id"]))
+            return {"record": {"action_name": "SelectCard #104 (The Cambridge Five)", "vp": -5, "defcon": 3}}
+        if url.endswith("/summary"):
+            return {"phase": "HEADLINE", "decision_player": "US", "decision_type": "SELECT_OP_MODE", "resolving_card_id": 0}
+        raise AssertionError(f"unexpected {url}")
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    shadow = {
+        "turn": 5,
+        "phase": "HEADLINE",
+        "decision_player": "USSR",
+        "decision_type": "SELECT_CARD",
+        "us_hand": [{"id": 69}, {"id": 63}],
+        "ussr_hand": [{"id": 104}, {"id": 90}],
+        "history": [{"side": "US", "action_name": "SelectCard #49 (Missile Envy)"}],
+    }
+    ok = pvs._align_shadow_to_us_event(
+        "http://hud",
+        "http://eng",
+        None,
+        np.zeros((100, 100, 3), dtype=np.uint8),
+        {},
+        {"turn": 5},
+        shadow,
+        pre_stolen_cid_hint=28,
+    )
+    assert ok is True
+    assert preinjected == [(28, 104)]
+    assert committed_hl == [103]
+
+
 def test_match10_headline_artwork_text_prefix_match_reagan_bombs_libya(monkeypatch):
     from scripts import play_ussr_vs_steam_ai as pussr
 
