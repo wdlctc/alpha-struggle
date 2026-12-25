@@ -6925,7 +6925,9 @@ def test_headline_missile_envy_preinjects_wrapped_ask_not_card(monkeypatch):
             "vp": 14,
             "defcon": 3,
             "us_hand": [49, 62, 66, 72, 10, 54, 74, 59, 3],
-            "ussr_hand": [55, 1, 2, 4, 5, 7, 8, 9, 11],
+            # Include a 4-Ops dummy card (#23 Marshall Plan) in USSR's guessed hand!
+            # Without capping ops <= 3, ts_engine would force Missile Envy to steal #23 instead of #77!
+            "ussr_hand": [55, 23, 1, 2, 4, 5, 7, 8, 9],
             "preserve_existing": False,
         }
     )
@@ -6934,16 +6936,20 @@ def test_headline_missile_envy_preinjects_wrapped_ask_not_card(monkeypatch):
     act_49 = next(a for a in leg_us if a.get("target_card_id") == 49)
     bridge.commit_action(int(act_49["flat_action_id"]))
 
-    ensured: list[int] = []
-
     def _fake_req(url: str, body=None, method="POST"):
         if url.endswith("/summary"):
             return bridge.summary()
         if url.endswith("/legal_actions"):
             return {"actions": bridge.legal_actions()}
         if url.endswith("/ensure_card_in_hand"):
-            ensured.append(int(body["card_id"]))
             return bridge.ensure_card_in_hand(body["side"], int(body["card_id"]))
+        if url.endswith("/sync_observed_hand"):
+            return bridge.sync_observed_hand(
+                body["side"],
+                body["card_ids"],
+                mark_known=bool(body.get("mark_known", False)),
+                preserve_min_size=bool(body.get("preserve_min_size", False)),
+            )
         if url.endswith("/commit_action"):
             return {"record": bridge.commit_action(int(body["flat_action_id"]))}
         if url.endswith("/sync_scalars"):
@@ -6962,8 +6968,10 @@ def test_headline_missile_envy_preinjects_wrapped_ask_not_card(monkeypatch):
         'Country...*',
     ]
     assert pvs._sync_ussr_from_gamelog_lines("http://mock", gl, bridge.summary()) is True
-    assert 77 in ensured, f"Expected #77 Ask Not pre-injected into USSR hand, got ensured={ensured}"
-    assert ensured.index(77) < ensured.index(55), f"Expected #77 injected BEFORE #55, got {ensured}"
+    # Shadow MUST now hand control directly to US resolving #77 ("Ask Not...") so our neural model picks discards!
+    sh_after = bridge.summary()
+    assert sh_after["decision_player"] == "US", f"Expected US to resolve #77 Ask Not, got {sh_after['decision_player']}"
+    assert int(sh_after["resolving_card_id"]) == 77, f"Expected resolving_card_id=77, got {sh_after['resolving_card_id']}"
 
 
 

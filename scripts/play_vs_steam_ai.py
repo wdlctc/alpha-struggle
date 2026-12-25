@@ -905,6 +905,62 @@ def _detect_un_intervention_for_ussr_modal(
     return "unintervention" in sub_flat or "unintervent" in sub_flat
 
 
+def _preinject_missile_envy_stolen_card(
+    engine_url: str,
+    shadow: dict[str, Any],
+    stolen_cid: int,
+    ussr_hl_cid: int | None = None,
+) -> bool:
+    """Ensure `stolen_cid` is in USSR's shadow hand AND cap all other non-Headline USSR shadow cards
+    to `ops <= ops(stolen_cid)` so `ts_engine` Missile Envy (#49) ALWAYS hands US the real stolen
+    card event (e.g. #77 Ask Not What Your Country Can Do For You...) instead of stealing a higher-Ops
+    4-Op dummy card from USSR's guessed hand!"""
+    stolen_ops = int(CARDS_BY_ID.get(int(stolen_cid), {}).get("ops", 3))
+    us_ids = {int(c["id"]) for c in (shadow.get("us_hand") or [])}
+    cur_ussr = [int(c["id"]) for c in (shadow.get("ussr_hand") or [])]
+    higher_dummies = [
+        c
+        for c in cur_ussr
+        if c != int(stolen_cid)
+        and (ussr_hl_cid is None or c != int(ussr_hl_cid))
+        and int(CARDS_BY_ID.get(c, {}).get("ops", 0)) > stolen_ops
+    ]
+    if higher_dummies:
+        keep: list[int] = [c for c in cur_ussr if c not in higher_dummies]
+        if int(stolen_cid) not in keep:
+            keep.append(int(stolen_cid))
+        if ussr_hl_cid is not None and int(ussr_hl_cid) not in keep:
+            keep.append(int(ussr_hl_cid))
+        # Pad evicted higher-Ops dummy slots with valid <= stolen_ops non-scoring cards so USSR hand size never shrinks
+        excl_pad = set(keep) | us_ids | {6, 49} | _era_excluded_card_ids(int(shadow.get("turn", 10)))
+        for cand_c in range(1, 111):
+            if len(keep) >= len(cur_ussr):
+                break
+            if cand_c in excl_pad:
+                continue
+            c_ops = int(CARDS_BY_ID.get(cand_c, {}).get("ops", 0))
+            if 1 <= c_ops <= stolen_ops:
+                keep.append(cand_c)
+                excl_pad.add(cand_c)
+        _req(
+            f"{engine_url}/sync_observed_hand",
+            {"side": "USSR", "card_ids": keep, "mark_known": False, "preserve_min_size": False},
+        )
+        print(
+            f"[vs_ai] Capped USSR shadow hand ops <= {stolen_ops} (evicted {higher_dummies}) & injected Missile Envy card #{stolen_cid}",
+            flush=True,
+        )
+        return True
+    ens_st = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": int(stolen_cid)})
+    if ens_st.get("ok", True):
+        print(
+            f"[vs_ai] Pre-injected Headline Missile Envy stolen card #{stolen_cid} ({CARDS_BY_ID.get(int(stolen_cid), {}).get('name', '?')}) into USSR shadow hand",
+            flush=True,
+        )
+        return True
+    return False
+
+
 def _sync_ussr_from_gamelog_lines(
     engine_url: str,
     lines: list[str],
@@ -986,12 +1042,7 @@ def _sync_ussr_from_gamelog_lines(
                     if me_stolen_cid is not None:
                         break
             if me_stolen_cid is not None:
-                ens_st = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": me_stolen_cid})
-                if ens_st.get("ok", True):
-                    print(
-                        f"[vs_ai] Pre-injected Headline Missile Envy stolen card #{me_stolen_cid} ({CARDS_BY_ID.get(me_stolen_cid, {}).get('name', '?')}) into USSR shadow hand",
-                        flush=True,
-                    )
+                _preinject_missile_envy_stolen_card(engine_url, shadow, me_stolen_cid, ussr_hl_cid=int(cid))
         ens = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": cid})
         if not ens.get("ok", True):
             print(f"[vs_ai] Refused USSR Headline #{cid}: {ens}", flush=True)
@@ -2564,12 +2615,7 @@ def _align_shadow_to_us_event(
                     if fc_pre_me is not None:
                         pre_stolen_cid = int(fc_pre_me[0])
                         if pre_stolen_cid not in us_hand_ids and pre_stolen_cid != ussr_hl_cid and pre_stolen_cid != 49:
-                            ens_pre = _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": pre_stolen_cid})
-                            if ens_pre.get("ok", True):
-                                print(
-                                    f"[vs_ai] Pre-injected Missile Envy stolen card #{pre_stolen_cid} ({CARDS_BY_ID.get(pre_stolen_cid, {}).get('name', '?')}) into USSR shadow hand",
-                                    flush=True,
-                                )
+                            _preinject_missile_envy_stolen_card(engine_url, shadow, pre_stolen_cid, ussr_hl_cid=ussr_hl_cid)
                 except Exception:
                     pass
             if ussr_hl_cid is not None:
