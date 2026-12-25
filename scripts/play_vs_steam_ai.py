@@ -1666,13 +1666,42 @@ def _right_menu_ocr_ready(right_items: list[tuple[str, float, list[float]]]) -> 
 
     NEVER relies on `_has_right_action_menu(frame)` color saturation, because the bare map's red
     China flag / yellow Asia countries inside [0.72..0.98, 0.26..0.58] false-positive on that check.
+    Also rejects lingering right-edge effect-icon tooltip text (e.g. De Gaulle's 'Remove 2 US Influence in France')!
     """
-    cur_right_txt = " ".join(t.lower() for t, _, _ in right_items)
-    cur_right_flat = "".join(ch for ch in cur_right_txt if ch.isalnum())
-    return any(
-        k in cur_right_txt or k in cur_right_flat
-        for k in ("influence", "lnfluence", "nfluence", "coup", "realign", "space", "resolve", "playevent", "operations", "conduct")
+    _BAD_TOOLTIP_KWS = (
+        "defense",
+        "summary",
+        "result",
+        "failed",
+        "success",
+        "military",
+        "remove",
+        "usinfluence",
+        "ussrinfluence",
+        "infrance",
     )
+    _MENU_KWS = (
+        "placeinfluence",
+        "placelnfluence",
+        "placenfluence",
+        "coupattempt",
+        "realignment",
+        "spacerace",
+        "resolveevent",
+        "playevent",
+        "conductoperations",
+        "operations",
+        "coup",
+        "realign",
+    )
+    for t, _, _ in right_items:
+        tl = str(t).lower()
+        tf = "".join(ch for ch in tl if ch.isalnum())
+        if not tf or any(b in tf for b in _BAD_TOOLTIP_KWS):
+            continue
+        if any(k in tl or k in tf for k in _MENU_KWS):
+            return True
+    return False
 
 
 def _safe_gamelog_header_click_x(x0: float, x1: float, cx: float) -> float:

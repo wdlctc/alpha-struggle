@@ -226,7 +226,25 @@ def _match_right_button(items: list[tuple[str, float, list[float]]], semantic_ke
                 continue
             tl = text.lower()
             tflat = re.sub(r"[^a-z0-9]", "", tl)
-            if any(bad in tflat for bad in ("defense", "summary", "result", "failed", "success", "military")):
+            if any(
+                bad in tflat
+                for bad in (
+                    "defense",
+                    "summary",
+                    "result",
+                    "failed",
+                    "success",
+                    "military",
+                    "remove",
+                    "usinfluence",
+                    "ussrinfluence",
+                    "infrance",
+                    "add1",
+                    "add2",
+                    "add3",
+                    "add4",
+                )
+            ):
                 continue
             if kw in tl or kw_flat in tflat:
                 return text, cxy

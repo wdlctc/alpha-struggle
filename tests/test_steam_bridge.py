@@ -7219,6 +7219,29 @@ def test_match10_headline_artwork_text_prefix_match_reagan_bombs_libya(monkeypat
     assert ussr_hl == 87  # The Reformer*
 
 
+def test_match11_right_menu_ignores_de_gaulle_tooltip_influence_text():
+    from scripts import auto_play_steam as aps
+    from scripts import play_vs_steam_ai as pvs
+
+    # Exact Match-11 T1 AR5 OCR from lingering #17 De Gaulle Leads France* effect-icon tooltip:
+    # MUST NOT trigger `_right_menu_ocr_ready` or `_match_right_button(..., "op_mode_influence")`!
+    tooltip_items = [
+        ("DE GAULLE LEADS FRANCE*", 0.99, [0.91, 0.30]),
+        ("Remove 2 US Influence inFrance,", 0.96, [0.927, 0.437]),
+        ("add 1 USSR Influence in France.", 0.95, [0.927, 0.465]),
+    ]
+    assert pvs._right_menu_ocr_ready(tooltip_items) is False
+    assert aps._match_right_button(tooltip_items, "op_mode_influence") is None
+    assert aps._match_right_button(tooltip_items, "play_mode_ops_influence") is None
+
+    # Real Playdek right-side Place Influence button STILL matches cleanly!
+    real_menu = [("Place Influence", 0.99, [0.879, 0.355]), ("Coup Attempt", 0.98, [0.879, 0.487])]
+    assert pvs._right_menu_ocr_ready(real_menu) is True
+    hit = aps._match_right_button(real_menu, "op_mode_influence")
+    assert hit is not None and hit[0] == "Place Influence"
+
+
+
 
 
 
