@@ -3049,6 +3049,17 @@ def _restore_map_pan(hud_url: str, pan_dir: str | None) -> bool:
             if f_chk is None:
                 break
             cur_dy = detect_camera_dy(f_chk)
+            if attempt == 0 and cur_dy == 0.0:
+                # Exact 0.0 on attempt 0 means the Europe ocean banner was occluded (e.g. fading Banner Continue
+                # or modal) — wait once for it to clear, and NEVER falsely report 'centered after 0 drags' while
+                # the camera is still panned!
+                time.sleep(0.50)
+                f_chk2 = _capture_raw(hud_url)
+                if f_chk2 is not None:
+                    cur_dy = detect_camera_dy(f_chk2)
+                if cur_dy == 0.0:
+                    print("[vs_ai] Map camera Europe banner occluded (dy=0.0) -> deferring camera restore", flush=True)
+                    return False
             if abs(cur_dy) < 0.015:
                 print(f"[vs_ai] Map camera centered (dy={cur_dy:+.4f}) after {attempt} drag(s)", flush=True)
                 return True
@@ -5294,6 +5305,20 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             h_d, w_d = frame.shape[:2]
                             cx_d = round(0.5 + (0.954 - 0.5) * min(1.0, (4.0 / 3.0) / max(float(w_d) / float(h_d), 0.5)), 4)
                             _req(f"{hud_url}/api/click_norm", {"nx": cx_d, "ny": 0.420, "label": "Recover Stuck SetDEFCON Checkmark"})
+                    elif waits >= 20 and hud.get("active_side") == "US" and "waiting" not in top_flat:
+                        # Shadow jumped ahead to AR+1 USSR while Steam is still actively waiting on US AR{live_ar}
+                        # (e.g. a failed drag or panned camera obscuring 'Play Your Action Round') -> restore camera
+                        # & re-import live Steam state so US never spins until timeout!
+                        print(
+                            f"[vs_ai] Shadow AR{sh_ar} ahead of live US AR{live_ar} after {waits} waits -> restoring camera & re-importing live state!",
+                            flush=True,
+                        )
+                        try:
+                            import_live_steam_state(hud_url, engine_url)
+                            waits = 0
+                            continue
+                        except Exception as exc:
+                            print(f"[vs_ai] Live AR re-import failed ({exc})", flush=True)
                 time.sleep(0.50)
                 continue
 
@@ -6140,7 +6165,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     "",
                     " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.16, 0.16, 0.84, 0.34])),
                 )
-                if any(k in trap_hdr for k in ("breaktrap", "dragcardtotarget", "quagmire", "beartrap")):
+                if any(k in trap_hdr for k in ("breaktrap", "dragcardtotarget", "quagmire")) and "beartrap" not in trap_hdr:
                     is_trap_modal = True
                     if "QUAGMIRE_ACTIVE" not in (shadow.get("active_effects") or []):
                         _req(f"{engine_url}/sync_active_effects", {"active_card_ids": [42], "clear_missing": False})
