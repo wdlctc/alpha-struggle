@@ -7241,6 +7241,38 @@ def test_match11_right_menu_ignores_de_gaulle_tooltip_influence_text():
     assert hit is not None and hit[0] == "Place Influence"
 
 
+def test_match12_quagmire_failure_modal_and_salt_recover_button(monkeypatch):
+    from alpha_struggle.steam_bridge.playdek_ui import classify_playdek_modal, match_event_choice_button
+    from scripts import play_ussr_vs_steam_ai as pussr
+
+    # 1. Exact Match-12 T8 AR1 Playdek Quagmire modal (Playdek prints 'BEAR TRAP' header + 'QUAGMIRE*' +
+    #    discarded 'OPEC' + 'FAILURE..') MUST classify as 'trap_result' and extract discarded #61 OPEC (NOT #42)!
+    q_lines = [
+        "BEAR TRAP",
+        "Drag card to target field to attempt to break trap. Scoring cards ignore trap.",
+        "QUAGMIRE*",
+        "OPEC",
+        "FAILURE..",
+        "★3★",
+        "★3★",
+    ]
+    assert classify_playdek_modal(q_lines) == "trap_result"
+
+    dummy = np.zeros((900, 1600, 3), dtype=np.uint8)
+    monkeypatch.setattr(pussr, "ocr_roi", lambda _p, _f, _roi: [(ln, 0.99, [0.5, 0.3]) for ln in q_lines])
+    monkeypatch.setattr(pussr, "count_playdek_die_pips", lambda _f, roi=None: 5)
+    kind, _ls, cid, _cty, d1, _d2 = pussr._inspect_modal(None, dummy, turn=8, roller_side="US")
+    assert kind == "trap_result"
+    assert cid == 61  # OPEC (NOT #42 Quagmire!)
+    assert d1 == 5
+
+    # 2. Exact Match-12 T8 AR4 SALT Negotiations 'Recover Wargames' button matches event_confirm_card!
+    salt_items = [("To U.S.A.", 0.92, [0.91, 0.36]), ("Recover Wargames", 0.97, [0.879, 0.421])]
+    hit = match_event_choice_button(salt_items, "event_confirm_card")
+    assert hit is not None and hit[0] == "Recover Wargames"
+
+
+
 
 
 

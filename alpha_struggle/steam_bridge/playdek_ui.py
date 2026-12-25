@@ -987,7 +987,7 @@ def classify_playdek_modal(modal_lines: list[str]) -> str | None:
             return "olympic_result"
     if "summit" in flat and any(k in flat for k in ("result", "wins", "victory", "tie")):
         return "summit_result"
-    if any(k in flat for k in ("quagmire", "beartrap")) and any(k in flat for k in ("escaped", "remains", "result", "failed", "success")):
+    if any(k in flat for k in ("quagmire", "beartrap")) and any(k in flat for k in ("escaped", "remains", "result", "failed", "failure", "success")):
         return "trap_result"
     if any(k in flat for k in ("opponentshand", "ussrhand", "ushand", "revealedhand", "soviethand", "americanhand")):
         return "view_hand"
@@ -1036,7 +1036,7 @@ def match_event_choice_button(
         "region_africa": ("africa",),
         "region_central_america": ("central america",),
         "region_south_america": ("south america",),
-        "event_confirm_card": ("give", "exchange", "trade", "swap", "take", "retrieve", "add to hand", "draw", "discard", "select", "return", "reveal", "play event", "play", "confirm"),
+        "event_confirm_card": ("give", "exchange", "trade", "swap", "take", "retrieve", "recover", "add to hand", "draw", "discard", "select", "return", "reveal", "play event", "play", "confirm"),
     }
 
     if semantic_key.startswith("defcon_"):

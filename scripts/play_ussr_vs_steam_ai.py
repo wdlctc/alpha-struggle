@@ -236,19 +236,20 @@ def _inspect_modal(
         cm_chk = match_country_name(s_clean)
         return cm_chk is not None and (country_id is None or cm_chk == country_id)
 
+    excl_modal_cards = excl | ({42, 44} if kind == "trap_result" else set())
     for idx, ln in enumerate(lines):
         if cid is None and kind != "scoring_result":
             if _is_target_country_line(ln):
                 continue
-            c_hit = _match_card_id(ln, excluded_ids=excl, min_score=0.78)
+            c_hit = _match_card_id(ln, excluded_ids=excl_modal_cards, min_score=0.78)
             if c_hit is not None:
                 cid = c_hit
             elif idx + 1 < len(lines) and not _is_target_country_line(lines[idx + 1]):
-                c_hit2 = _match_card_id(f"{ln} {lines[idx+1]}", excluded_ids=excl, min_score=0.80)
+                c_hit2 = _match_card_id(f"{ln} {lines[idx+1]}", excluded_ids=excl_modal_cards, min_score=0.80)
                 if c_hit2 is not None:
                     cid = c_hit2
                 elif idx + 2 < len(lines) and not _is_target_country_line(lines[idx + 2]):
-                    c_hit3 = _match_card_id(" ".join(lines[idx : idx + 3]), excluded_ids=excl, min_score=0.80)
+                    c_hit3 = _match_card_id(" ".join(lines[idx : idx + 3]), excluded_ids=excl_modal_cards, min_score=0.80)
                     if c_hit3 is not None:
                         cid = c_hit3
     die1: int | None = None
@@ -260,6 +261,11 @@ def _inspect_modal(
     elif kind in ("coup_result", "war_result", "space_result", "trap_result"):
         if kind == "space_result":
             die1 = count_playdek_die_pips(frame, roi=(0.838, 0.585, 0.892, 0.656))
+        elif kind == "trap_result":
+            die1 = count_playdek_die_pips(frame, roi=(0.62, 0.28, 0.78, 0.50))
+            if die1 is None:
+                die1 = count_playdek_die_pips(frame)
+            die1 = _parse_trap_escape_outcome(lines, die1)
         else:
             die1 = count_playdek_die_pips(frame)
             if die1 is None and kind == "war_result":
@@ -1505,11 +1511,16 @@ def run_ussr_vs_steam_ai(
             or str(w_die.get("roll_type", "")).upper() == "TURN_CLEANUP"
             or (bool(w_die) and str(w_die.get("actor", "")).upper() == "NONE")
             or (
-                hud.get("turn") is not None
-                and int(hud["turn"]) == int(shadow["turn"]) + 1
-                and int(shadow.get("ar", 0)) >= 6
-                and (bool(hud.get("is_headline")) or "headline" in top_flat)
-                and shadow.get("phase") != "SETUP"
+                int(shadow.get("ar", 0)) >= 6
+                and shadow.get("phase") == "ACTION_ROUND"
+                and (
+                    (
+                        hud.get("turn") is not None
+                        and int(hud["turn"]) == int(shadow["turn"]) + 1
+                        and (bool(hud.get("is_headline")) or "headline" in top_flat)
+                    )
+                    or "selectacardtoheadline" in top_flat
+                )
             )
         ):
             # If Steam jumped straight from US's final AR6/AR7 to Turn T+1 Headline before we synced US's last card
@@ -2466,6 +2477,57 @@ def run_ussr_vs_steam_ai(
                     time.sleep(0.45)
                     continue
 
+            # Match-12 T6 AR6 regression: when US plays `#107 Che` triggering USSR's free Coup(s) on US's AR,
+            # Playdek shows floating `#107 Che` at `[0.64..0.80, 0.66..0.83]` (either map coup target prompt or
+            # pre-opened `MILITARY COUP IN <COUNTRY>` + `Result Preview` + `Do Not Coup` modal) while shadow
+            # still expects `US SELECT_CARD`! Advance shadow straight into USSR's Che Coup (or die roll)!
+            if (
+                shadow.get("phase") == "ACTION_ROUND"
+                and shadow.get("decision_type") == "SELECT_CARD"
+                and "waitingforopponent" not in top_flat
+                and waits >= 2
+            ):
+                excl_che = _era_excluded_card_ids(int(shadow["turn"]))
+                flt_che_items = ocr_roi(perceptor, frame, [0.64, 0.66, 0.80, 0.83])
+                flt_che_txt = " ".join(t for t, _, _ in flt_che_items)
+                if flt_che_txt and _match_card_id(flt_che_txt, excluded_ids=excl_che, min_score=0.72) == 107:
+                    bot_che = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.76, 0.65, 0.99, 0.79]))
+                    mdl_che = ocr_roi(perceptor, frame, [0.18, 0.14, 0.85, 0.50])
+                    mdl_che_flat = re.sub(r"[^a-z]", "", " ".join(t.lower() for t, _, _ in mdl_che))
+                    if "donotcoup" in re.sub(r"[^a-z]", "", bot_che) or ("militarycoup" in mdl_che_flat and "resultpreview" in mdl_che_flat) or "coup" in top_flat:
+                        print(
+                            f"[vs_ai_ussr] Detected US-triggered floating #107 (Che) Coup prompt -> advancing shadow to USSR Che Coup!",
+                            flush=True,
+                        )
+                        _req(f"{engine_url}/ensure_card_in_hand", {"side": "US", "card_id": 107, "force_from_opp": True})
+                        _commit_legal(
+                            engine_url,
+                            lambda a: a.get("ui_intent") == "select_card" and a.get("target_card_id") == 107,
+                            "US Floating #107 Che",
+                        )
+                        _commit_legal(
+                            engine_url,
+                            lambda a: a.get("semantic_button") == "play_mode_event",
+                            "US #107 Che Event",
+                        )
+                        if "militarycoup" in mdl_che_flat and "resultpreview" in mdl_che_flat:
+                            che_cty: int | None = None
+                            for ln_c, _, _ in mdl_che:
+                                m_cc = re.search(r"coup\s+in\s+([A-Za-z\s/\-\.]+)$", ln_c.strip(), flags=re.IGNORECASE)
+                                if m_cc:
+                                    che_cty = match_country_name(m_cc.group(1).strip())
+                                    if che_cty is not None:
+                                        break
+                            if che_cty is not None:
+                                _commit_legal(
+                                    engine_url,
+                                    lambda a, tc=int(che_cty): a.get("ui_intent") == "country" and a.get("target_country_id") == tc,
+                                    f"USSR Che Preselected Coup #{che_cty}",
+                                )
+                        waits = 0
+                        time.sleep(0.45)
+                        continue
+
             # If Steam already returned turn to USSR for the NEXT AR/Turn (remember USSR acts FIRST in every AR,
             # so `AR X: USSR` with hud_ar == shadow_ar means USSR's OWN AR X hasn't finished on Steam yet —
             # US has ONLY finished shadow_ar when Steam advances to `hud_ar > shadow_ar`, `hud_turn > shadow_turn`,
@@ -2490,10 +2552,16 @@ def run_ussr_vs_steam_ai(
             steam_advanced_past_us = (
                 "endofturn" in top_flat
                 or (
-                    hud_t is not None
-                    and hud_t == int(shadow["turn"]) + 1
-                    and int(shadow.get("ar", 0)) >= 6
-                    and (bool(hud.get("is_headline")) or "headline" in top_flat)
+                    int(shadow.get("ar", 0)) >= 6
+                    and shadow.get("phase") == "ACTION_ROUND"
+                    and (
+                        (
+                            hud_t is not None
+                            and hud_t == int(shadow["turn"]) + 1
+                            and (bool(hud.get("is_headline")) or "headline" in top_flat)
+                        )
+                        or "selectacardtoheadline" in top_flat
+                    )
                 )
                 or (hud_ar is not None and hud_ar > int(shadow["ar"]))
                 or (
@@ -2811,12 +2879,16 @@ def run_ussr_vs_steam_ai(
                 f_glc_sc = _ensure_gamelog_popups_closed(hud_url, frame, reason="before_ussr_select_card")
                 if f_glc_sc is not None:
                     frame = f_glc_sc
-            scan_roi = [0.12, 0.50, 0.88, 0.72] if is_opp_hand_pick else [0.06, 0.77, 0.94, 0.95]
+            # Match-12 T8 AR7 regression: for Aldrich Ames (#98) revealed US hand, keep scan_roi strictly ABOVE
+            # the floating card dock (y<=0.69) and ALWAYS exclude #98 (Aldrich Ames itself!) & #6 (China Card)!
+            scan_roi = [0.12, 0.48, 0.88, 0.69] if is_opp_hand_pick else [0.06, 0.77, 0.94, 0.95]
             raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, scan_roi)]
             clean_cards = _dedup_cards(raw_cards)
+            if is_opp_hand_pick:
+                clean_cards = [c for c in clean_cards if int(c["card_id"]) not in (6, 98)]
             if is_opp_hand_pick and clean_cards:
-                # Sync US's ACTUAL revealed hand cards to shadow (never USSR's hand!)
-                opp_cids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
+                # Sync US's ACTUAL revealed hand cards to shadow (never USSR's hand and never floating #98!)
+                opp_cids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) not in (6, 98)]
                 if opp_cids and want_cid not in opp_cids and waits < 2:
                     print(
                         f"[vs_ai_ussr] Aldrich Ames revealed US hand ({len(opp_cids)} cards): {[c['name'] for c in clean_cards]} -> syncing US hand!",
