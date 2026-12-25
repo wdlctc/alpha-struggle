@@ -40,6 +40,7 @@ from alpha_struggle.steam_bridge.playdek_ui import (
     count_playdek_die_pips,
     count_two_playdek_dice,
     detect_camera_dy,
+    detect_camera_offset,
     detect_defcon_from_top_bar,
     find_floating_event_card_xy,
     find_modal_confirm_xy,
@@ -1998,14 +1999,15 @@ def run_ussr_vs_steam_ai(
                                 break
                     if retry_cid is not None and str(retry_cid) in countries:
                         rx, ry = countries[str(retry_cid)]
-                        c_dy = detect_camera_dy(frame)
+                        c_dx, c_dy = detect_camera_offset(frame)
                         c_dy, p_d = _pan_map_for_country(hud_url, ry, c_dy)
+                        rx_adj = max(0.02, min(0.98, rx + c_dx))
                         ry_adj = max(0.08, min(0.77, ry + c_dy))
                         print(
-                            f"[vs_ai_ussr] Missed USSR influence click ({top_txt[:40]!r}) -> re-clicking #{retry_cid} ({rx:.3f}, {ry_adj:.3f})",
+                            f"[vs_ai_ussr] Missed USSR influence click ({top_txt[:40]!r}) -> re-clicking #{retry_cid} ({rx_adj:.3f}, {ry_adj:.3f})",
                             flush=True,
                         )
-                        _req(f"{hud_url}/api/click_norm", {"nx": rx, "ny": ry_adj, "label": f"Retry Missed #{retry_cid}"})
+                        _req(f"{hud_url}/api/click_norm", {"nx": rx_adj, "ny": ry_adj, "label": f"Retry Missed #{retry_cid}"})
                         if p_d is not None:
                             _restore_map_pan(hud_url, p_d)
                         waits = 0
@@ -2098,14 +2100,15 @@ def run_ussr_vs_steam_ai(
                         )
                         if c5_pick is not None:
                             rx, ry = countries[str(c5_pick)]
-                            c_dy = detect_camera_dy(frame)
+                            c_dx, c_dy = detect_camera_offset(frame)
                             c_dy, p_d = _pan_map_for_country(hud_url, ry, c_dy)
+                            rx_adj = max(0.02, min(0.98, rx + c_dx))
                             ry_adj = max(0.08, min(0.77, ry + c_dy))
                             print(
-                                f"[vs_ai_ussr] Recovering fizzled Cambridge Five (#104, revealed={rev_sc}) -> clicking #{c5_pick} ({COUNTRIES_BY_ID[c5_pick]['name']}) ({rx:.3f}, {ry_adj:.3f})",
+                                f"[vs_ai_ussr] Recovering fizzled Cambridge Five (#104, revealed={rev_sc}) -> clicking #{c5_pick} ({COUNTRIES_BY_ID[c5_pick]['name']}) ({rx_adj:.3f}, {ry_adj:.3f})",
                                 flush=True,
                             )
-                            _req(f"{hud_url}/api/click_norm", {"nx": rx, "ny": ry_adj, "label": f"Cambridge Five #{c5_pick}"})
+                            _req(f"{hud_url}/api/click_norm", {"nx": rx_adj, "ny": ry_adj, "label": f"Cambridge Five #{c5_pick}"})
                             if p_d is not None:
                                 _restore_map_pan(hud_url, p_d)
                             waits = 0
@@ -2506,14 +2509,15 @@ def run_ussr_vs_steam_ai(
                     )
                     if c5_pick is not None:
                         rx, ry = countries[str(c5_pick)]
-                        c_dy = detect_camera_dy(frame)
+                        c_dx, c_dy = detect_camera_offset(frame)
                         c_dy, p_d = _pan_map_for_country(hud_url, ry, c_dy)
+                        rx_adj = max(0.02, min(0.98, rx + c_dx))
                         ry_adj = max(0.08, min(0.77, ry + c_dy))
                         print(
-                            f"[vs_ai_ussr] Recovering skipped Cambridge Five (#104, revealed={rev_sc}) -> clicking #{c5_pick} ({COUNTRIES_BY_ID[c5_pick]['name']}) ({rx:.3f}, {ry_adj:.3f})",
+                            f"[vs_ai_ussr] Recovering skipped Cambridge Five (#104, revealed={rev_sc}) -> clicking #{c5_pick} ({COUNTRIES_BY_ID[c5_pick]['name']}) ({rx_adj:.3f}, {ry_adj:.3f})",
                             flush=True,
                         )
-                        _req(f"{hud_url}/api/click_norm", {"nx": rx, "ny": ry_adj, "label": f"Cambridge Five #{c5_pick}"})
+                        _req(f"{hud_url}/api/click_norm", {"nx": rx_adj, "ny": ry_adj, "label": f"Cambridge Five #{c5_pick}"})
                         if p_d is not None:
                             _restore_map_pan(hud_url, p_d)
                         waits = 0
@@ -3105,14 +3109,14 @@ def run_ussr_vs_steam_ai(
             if int(shadow.get("resolving_card_id") or 0) != 104 and cambridge5_allowed_cids:
                 cambridge5_allowed_cids = set()
 
-            cam_dy = detect_camera_dy(frame)
+            cam_dx, cam_dy = detect_camera_offset(frame)
             if abs(cam_dy) >= 0.075:
                 init_dy = cam_dy
                 restored = _restore_map_pan(hud_url, "down" if cam_dy > 0 else "up")
                 f_rec = _capture_raw(hud_url)
                 if f_rec is not None:
                     frame = f_rec
-                    cam_dy = detect_camera_dy(frame)
+                    cam_dx, cam_dy = detect_camera_offset(frame)
                 if not restored and abs(cam_dy - init_dy) < 0.015 and cam_dy > 0.125:
                     cam_dy = 0.0
 
@@ -3141,18 +3145,19 @@ def run_ussr_vs_steam_ai(
                 cam_dy, p_dir = _pan_map_for_country(hud_url, ny, cam_dy)
                 if p_dir is not None:
                     last_pan_dir = p_dir
+                nx_adj = max(0.02, min(0.98, nx + cam_dx))
                 ny_adj = max(0.08, min(0.77, ny + cam_dy))
                 n_clicks = max(1, int(prop.get("click_count", 1)))
                 win_p = (1.0 - float(prop.get("us_win_prob", 0.5))) * 100.0
                 print(
                     f"[vs_ai_ussr] [USSR T{prop['turn']} AR{prop['ar']}] {prop['action_name']} "
-                    f"(x{n_clicks}, dy={cam_dy:+.3f}) -> ({nx:.3f},{ny_adj:.3f}) | USSR win {win_p:.1f}%",
+                    f"(x{n_clicks}, dx={cam_dx:+.3f}, dy={cam_dy:+.3f}) -> ({nx_adj:.3f},{ny_adj:.3f}) | USSR win {win_p:.1f}%",
                     flush=True,
                 )
                 for ci in range(n_clicks):
                     if ci > 0:
                         time.sleep(0.22)
-                    _req(f"{hud_url}/api/click_norm", {"nx": nx, "ny": ny_adj, "label": prop["action_name"]})
+                    _req(f"{hud_url}/api/click_norm", {"nx": nx_adj, "ny": ny_adj, "label": prop["action_name"]})
                 _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
                 last_cid = cid_s
                 steps += 1

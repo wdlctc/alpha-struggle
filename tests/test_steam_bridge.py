@@ -6266,11 +6266,11 @@ def test_read_board_preserves_valid_cam_dy_on_tie_and_pan_drags_empty_ocean(monk
     from scripts import play_vs_steam_ai as pvs
 
     dummy = np.zeros((1280, 2048, 3), dtype=np.uint8)
-    monkeypatch.setattr(iss, "detect_camera_dy", lambda _f: 0.0113)
+    monkeypatch.setattr(iss, "detect_camera_offset", lambda _f: (0.0, 0.0113))
     monkeypatch.setattr(
         iss,
         "_count_detected_tiles",
-        lambda _f, _c, dy, max_base_ny=0.77: (38, 96.0) if abs(dy - 0.0113) < 1e-4 else (38, 94.0),
+        lambda _f, _c, dy, dx=0.0, max_base_ny=0.77: (38, 96.0) if abs(dy - 0.0113) < 1e-4 else (38, 94.0),
     )
     y_frame = np.zeros((1280, 2048, 3), dtype=np.uint8)
     for row in range(1280):
@@ -6510,6 +6510,48 @@ def test_is_own_just_played_card_modal_handles_multistep_resolve_event_first():
         ],
     }
     assert _is_own_just_played_card_modal(shadow_after_ussr, "coup_result", 105) == (False, 105)
+
+
+def test_detect_camera_offset_tracks_2d_horizontal_and_vertical_pan():
+    """Match 7 T2 AR3 regression: Playdek auto-panned horizontally by dx=-0.026, dy=+0.008 on
+    USSR Formosan Resolution*. detect_camera_offset MUST measure BOTH dx and dy accurately on
+    16:10 (Mac) and 4:3 (Windows) so neither board alignment nor country clicks miss by 25px!"""
+    from alpha_struggle.steam_bridge.playdek_ui import _scale_center_x, detect_camera_offset
+
+    def _make_ocean_with_eu_banner(w: int, h: int, dx: float, dy: float) -> np.ndarray:
+        # Pale ocean canvas (low saturation, mid-bright BGR ~ (170, 155, 130))
+        img = np.full((h, w, 3), (170, 155, 130), dtype=np.uint8)
+        aspect = float(w) / float(h)
+        ref_y = 0.220 if aspect >= 1.48 else 0.2878
+        ref_x = _scale_center_x(0.2894, w, h)
+        bw = 0.072 * min(1.0, (4.0 / 3.0) / aspect)
+        bh = 0.024
+        cx = ref_x + dx
+        cy = ref_y + dy
+        x0, x1 = int(round((cx - bw / 2) * w)), int(round((cx + bw / 2) * w))
+        y0, y1 = int(round((cy - bh / 2) * h)), int(round((cy + bh / 2) * h))
+        xm = (x0 + x1) // 2
+        # Left half blue (US), right half red (USSR), dark outer border
+        img[y0:y1, x0:xm] = (210, 90, 30)
+        img[y0:y1, xm:x1] = (30, 40, 210)
+        img[y0 : y0 + 2, x0:x1] = (25, 25, 25)
+        img[y1 - 2 : y1, x0:x1] = (25, 25, 25)
+        return img
+
+    # 16:10 Mac unshifted
+    dx0, dy0 = detect_camera_offset(_make_ocean_with_eu_banner(1024, 640, 0.0, 0.0))
+    assert dx0 == 0.0 and dy0 == 0.0
+
+    # 16:10 Mac Match 7 horizontal+vertical shift (dx=-0.026, dy=+0.008)
+    dx1, dy1 = detect_camera_offset(_make_ocean_with_eu_banner(1024, 640, -0.026, 0.008))
+    assert abs(dx1 - (-0.026)) <= 0.003, f"Expected dx~-0.026, got {dx1}"
+    assert abs(dy1 - 0.008) <= 0.004, f"Expected dy~+0.008, got {dy1}"
+
+    # 4:3 Windows horizontal+vertical shift (dx=+0.024, dy=-0.050)
+    dx2, dy2 = detect_camera_offset(_make_ocean_with_eu_banner(1024, 768, 0.024, -0.050))
+    assert abs(dx2 - 0.024) <= 0.004, f"Expected dx~+0.024, got {dx2}"
+    assert abs(dy2 - (-0.050)) <= 0.004, f"Expected dy~-0.050, got {dy2}"
+
 
 
 

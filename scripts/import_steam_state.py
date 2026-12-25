@@ -31,6 +31,7 @@ if str(ROOT) not in sys.path:
 from alpha_struggle.steam_bridge.perception import ScreenPerceptor
 from alpha_struggle.steam_bridge.playdek_ui import (
     detect_camera_dy,
+    detect_camera_offset,
     find_modal_confirm_xy,
     has_center_card_preview,
     has_modal_confirm_circle,
@@ -276,13 +277,14 @@ def _count_detected_tiles(
     countries: dict[str, list[float]],
     dy: float,
     *,
+    dx: float = 0.0,
     max_base_ny: float = 0.77,
 ) -> tuple[int, float]:
-    """Fast (<2ms) count of populated countries & saturated controlled-tile fill score at vertical offset `dy`.
+    """Fast (<2ms) count of populated countries & saturated controlled-tile fill score at offset `(dx, dy)`.
 
-    Using a shared `max_base_ny` (comparing the exact same country set at `dy` vs `0.0`) prevents
-    southern edge countries (South Africa / Argentina) scrolling past `y=0.77` from biasing `dy=0.0`
-    higher than a genuine small camera shift like `dy=+0.0113`!
+    Using a shared `max_base_ny` (comparing the exact same country set at `(dx, dy)` vs `(0.0, 0.0)`) prevents
+    southern edge countries (South Africa / Argentina) scrolling past `y=0.77` from biasing `(0, 0)`
+    higher than a genuine camera shift like `dx=-0.026, dy=+0.008`!
     """
     h, w = frame.shape[:2]
     sx = float(w) / 1024.0
@@ -295,10 +297,11 @@ def _count_detected_tiles(
     for _cid_str, (nx, ny) in countries.items():
         if not (0.01 <= nx <= 0.99 and 0.12 <= ny <= max_base_ny):
             continue
+        nx_adj = nx + dx
         ny_adj = ny + dy
-        if not (0.08 <= ny_adj <= 0.78):
+        if not (0.01 <= nx_adj <= 0.99 and 0.08 <= ny_adj <= 0.78):
             continue
-        px, py = int(round(nx * w)), int(round(ny_adj * h))
+        px, py = int(round(nx_adj * w)), int(round(ny_adj * h))
         u_patch = frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px - dx_half) : max(1, px)]
         r_patch = frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px) : min(w, px + dx_half)]
         u_pres, _ = _detect_influence_tile(u_patch, "US")
@@ -354,15 +357,15 @@ def read_board_countries_from_frame(
     or France 5/0 down to `stability`) whenever it remains consistent with observed presence & control.
     """
     h, w = frame.shape[:2]
-    cam_dy = detect_camera_dy(frame)
-    # Cross-validate non-zero camera dy against unshifted dy=0.0 on the EXACT same country subset.
-    # Only discard `cam_dy` if unshifted dy=0.0 finds strictly more tiles (+3) OR decisively better
-    # controlled-tile centering (+12% fill) — NEVER discard a real small shift like dy=+0.0113 on a tie!
-    if cam_dy != 0.0:
-        hits_shifted, score_shifted = _count_detected_tiles(frame, countries, cam_dy, max_base_ny=0.74)
-        hits_zero, score_zero = _count_detected_tiles(frame, countries, 0.0, max_base_ny=0.74)
+    cam_dx, cam_dy = detect_camera_offset(frame)
+    # Cross-validate non-zero 2D camera offset (cam_dx, cam_dy) against unshifted (0.0, 0.0) on the EXACT
+    # same country subset. Only discard if unshifted finds strictly more tiles (+3) OR decisively better
+    # controlled-tile centering (+12% fill) — NEVER discard a real horizontal/vertical camera pan!
+    if cam_dx != 0.0 or cam_dy != 0.0:
+        hits_shifted, score_shifted = _count_detected_tiles(frame, countries, cam_dy, dx=cam_dx, max_base_ny=0.74)
+        hits_zero, score_zero = _count_detected_tiles(frame, countries, 0.0, dx=0.0, max_base_ny=0.74)
         if hits_zero > hits_shifted + 2 or (hits_zero >= hits_shifted and score_zero > score_shifted * 1.12):
-            cam_dy = 0.0
+            cam_dx, cam_dy = 0.0, 0.0
     out: dict[int, tuple[int, int]] = {}
     sx = float(w) / 1024.0
     sy = float(h) / 640.0
@@ -371,11 +374,12 @@ def read_board_countries_from_frame(
     dx_half = max(10, int(round(19.0 * sx)))
     for cid_str, (nx, ny) in countries.items():
         cid = int(cid_str)
+        nx_adj = nx + cam_dx
         ny_adj = ny + cam_dy
-        if not (0.01 <= nx <= 0.99 and 0.11 <= ny_adj <= 0.77):
+        if not (0.01 <= nx_adj <= 0.99 and 0.11 <= ny_adj <= 0.77):
             continue
         stab = int(COUNTRIES_BY_ID.get(cid, {}).get("stability", 1))
-        px, py = int(round(nx * w)), int(round(ny_adj * h))
+        px, py = int(round(nx_adj * w)), int(round(ny_adj * h))
         # Left half = US influence tile; right half = USSR influence tile (scaled for 1024x640, 2048x1280 Retina, etc.)
         us_patch = frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px - dx_half) : max(1, px)]
         ussr_patch = frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px) : min(w, px + dx_half)]

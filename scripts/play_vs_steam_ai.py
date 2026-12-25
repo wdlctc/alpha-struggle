@@ -36,6 +36,7 @@ from alpha_struggle.steam_bridge.playdek_ui import (
     count_two_playdek_dice,
     detect_active_effect_icon_slots,
     detect_camera_dy,
+    detect_camera_offset,
     detect_defcon_from_top_bar,
     extract_prompt_count,
     find_floating_event_card_xy,
@@ -2992,13 +2993,14 @@ def _resolve_unexpected_map_prompt(
         before_cnt = extract_prompt_count(cur_top)
         last_before_cnt = before_cnt
         cid_g = candidates[cand_idx]
-        cam_dy = detect_camera_dy(f)
+        cam_dx, cam_dy = detect_camera_offset(f)
         gx, gy = countries[str(cid_g)]
         cam_dy, panned_dir = _pan_map_for_country(hud_url, gy, cam_dy)
+        gx_adj = max(0.02, min(0.98, gx + cam_dx))
         gy_adj = max(0.09, min(0.768, gy + cam_dy))
         cname = COUNTRIES_BY_ID.get(cid_g, {}).get("name", f"#{cid_g}")
-        print(f"[vs_ai] Event {event_name} (rem={before_cnt}, dy={cam_dy:+.3f}) -> clicking #{cid_g} {cname} ({gx:.3f},{gy_adj:.3f})", flush=True)
-        _req(f"{hud_url}/api/click_norm", {"nx": gx, "ny": gy_adj, "label": f"Event {event_name}: {cname}"})
+        print(f"[vs_ai] Event {event_name} (rem={before_cnt}, dx={cam_dx:+.3f}, dy={cam_dy:+.3f}) -> clicking #{cid_g} {cname} ({gx_adj:.3f},{gy_adj:.3f})", flush=True)
+        _req(f"{hud_url}/api/click_norm", {"nx": gx_adj, "ny": gy_adj, "label": f"Event {event_name}: {cname}"})
         if panned_dir is not None:
             time.sleep(0.25)
             _restore_map_pan(hud_url, panned_dir)
@@ -5641,16 +5643,16 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 time.sleep(0.35)
                 continue
             burst = 0
-            cam_dy = detect_camera_dy(frame)
+            cam_dx, cam_dy = detect_camera_offset(frame)
             if abs(cam_dy) >= 0.075:
                 # Re-center severely drifted Playdek auto-camera (e.g. shifted south hiding East Germany/Poland!) before clicking;
-                # moderate offsets (|dy| < 0.075) are already compensated cleanly by `ny_adj = ny + cam_dy` + `_pan_map_for_country`.
+                # moderate offsets (|dy| < 0.075) are already compensated cleanly by `nx_adj = nx + cam_dx, ny_adj = ny + cam_dy`.
                 init_cam_dy = cam_dy
                 restored_ok = _restore_map_pan(hud_url, "down" if cam_dy > 0 else "up")
                 f_rec = _capture_raw(hud_url)
                 if f_rec is not None:
                     frame = f_rec
-                    cam_dy = detect_camera_dy(frame)
+                    cam_dx, cam_dy = detect_camera_offset(frame)
                 if not restored_ok and abs(cam_dy - init_cam_dy) < 0.015 and cam_dy > 0.125:
                     # Dragging the map did not budge a large positive feature (>+0.125) at all -> it's a static overlay/banner
                     # artifact (NOT a real panned camera; real 16:9 Nordics pan reaches +0.107); reset cam_dy=0.0!
@@ -5682,6 +5684,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 cam_dy, p_dir = _pan_map_for_country(hud_url, ny, cam_dy)
                 if p_dir is not None:
                     last_pan_dir = p_dir
+                nx_adj = max(0.02, min(0.98, nx + cam_dx))
                 ny_adj = max(0.09, min(0.768, ny + cam_dy))
                 # Pre-click legality guard for #66 Puppet Governments (requires US==0 && USSR==0):
                 # verify on the live (post-pan) Steam frame that the target country truly has NO influence chip!
@@ -5690,7 +5693,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if int(prop.get("resolving_card_id", 0)) == 66:
                     f_pg = _capture_raw(hud_url) if p_dir is not None else frame
                     if f_pg is not None:
-                        u_pg, r_pg = read_single_country_tile(perceptor, f_pg, nx, ny_adj, int(cid))
+                        u_pg, r_pg = read_single_country_tile(perceptor, f_pg, nx_adj, ny_adj, int(cid))
                         if u_pg > 0 or r_pg > 0:
                             print(
                                 f"[vs_ai] Puppet Governments target #{cid} ({prop['target_country_name']}) is NOT empty on Steam ({u_pg}/{r_pg}) -> syncing & re-querying model!",
@@ -5701,11 +5704,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             break
                 n_clicks = max(1, int(prop.get("click_count", 1)))
                 print(
-                    f"[vs_ai] [US T{turn} AR{prop['ar']}] {prop['action_name']} (x{n_clicks}, dy={cam_dy:+.3f}) -> ({nx:.3f},{ny_adj:.3f}) | US win {prop['us_win_prob']*100:.1f}%",
+                    f"[vs_ai] [US T{turn} AR{prop['ar']}] {prop['action_name']} (x{n_clicks}, dx={cam_dx:+.3f}, dy={cam_dy:+.3f}) -> ({nx_adj:.3f},{ny_adj:.3f}) | US win {prop['us_win_prob']*100:.1f}%",
                     flush=True,
                 )
                 for _ in range(n_clicks):
-                    _req(f"{hud_url}/api/click_norm", {"nx": nx, "ny": ny_adj, "label": prop["target_country_name"]})
+                    _req(f"{hud_url}/api/click_norm", {"nx": nx_adj, "ny": ny_adj, "label": prop["target_country_name"]})
                     if n_clicks > 1:
                         time.sleep(0.22)
                 # During SETUP only, verify Playdek accepted click #1 (waiting 0.48s so the chip-flight animation
@@ -6406,16 +6409,17 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                                 replay_cid = str(int(m_pn.group(1)))
                                 break
                     if replay_cid is not None:
-                        dy_rp = detect_camera_dy(frame)
+                        dx_rp, dy_rp = detect_camera_offset(frame)
                         rx, ry = countries[replay_cid]
+                        rx_adj = max(0.02, min(0.98, float(rx) + float(dx_rp)))
                         ry_adj = max(0.08, min(0.76, float(ry) + float(dy_rp)))
                         print(
-                            f"[vs_ai] OpMode '{sem}' saw '{top_txt[:40]}' -> re-clicking prior PointNode #{replay_cid} ({rx:.3f},{ry_adj:.3f})",
+                            f"[vs_ai] OpMode '{sem}' saw '{top_txt[:40]}' -> re-clicking prior PointNode #{replay_cid} ({rx_adj:.3f},{ry_adj:.3f})",
                             flush=True,
                         )
                         _req(
                             f"{hud_url}/api/click_norm",
-                            {"nx": float(rx), "ny": ry_adj, "label": f"Replay Missed PointNode #{replay_cid}"},
+                            {"nx": rx_adj, "ny": ry_adj, "label": f"Replay Missed PointNode #{replay_cid}"},
                         )
                         waits = 0
                         time.sleep(0.75)

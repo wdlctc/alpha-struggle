@@ -241,29 +241,36 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
     }
 
 
-def detect_camera_dy(frame: np.ndarray, reference_eu_flag_y: float | None = None) -> float:
-    """Detect Playdek vertical map-camera offset `dy` in <0.2ms using the fixed Europe region banner.
+def detect_camera_offset(
+    frame: np.ndarray,
+    reference_eu_flag_y: float | None = None,
+    reference_eu_flag_x: float | None = None,
+) -> tuple[float, float]:
+    """Detect Playdek 2D map-camera offset `(dx, dy)` in <0.3ms using the fixed Europe region banner.
 
-    At 4:3 (1024x768, `configs/steam_layout_win.json`), the Eu-toggled reference Europe flag bar sits at
-    `y=0.2878` (default camera `0.2174`, `dy=-0.0704`). At 16:10 (1024x640, `configs/steam_layout_mac.json`),
-    the default-camera reference Europe flag sits at `y=0.220` across x=[0.295..0.352].
+    Playdek can auto-pan BOTH vertically (`dy`, e.g. Nordics/South America) AND horizontally (`dx`,
+    e.g. `dx=-0.026` when USSR plays Formosan Resolution* / events near Taiwan or edges of the map!).
+    At 4:3 (1024x768), the Europe flag bar sits at `(x=0.2894, y=0.2878)`.
+    At 16:10 (1024x640), the default-camera Europe flag sits at `(x=0.3245, y=0.220)`.
     """
     h, w = frame.shape[:2]
     if h < 100 or w < 200:
-        return 0.0
+        return 0.0, 0.0
     aspect = float(w) / float(h)
     if reference_eu_flag_y is None:
         reference_eu_flag_y = 0.220 if aspect >= 1.48 else 0.2878
-    eu_x0 = _scale_center_x(0.255, w, h)
-    eu_x1 = _scale_center_x(0.320, w, h)
+    ref_x = float(reference_eu_flag_x) if reference_eu_flag_x is not None else _scale_center_x(0.2894, w, h)
+    # Widen horizontal search slightly vs [0.255..0.320] so horizontal pan up to |dx| <= 0.045 still finds the ribbon
+    eu_x0 = _scale_center_x(0.235, w, h)
+    eu_x1 = _scale_center_x(0.335, w, h)
     y0_px = int(0.10 * h)
     y1_px = int(0.37 * h)
     strip = frame[y0_px:y1_px, int(eu_x0 * w) : int(eu_x1 * w)]
     if strip.size == 0:
-        return 0.0
-    # Darkened modal overlays suppress map contrast and corrupt Europe-banner vertical tracking
+        return 0.0, 0.0
+    # Darkened modal overlays suppress map contrast and corrupt Europe-banner tracking
     if float(cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY).mean()) < 58.0:
-        return 0.0
+        return 0.0, 0.0
     hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
     sat_row = ((hsv[:, :, 1] > 100) & (hsv[:, :, 2] > 75)).mean(axis=1)
     k_len = max(6, int(round(12 * h / 768.0)))
@@ -271,20 +278,19 @@ def detect_camera_dy(frame: np.ndarray, reference_eu_flag_y: float | None = None
     sm = np.convolve(sat_row, kernel, mode="same")
     sm_max = float(sm.max())
     # During DEFCON<=3 'Select Coup Country', Playdek dims the locked Europe banner so its smoothed
-    # saturation drops to ~0.20..0.28 while surrounding ocean flanks stay near ~0.004 (50:1 SNR).
-    # Allow dimmed peaks down to 0.16 when flanks are ultra-clean (<0.08), otherwise require >= 0.30.
-    if sm_max < 0.16:
-        return 0.0
+    # saturation drops to ~0.16..0.28 while surrounding ocean flanks stay near ~0.004 (50:1 SNR).
+    if sm_max < 0.14:
+        return 0.0, 0.0
     # A solid Turn Banner / Modal / Coup-restriction overlay overlapping the lower portion of the strip
     # (y=0.345..0.370) drives sat_row >> 0.45 all the way to the bottom edge — never confuse it with
     # the thin isolated Europe flag ribbon (which sits at y<=0.323 with pale ocean below it!).
     bot_tail_px = max(4, int(round(0.025 * h)))
     if float(sat_row[-bot_tail_px:].mean()) > 0.45:
-        return 0.0
+        return 0.0, 0.0
     peak_idx = int(np.argmax(sm))
     # Verify the peak is a thin isolated horizontal ribbon (contiguous width <= 0.065*h) rather than a
     # tall banner/modal overlay, and drops back to low-saturation ocean on at least one adjacent flank.
-    peak_thr = max(0.14 if sm_max < 0.30 else 0.28, sm_max * 0.55)
+    peak_thr = max(0.12 if sm_max < 0.28 else 0.24, sm_max * 0.55)
     lo = peak_idx
     while lo > 0 and sm[lo - 1] >= peak_thr:
         lo -= 1
@@ -292,22 +298,66 @@ def detect_camera_dy(frame: np.ndarray, reference_eu_flag_y: float | None = None
     while hi + 1 < len(sm) and sm[hi + 1] >= peak_thr:
         hi += 1
     if (hi - lo + 1) > int(round(0.065 * h)):
-        return 0.0
+        return 0.0, 0.0
     flank_off = max(k_len, int(round(0.042 * h)))
     flank_vals: list[float] = []
     if peak_idx - flank_off >= 0:
         flank_vals.append(float(sm[peak_idx - flank_off]))
     if peak_idx + flank_off < len(sm):
         flank_vals.append(float(sm[peak_idx + flank_off]))
-    if flank_vals and min(flank_vals) > (0.08 if sm_max < 0.30 else 0.25):
-        return 0.0
+    if flank_vals and min(flank_vals) > (0.08 if sm_max < 0.28 else 0.25):
+        return 0.0, 0.0
     best_y = (y0_px + peak_idx) / float(h)
     dy = best_y - reference_eu_flag_y
-    # Clamp to plausible Playdek camera scroll range [-0.12, +0.13] (covers full top Nordics +0.103 & bottom Argentina -0.083).
-    # Keep deadband tight (0.005 ~ 3px) so a 6-10px residual offset after map pan is NEVER rounded to 0 and shifts 18px country tiles!
     if abs(dy) < 0.005 or not (-0.12 <= dy <= 0.13):
-        return 0.0
-    return round(float(dy), 4)
+        dy = 0.0
+    else:
+        dy = round(float(dy), 4)
+
+    # Measure horizontal offset `dx` from the isolated Europe flag bar span at `best_y`
+    dx = 0.0
+    sx0 = max(0, int((ref_x - 0.105) * w))
+    sx1 = min(w, int((ref_x + 0.095) * w))
+    by0 = max(0, int((best_y - 0.015) * h))
+    by1 = min(h, int((best_y + 0.015) * h))
+    band = frame[by0:by1, sx0:sx1]
+    if band.size > 0:
+        bhsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
+        non_ocean = ((bhsv[:, :, 1] > 75) | (bhsv[:, :, 2] < 95)).mean(axis=0) > 0.30
+        runs: list[tuple[int, int]] = []
+        st: int | None = None
+        for idx, val in enumerate(non_ocean):
+            if val and st is None:
+                st = idx
+            elif not val and st is not None:
+                runs.append((st, idx))
+                st = None
+        if st is not None:
+            runs.append((st, len(non_ocean)))
+        # Expected Europe banner width: ~0.060*w at 16:10, ~0.072*w at 4:3
+        exp_w = 0.072 * min(1.0, (4.0 / 3.0) / max(aspect, 0.5))
+        cands: list[tuple[float, float]] = []
+        for a, b in runs:
+            # Must be strictly isolated in ocean (never touching left USA flag or right crop border)
+            if a <= 2 or b >= len(non_ocean) - 2:
+                continue
+            nw = (b - a) / float(w)
+            if 0.72 * exp_w <= nw <= 1.32 * exp_w:
+                sat_in = float(((bhsv[:, a:b, 1] > 95) & (bhsv[:, a:b, 2] > 65)).mean())
+                if sat_in >= 0.08:
+                    cx = (sx0 + (a + b) / 2.0) / float(w)
+                    cands.append((abs(cx - ref_x), cx))
+        if cands:
+            cands.sort(key=lambda item: item[0])
+            raw_dx = cands[0][1] - ref_x
+            if abs(raw_dx) >= 0.004 and -0.065 <= raw_dx <= 0.065:
+                dx = round(float(raw_dx), 4)
+    return dx, dy
+
+
+def detect_camera_dy(frame: np.ndarray, reference_eu_flag_y: float | None = None) -> float:
+    """Detect Playdek vertical map-camera offset `dy` in <0.2ms (thin wrapper over `detect_camera_offset`)."""
+    return detect_camera_offset(frame, reference_eu_flag_y=reference_eu_flag_y)[1]
 
 
 def find_floating_event_card_xy(frame: np.ndarray) -> tuple[float, float]:
