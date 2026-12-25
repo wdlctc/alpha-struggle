@@ -7054,6 +7054,76 @@ def test_match9_cambridge_five_asia_region_and_zoomed_scoring_overlay():
     assert has_zoomed_scoring_card_overlay(overlay) is True
 
 
+def test_match10_flip_clock_turn09_closing_and_optional_ar8_pass(monkeypatch):
+    from alpha_struggle.steam_bridge.playdek_ui import read_top_hud
+    from scripts import play_vs_steam_ai as pvs
+
+    # 1. Flip-clock Turn "09" morphological closing fallback when wide strip & raw turn48 miss the split digit
+    frame = np.full((1280, 2048, 3), 30, dtype=np.uint8)
+    seen_tags: list[str] = []
+
+    class FakePerceptor:
+        def ocr_roi(self, _frame, _roi):
+            return []
+
+        def ocr_crop_cached(self, crop, tag="default"):
+            seen_tags.append(tag)
+            if tag == "turn48_closed":
+                return [([[0, 0], [50, 0], [50, 40], [0, 40]], "09", 0.91)]
+            return []
+
+        def _get_ocr(self):
+            def _ocr(_img):
+                return [], None
+            return _ocr
+
+    hud = read_top_hud(FakePerceptor(), frame)
+    assert "turn48_closed" in seen_tags
+    assert hud["turn"] == 9
+
+    # 2. _finish_current_ussr_card_substeps passes optional Space-Box-7 AR8 (SELECT_CARD + allow_early_stop=True)
+    # without EVER inventing a placeholder USSR card!
+    states = [
+        {
+            "is_terminal": False,
+            "waiting_for_die": None,
+            "decision_player": "USSR",
+            "decision_type": "SELECT_CARD",
+            "resolving_card_id": 0,
+            "allow_early_stop": True,
+        },
+        {
+            "is_terminal": False,
+            "waiting_for_die": None,
+            "decision_player": "US",
+            "decision_type": "SELECT_CARD",
+            "resolving_card_id": 0,
+            "allow_early_stop": False,
+        },
+    ]
+    committed: list[int] = []
+
+    def fake_req(url, payload=None):
+        if url.endswith("/summary"):
+            return states[min(len(committed), len(states) - 1)]
+        if url.endswith("/legal_actions"):
+            return {
+                "actions": [
+                    {"ui_intent": "select_card", "target_card_id": 84, "flat_action_id": 83},
+                    {"ui_intent": "confirm_done", "semantic_button": "confirm_done", "flat_action_id": 208},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            committed.append(int(payload["flat_action_id"]))
+            return {"record": {"action_name": "CONFIRM_DONE / PASS", "vp": -4, "defcon": 3}}
+        raise AssertionError(f"unexpected {url}")
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    n_done = pvs._finish_current_ussr_card_substeps("http://eng")
+    assert n_done == 1
+    assert committed == [208]
+
+
 
 
 

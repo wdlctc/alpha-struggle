@@ -1535,8 +1535,9 @@ def _finish_current_ussr_card_substeps(engine_url: str, max_steps: int = 16) -> 
             break
         if sh["decision_player"] != "USSR":
             break
-        if sh["decision_type"] == "SELECT_CARD" and int(sh.get("resolving_card_id", 0)) == 0:
-            # NEVER play a fake/placeholder AR card for USSR! (In-event resolving_card_id != 0 substeps are allowed.)
+        if sh["decision_type"] == "SELECT_CARD" and int(sh.get("resolving_card_id", 0)) == 0 and not sh.get("allow_early_stop"):
+            # NEVER play a fake/placeholder AR card for USSR! (In-event resolving_card_id != 0 substeps
+            # and optional Space-Box-7 AR8 allow_early_stop -> CONFIRM_DONE/PASS are allowed.)
             break
         # Prefer early stop (CONFIRM_DONE) when optional extra USSR substeps remain (e.g. De-Stalinization / Junta)
         # so we never invent extra phantom USSR influence in off-screen countries like Argentina (#82)!
@@ -5121,13 +5122,20 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 and live_turn == int(shadow.get("turn", 0))
             )
 
-            # If Steam has ALREADY advanced to the NEXT Turn's Headline (live_turn > sh_turn) while shadow is
-            # still stuck on last Turn's AR6/AR7 USSR substep or unresolved WAR_EVENT die roll, finish those
-            # residual substeps immediately so shadow advances into Turn `live_turn` HEADLINE instead of deadlocking!
+            # If Steam has ALREADY advanced to the NEXT Turn's Headline (live_turn > sh_turn, OR HUD shows
+            # Headline while shadow is already at AR>=6 — e.g. USSR passed optional Space-Box-7 AR8 and
+            # flip-clock Turn "09" momentarily OCR'd as None!), finish residual turn substeps immediately
+            # so shadow advances into Turn `sh_turn + 1` HEADLINE instead of deadlocking!
             if shadow.get("phase") == "ACTION_ROUND" and (hud.get("is_headline") or live_ar == 0):
-                if live_turn > sh_turn:
+                sh_ar_hl = int(shadow.get("ar", 0))
+                next_turn_headline_evident = live_turn > sh_turn or (
+                    bool(hud.get("is_headline"))
+                    and sh_ar_hl >= 6
+                    and ("selectacardtoheadline" in top_flat or "headline" in top_flat or waits >= 3)
+                )
+                if next_turn_headline_evident:
                     print(
-                        f"[vs_ai] Steam already in T{live_turn} HEADLINE while shadow stuck on T{sh_turn} AR{shadow.get('ar')} "
+                        f"[vs_ai] Steam already in T{max(live_turn, sh_turn + 1)} HEADLINE while shadow stuck on T{sh_turn} AR{sh_ar_hl} "
                         f"(dt={shadow.get('decision_type')}, w_die={w_die}) -> finishing residual turn substeps!",
                         flush=True,
                     )
@@ -5149,6 +5157,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     time.sleep(0.8)
                     continue
                 waits += 1
+                if waits % 10 == 0:
+                    print(
+                        f"[vs_ai] Waiting on ACTION_ROUND->HEADLINE transition (sh_t={sh_turn}, sh_ar={sh_ar_hl}, live_t={live_turn}, hud_hl={hud.get('is_headline')}, top={top_txt!r})",
+                        flush=True,
+                    )
                 time.sleep(0.6)
                 continue
 

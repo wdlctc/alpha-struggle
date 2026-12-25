@@ -190,6 +190,40 @@ def read_top_hud(perceptor: ScreenPerceptor, frame: np.ndarray) -> dict[str, Any
                         if 1 <= tv2 <= 10 and (turn_val is None or tv2 > 1):
                             turn_val = tv2
                             break
+            # Secondary morphological-closing fallback: bridges Playdek's dark horizontal flip-clock
+            # split line across white Turn digits (e.g. JPEG-compressed "09" misread as "U!" or empty).
+            if turn_val is None:
+                gray_t = cv2.cvtColor(t_crop, cv2.COLOR_BGR2GRAY)
+                _, bw_t = cv2.threshold(gray_t, 130, 255, cv2.THRESH_BINARY)
+                k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 7))
+                closed_t = cv2.morphologyEx(bw_t, cv2.MORPH_CLOSE, k_close)
+                rs_c = cv2.resize(closed_t, None, fx=scale_t, fy=scale_t, interpolation=interp_t)
+                pad_c = cv2.copyMakeBorder(rs_c, 16, 16, 20, 20, cv2.BORDER_CONSTANT, value=0)
+                pad_c_bgr = cv2.cvtColor(pad_c, cv2.COLOR_GRAY2BGR)
+                if hasattr(perceptor, "ocr_crop_cached"):
+                    c_res = perceptor.ocr_crop_cached(pad_c_bgr, tag="turn48_closed")
+                else:
+                    ocr_fn_c = perceptor._get_ocr()
+                    c_res, _ = ocr_fn_c(pad_c_bgr)
+                if c_res:
+                    for item in c_res:
+                        t_norm = (
+                            str(item[1])
+                            .strip()
+                            .replace("O", "0")
+                            .replace("o", "0")
+                            .replace("Q", "0")
+                            .replace("I", "1")
+                            .replace("l", "1")
+                            .replace("g", "9")
+                            .replace("q", "9")
+                        )
+                        m_t3 = re.search(r"(\d{1,2})", t_norm)
+                        if m_t3:
+                            tv3 = int(m_t3.group(1))
+                            if 1 <= tv3 <= 10:
+                                turn_val = tv3
+                                break
 
     # Re-apply vp_sign if US/USSR text box came after digit box
     if vp_val is None and vp_sign != 0:
