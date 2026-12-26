@@ -8162,6 +8162,41 @@ def test_match19_war_event_preview_with_victory_points_is_classified_as_preview(
     )
 
 
+def test_match18_ussr_headline_confirm_and_retry_guards():
+    """Match-13 & Match-18 Headline timeout regression:
+    1. OCR-garbled 'Select a Card to Headline' (e.g. 'headline cy celeeta garada') must NEVER count as
+       confirmed past headline selection (`_is_confirmed_past_headline_select` == False) and MUST match
+       `_looks_like_headline_card_select` == True.
+    2. Resetting `pending_ussr_hl_cid` on unconfirmed Headline MUST also reset `pending_ussr_hl_turn = -1`.
+    3. PlayMode waits==6 preview clear must NOT reset waits=0 (keeps waits>=12 live re-import reachable).
+    4. US `gamelog_miss_waits` must be tracked separately from opponent-thinking `waits`.
+    """
+    from pathlib import Path
+    from scripts import play_ussr_vs_steam_ai as pussr
+
+    # 1. Garbled & literal Headline selection bars must NOT confirm, and MUST trigger retry detection
+    assert pussr._is_confirmed_past_headline_select("headlinecyceleetagarada") is False
+    assert pussr._is_confirmed_past_headline_select("headline51selectacardtoheadline5rbenclx3") is False
+    assert pussr._looks_like_headline_card_select("headlinecyceleetagarada") is True
+    assert pussr._looks_like_headline_card_select("headline51selectacardtoheadline5rbenclx3") is True
+
+    # Positive post-Headline states MUST confirm and NOT trigger card-select retry
+    assert pussr._is_confirmed_past_headline_select("headlinewaitingforopponenttodecide") is True
+    assert pussr._is_confirmed_past_headline_select("headline51place2influence") is True
+    assert pussr._looks_like_headline_card_select("headlinewaitingforopponenttodecide") is False
+    assert pussr._looks_like_headline_card_select("headline51place2influence") is False
+
+    # 2 & 3. Structural guard assertions in play_ussr_vs_steam_ai.py
+    ussr_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "pending_ussr_hl_cid = None\n                pending_ussr_hl_turn = -1" in ussr_src
+    assert "if waits == 6 and (has_center_card_preview(frame) or has_modal_confirm_circle(frame)):" in ussr_src
+
+    # 4. Separate gamelog_miss_waits counter in play_vs_steam_ai.py
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "if gamelog_miss_waits >= 60:" in us_src
+
+
+
 
 
 

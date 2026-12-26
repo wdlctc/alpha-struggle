@@ -3950,6 +3950,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
     modal_dismiss_streak = 0
     gamelog_fail_key: tuple[int, int] | None = None
     gamelog_fail_count = 0
+    gamelog_miss_waits = 0
     game_completed = False
 
     while steps < max_steps:
@@ -5585,10 +5586,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     waits = 0
                     continue
                 waits += 1
+                gamelog_miss_waits += 1
                 if waits >= 2 and has_center_card_preview(frame):
                     print("[vs_ai] USSR wait blocked by zoomed card preview -> dismissing (0.500, 0.450)", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Blocking Card Preview"})
                     waits = 0
+                    gamelog_miss_waits = 0
                     time.sleep(0.6)
                     continue
                 if waits >= 3 and (_has_glowing_right_circle(frame) or has_modal_confirm_circle(frame)):
@@ -5596,9 +5599,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     print(f"[vs_ai] USSR wait with confirm circle -> clicking ({mx:.3f}, {my:.3f})", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss USSR Wait Circle"})
                     waits = 0
+                    gamelog_miss_waits = 0
                     time.sleep(0.85)
                     continue
-                if waits >= 2 or waits >= 120:
+                if gamelog_miss_waits >= 2 or waits >= 120:
                     full_lines_to = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])]
                     scr_to = classify_playdek_screen(full_lines_to)
                     if scr_to in ("game_over", "offline_game_list", "online_menu"):
@@ -5611,11 +5615,15 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         break
                 print(f"[vs_ai] Waiting for Steam AI to complete T{shadow['turn']} AR{shadow['ar']} (top='{top_txt}')...", flush=True)
                 time.sleep(0.95)
-                if waits >= 120:
+                # Track consecutive missed Game Log polls separately from opponent-thinking `waits`
+                # (Match-10 & Match-19 regression: after long opponent thinking waits=1632x, the very first
+                # Game Log miss immediately aborted with `completed=False`!).
+                if gamelog_miss_waits >= 60:
                     print("[vs_ai] Timed out waiting for USSR Game Log tab. Stopping cleanly.", flush=True)
                     break
                 continue
 
+            gamelog_miss_waits = 0
             print(f"[vs_ai] Read USSR Game Log (T{shadow['turn']} AR{shadow['ar']} {shadow['phase']}): {log_lines}", flush=True)
             gl_exact = _extract_gamelog_exact_countries(log_lines)
             if gl_exact:

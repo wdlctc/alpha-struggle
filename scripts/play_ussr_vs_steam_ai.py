@@ -370,6 +370,58 @@ def _countries_for_scoring_cards(scoring_ids: list[int]) -> set[int]:
     return allowed
 
 
+def _is_confirmed_past_headline_select(top_flat: str) -> bool:
+    """Return True ONLY when Playdek's top bar positively moved past 'Select a Card to Headline'.
+
+    Never treat OCR-garbled 'Select a Card to Headline' (e.g. Match-18 'headline cy celeeta garada')
+    as proof of Headline confirmation!
+    """
+    if not top_flat:
+        return False
+    if any(k in top_flat for k in ("selectacard", "toheadline", "celeeta", "selectcardtohead")):
+        return False
+    return any(
+        k in top_flat
+        for k in (
+            "waitingforopponent",
+            "waitingforplayer",
+            "place",
+            "remove",
+            "selectcoup",
+            "attemptrealign",
+            "discard",
+            "choose",
+            "playyouraction",
+            "endofturn",
+        )
+    )
+
+
+def _looks_like_headline_card_select(top_flat: str) -> bool:
+    """Return True when Playdek is still asking USSR to pick a Headline card (including OCR garbles)."""
+    if not top_flat:
+        return False
+    if any(k in top_flat for k in ("selectacardtoheadline", "selectacard", "toheadline", "celeeta")):
+        return True
+    return (
+        "headline" in top_flat
+        and not any(
+            k in top_flat
+            for k in (
+                "waiting",
+                "opponent",
+                "place",
+                "remove",
+                "discard",
+                "choose",
+                "coup",
+                "realign",
+                "playyouraction",
+            )
+        )
+    )
+
+
 def _detect_revealed_headline_pair(
     perceptor: ScreenPerceptor,
     frame: np.ndarray,
@@ -1973,8 +2025,15 @@ def run_ussr_vs_steam_ai(
                         d1 = pips
                     if rtype == "WAR_EVENT":
                         w_low = " ".join(ln.lower() for ln in m_lines)
-                        has_vic = any(k in w_low for k in ("victory", "success", "succeeded", "wins", "won", "conquered"))
-                        has_def = any(k in w_low for k in ("defeat", "failed", "failure", "unsuccessful", "no change", "no effect", "repelled", "stalemate"))
+                        w_clean = re.sub(r"victory\s+(?:points?|on\b|for\b)", "", w_low)
+                        has_summary_hdr = "result summary" in w_low or "resultsummary" in flat_m
+                        has_vic = any(k in w_clean for k in ("victory", "success", "succeeded", "wins", "won", "conquered"))
+                        def_kws = (
+                            ("defeat", "failed", "failure", "unsuccessful", "no change", "no effect", "repelled", "stalemate")
+                            if has_summary_hdr
+                            else ("defeat", "failed", "failure", "unsuccessful", "no change", "repelled", "stalemate")
+                        )
+                        has_def = any(k in w_clean for k in def_kws)
                         if has_def and not has_vic:
                             d1 = 1
                         elif has_vic and not has_def:
@@ -2089,6 +2148,13 @@ def run_ussr_vs_steam_ai(
                     if f_hl is not None:
                         hl_right = ocr_roi(perceptor, f_hl, [0.72, 0.25, 0.99, 0.65])
                         hl_btn = next(((t, cxy) for t, _, cxy in hl_right if "headline" in t.lower()), None)
+                        if hl_btn is None and not (has_modal_confirm_circle(f_hl) and find_modal_confirm_xy(f_hl)[0] >= 0.82):
+                            time.sleep(0.40)
+                            f_hl2 = _capture_raw(hud_url)
+                            if f_hl2 is not None:
+                                f_hl = f_hl2
+                                hl_right = ocr_roi(perceptor, f_hl, [0.72, 0.25, 0.99, 0.65])
+                                hl_btn = next(((t, cxy) for t, _, cxy in hl_right if "headline" in t.lower()), None)
                         if hl_btn is not None:
                             print(f"[vs_ai_ussr] Confirming USSR Headline -> '{hl_btn[0]}' {hl_btn[1]}", flush=True)
                             _req(f"{hud_url}/api/click_norm", {"nx": float(hl_btn[1][0]), "ny": float(hl_btn[1][1]), "label": f"Confirm {hl_btn[0]}"})
@@ -2109,7 +2175,7 @@ def run_ussr_vs_steam_ai(
                                 if f_hl_post is not None
                                 else ""
                             )
-                            if "selectacardtoheadline" not in top_post:
+                            if _is_confirmed_past_headline_select(top_post):
                                 hl_confirmed = True
                         else:
                             top_chk = re.sub(
@@ -2117,7 +2183,7 @@ def run_ussr_vs_steam_ai(
                                 "",
                                 " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_hl, [0.22, 0.06, 0.78, 0.14])),
                             )
-                            if "selectacardtoheadline" not in top_chk:
+                            if _is_confirmed_past_headline_select(top_chk):
                                 hl_confirmed = True
                             elif has_center_card_preview(f_hl):
                                 print("[vs_ai_ussr] Headline click zoomed preview without confirm button -> dismissing & retrying cleanly!", flush=True)
@@ -2809,7 +2875,7 @@ def run_ussr_vs_steam_ai(
                     shadow.get("phase") != "HEADLINE"
                     and (
                         (waits >= 6 and "waitingforopponent" not in top_flat)
-                        or (waits >= 24 and waits % 8 == 0)
+                        or (waits >= 48 and waits % 24 == 0)
                     )
                 )
                 or (ussr_headline_event_prompt and waits >= 2)
@@ -2817,7 +2883,8 @@ def run_ussr_vs_steam_ai(
             if steam_back_to_ussr or allow_periodic_gamelog:
                 target_t = int(shadow["turn"])
                 target_ar = 0 if shadow.get("phase") == "HEADLINE" else int(shadow["ar"])
-                gl_lines = _read_latest_us_gamelog(hud_url, perceptor, frame, target_t, target_ar, retries=2)
+                gl_retries = 1 if "endofturn" in top_flat else 2
+                gl_lines = _read_latest_us_gamelog(hud_url, perceptor, frame, target_t, target_ar, retries=gl_retries)
                 live_d = detect_defcon_from_top_bar(frame)
                 if gl_lines:
                     synced_gl = _sync_us_from_gamelog_lines(
@@ -2827,7 +2894,8 @@ def run_ussr_vs_steam_ai(
                         waits = 0
                         time.sleep(0.4)
                         continue
-                if steam_back_to_ussr and waits >= 4:
+                min_fb_waits = 2 if "endofturn" in top_flat else 4
+                if steam_back_to_ussr and waits >= min_fb_waits:
                     # Fallback: safely advance US turn in shadow (never preferring a Scoring card) & re-align live board!
                     print(
                         f"[vs_ai_ussr] Steam already back to USSR (top={top_txt[:45]!r}) without readable US Game Log -> syncing fallback + live board",
@@ -2872,19 +2940,21 @@ def run_ussr_vs_steam_ai(
 
             print(f"[vs_ai_ussr] Waiting on US AI ({top_txt[:60]!r})...", flush=True)
             waits += 1
-            # Match-13 T7 Headline regression: if we marked `pending_ussr_hl_cid` as confirmed but Steam
-            # still shows `Select a Card to Headline` for 8+ polls, clear `pending_ussr_hl_cid` and retry!
+            # Match-13 T7 & Match-18 T10 Headline regression: if we marked `pending_ussr_hl_cid` as confirmed
+            # but Steam still shows `Select a Card to Headline` (even OCR-garbled like 'celeeta garada')
+            # for 6+ polls, clear BOTH `pending_ussr_hl_cid` AND `pending_ussr_hl_turn` so Block 7 retries!
             if (
                 shadow.get("phase") == "HEADLINE"
                 and pending_ussr_hl_cid is not None
-                and "selectacardtoheadline" in top_flat
-                and waits >= 8
+                and _looks_like_headline_card_select(top_flat)
+                and waits >= 6
             ):
                 print(
-                    f"[vs_ai_ussr] Headline #{pending_ussr_hl_cid} was NOT confirmed on Steam ('{top_txt[:45]}') -> resetting pending_ussr_hl_cid to retry!",
+                    f"[vs_ai_ussr] Headline #{pending_ussr_hl_cid} was NOT confirmed on Steam ('{top_txt[:45]}') -> resetting pending_ussr_hl_cid & turn to retry!",
                     flush=True,
                 )
                 pending_ussr_hl_cid = None
+                pending_ussr_hl_turn = -1
                 waits = 0
                 time.sleep(0.45)
                 continue
@@ -3361,6 +3431,13 @@ def run_ussr_vs_steam_ai(
                 if f_hl is not None:
                     hl_right = ocr_roi(perceptor, f_hl, [0.72, 0.25, 0.99, 0.65])
                     hl_btn = next(((t, cxy) for t, _, cxy in hl_right if "headline" in t.lower()), None)
+                    if hl_btn is None and not (has_modal_confirm_circle(f_hl) and find_modal_confirm_xy(f_hl)[0] >= 0.82):
+                        time.sleep(0.40)
+                        f_hl2 = _capture_raw(hud_url)
+                        if f_hl2 is not None:
+                            f_hl = f_hl2
+                            hl_right = ocr_roi(perceptor, f_hl, [0.72, 0.25, 0.99, 0.65])
+                            hl_btn = next(((t, cxy) for t, _, cxy in hl_right if "headline" in t.lower()), None)
                     if hl_btn is not None:
                         print(f"[vs_ai_ussr] Confirming USSR Headline (Space-2 order) -> '{hl_btn[0]}' {hl_btn[1]}", flush=True)
                         _req(
@@ -3369,19 +3446,30 @@ def run_ussr_vs_steam_ai(
                         )
                         hl_confirmed = True
                         time.sleep(0.8)
-                    elif has_modal_confirm_circle(f_hl):
+                    elif has_modal_confirm_circle(f_hl) and find_modal_confirm_xy(f_hl)[0] >= 0.82:
                         mx, my = find_modal_confirm_xy(f_hl)
                         print(f"[vs_ai_ussr] Confirming Headline preview -> ({mx:.3f}, {my:.3f})", flush=True)
                         _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Confirm Headline Preview"})
-                        hl_confirmed = True
                         time.sleep(0.8)
+                        f_hl_post = _capture_raw(hud_url)
+                        top_post = (
+                            re.sub(
+                                r"[^a-z]",
+                                "",
+                                " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_hl_post, [0.22, 0.06, 0.78, 0.14])),
+                            )
+                            if f_hl_post is not None
+                            else ""
+                        )
+                        if _is_confirmed_past_headline_select(top_post):
+                            hl_confirmed = True
                     else:
                         top_chk = re.sub(
                             r"[^a-z]",
                             "",
                             " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_hl, [0.22, 0.06, 0.78, 0.14])),
                         )
-                        if "selectacardtoheadline" not in top_chk:
+                        if _is_confirmed_past_headline_select(top_chk):
                             hl_confirmed = True
                         elif has_center_card_preview(f_hl):
                             print("[vs_ai_ussr] Space-2 Headline click zoomed preview -> dismissing & retrying without committing shadow!", flush=True)
@@ -3602,14 +3690,15 @@ def run_ussr_vs_steam_ai(
                             break
             if btn is None:
                 waits += 1
-                if waits >= 6 and (has_center_card_preview(frame) or has_modal_confirm_circle(frame)):
+                # Match-16 T6 AR6 (#32 UN Intervention) regression: try clearing preview/modal ONCE at waits==6
+                # WITHOUT resetting waits=0 (resetting waits=0 made waits>=12 live state re-import unreachable!).
+                if waits == 6 and (has_center_card_preview(frame) or has_modal_confirm_circle(frame)):
                     print(f"[vs_ai_ussr] PlayMode '{sem}' blocked (waits={waits}) -> clearing preview/modal", flush=True)
                     if has_center_card_preview(frame):
                         _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.500, "label": "Clear Blocking Preview"})
                     elif has_modal_confirm_circle(frame):
                         mx, my = find_modal_confirm_xy(frame)
                         _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Clear Blocking Modal"})
-                    waits = 0
                 elif waits >= 8 and (re.search(r"place\s*\d+\s*influence", top_txt) or "placeinfluence" in top_flat):
                     # Preceding event map click (e.g. Junta Stage 0 'Place 2 Influence') never registered on Steam
                     # while shadow already advanced to SELECT_OP_MODE -> replay USSR's last PointNode country!
@@ -3631,7 +3720,9 @@ def run_ussr_vs_steam_ai(
                         waits = 0
                         time.sleep(0.8)
                         continue
-                elif waits >= 12 and (shadow.get("phase") == "ACTION_ROUND" or "playyouraction" in top_flat) and not is_floating_ops_prompt:
+                elif waits >= 12 and (
+                    shadow.get("phase") in ("ACTION_ROUND", "HEADLINE") or "playyouraction" in top_flat
+                ):
                     print(
                         f"[vs_ai_ussr] PlayMode '{sem}' missing right menu for {waits} polls (top={top_txt[:45]!r}, right={[t for t, _, _ in right_items[:8]]}) -> re-importing live USSR state!",
                         flush=True,
@@ -3682,7 +3773,15 @@ def run_ussr_vs_steam_ai(
             if int(shadow.get("resolving_card_id") or 0) == 53 and int(shadow.get("event_stage") or 0) == 0:
                 sa_res = _resolve_south_african_unrest_dialog(hud_url, engine_url, perceptor, frame, prop)
                 if sa_res == "wait":
-                    if waits < 40:
+                    # Match-18 T10 Headline regression: if Playdek is ALREADY showing an active map influence
+                    # prompt (e.g. 'Place 2 Influence' from Junta) rather than waiting for opponent, never burn
+                    # 40 polls waiting for a Choose Effect dialog that won't appear!
+                    sa_max_waits = (
+                        4
+                        if ("waitingforopponent" not in top_flat and re.search(r"place\s*\d*\s*(?:more\s*)?influence", top_txt))
+                        else 40
+                    )
+                    if waits < sa_max_waits:
                         if waits < 3 or waits % 10 == 0:
                             print(
                                 f"[vs_ai_ussr] Waiting for South African Unrest (#53) Choose Effect dialog (waits={waits}, top={top_txt[:45]!r})...",
