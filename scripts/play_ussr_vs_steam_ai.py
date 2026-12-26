@@ -387,18 +387,9 @@ def _detect_revealed_headline_pair(
         txt = " ".join(kept)
         if not txt:
             return None
-        hit = _match_card_id(txt, excluded_ids=excl, min_score=min_score)
-        if hit is not None:
-            return hit
-        # Match-10 T9 Headline regression: Playdek card artwork can contain printed photo text
-        # (e.g. `#88 Reagan Bombs Libya*` prints 'BENINA AIRFIELD / 15 APR 86' below the title!),
-        # which dilutes full-join fuzzy matching below `min_score`. Retry top title prefixes!
-        if len(kept) >= 2:
-            for k_pref in (2, 3, 1):
-                if k_pref < len(kept):
-                    hit_p = _match_card_id(" ".join(kept[:k_pref]), excluded_ids=excl, min_score=min_score)
-                    if hit_p is not None:
-                        return hit_p
+        # Match-18 T10 Headline regression: when 'MAY NOT BE HELD' (red Scoring card banner) is present
+        # on the top-left/top-right Headline slot, ALWAYS resolve Scoring cards FIRST so a clipped
+        # 'SOUTH AMERICA' (missing 'SCORING' at bottom edge) NEVER fuzzy-matches #53 South African Unrest!
         flat_txt = re.sub(r"[^a-z]", "", txt.lower())
         if has_scoring_hdr or "oring" in flat_txt or "scori" in flat_txt:
             if "southeast" in flat_txt:
@@ -415,6 +406,18 @@ def _detect_revealed_headline_pair(
                 return 2
             if "asia" in flat_txt or "asla" in flat_txt:
                 return 1
+        hit = _match_card_id(txt, excluded_ids=excl, min_score=min_score)
+        if hit is not None:
+            return hit
+        # Match-10 T9 Headline regression: Playdek card artwork can contain printed photo text
+        # (e.g. `#88 Reagan Bombs Libya*` prints 'BENINA AIRFIELD / 15 APR 86' below the title!),
+        # which dilutes full-join fuzzy matching below `min_score`. Retry top title prefixes!
+        if len(kept) >= 2:
+            for k_pref in (2, 3, 1):
+                if k_pref < len(kept):
+                    hit_p = _match_card_id(" ".join(kept[:k_pref]), excluded_ids=excl, min_score=min_score)
+                    if hit_p is not None:
+                        return hit_p
         return None
 
     tl_cid = _ocr_slot([0.095, 0.04, 0.19, 0.17])
@@ -1290,7 +1293,28 @@ def _sync_us_from_gamelog_lines(
         elif "participate" in low or modal_die is not None:
             _commit_legal(engine_url, lambda a: "participate" in str(a.get("semantic_button", "")), "US Branch(Participate)")
         else:
-            _commit_legal(engine_url, lambda a: True, "US BranchFallback")
+            # Match-18 T6 Headline regression (#46 How I Learned to Stop Worrying): SetDEFCON 1..5 is a
+            # CHOOSE_BRANCH action — NEVER pick legal[0] (`SetDEFCON 1`) as a blind BranchFallback!
+            gl_defcon_br = re.findall(r"defcon(?:set|improves|degrades)?to([2-5])", flat)
+            target_d_br = (
+                int(gl_defcon_br[-1])
+                if gl_defcon_br
+                else (int(live_defcon) if live_defcon is not None and 2 <= int(live_defcon) <= 5 else None)
+            )
+            hit_br = None
+            if target_d_br is not None:
+                hit_br = _commit_legal(
+                    engine_url,
+                    lambda a, d=int(target_d_br): a.get("semantic_button") == f"defcon_{d}"
+                    or f"setdefcon {d}" in str(a.get("action_name", "")).lower(),
+                    f"US Branch DEFCON={target_d_br}",
+                )
+            if hit_br is None:
+                _commit_legal(
+                    engine_url,
+                    lambda a: a.get("semantic_button") != "defcon_1" and "setdefcon 1" not in str(a.get("action_name", "")).lower(),
+                    "US Safe BranchFallback",
+                ) or _commit_legal(engine_url, lambda a: True, "US BranchFallback")
 
     summary = _req(f"{engine_url}/summary")
     if summary.get("decision_player") == "US" and summary.get("decision_type") == "CHOOSE_DEFCON":
@@ -3972,6 +3996,34 @@ def run_ussr_vs_steam_ai(
                     )
             has_right_confirm = has_modal_confirm_circle(frame)
             has_bottom_btn = _has_colored_continue_btn(frame)
+            # Match-18 T9 AR5 regression: Playdek does NOT allow passing with 0 realignments spent after
+            # choosing `Realignment Rolls` (`Attempt Realignment in N Countries` shows NO Pass button and
+            # NO confirm circle!). Pick a live glowing legal country instead of clicking empty (0.960, 0.420)!
+            if done_hit is None and not has_right_confirm and not has_bottom_btn and "realign" in top_flat:
+                legal_re = _req(f"{engine_url}/legal_actions")["actions"]
+                c_acts_re = [a for a in legal_re if a.get("ui_intent") == "country" and a.get("target_country_id") is not None]
+                if c_acts_re:
+                    c_dx_re, c_dy_re = detect_camera_offset(frame)
+                    glow_re = set(_find_glowing_with_dy(frame, countries, c_dy_re))
+                    pick_re = next((a for a in c_acts_re if int(a["target_country_id"]) in glow_re), c_acts_re[0])
+                    cid_re = int(pick_re["target_country_id"])
+                    if str(cid_re) in countries:
+                        rx_re, ry_re = countries[str(cid_re)]
+                        c_dy_re, p_re = _pan_map_for_country(hud_url, ry_re, c_dy_re)
+                        nx_re = max(0.02, min(0.98, rx_re + c_dx_re))
+                        ny_re = max(0.08, min(0.77, ry_re + c_dy_re))
+                        print(
+                            f"[vs_ai_ussr] Playdek Realignment has no Pass button -> rolling on {pick_re['action_name']} ({nx_re:.3f},{ny_re:.3f}) instead of Confirm Done!",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": nx_re, "ny": ny_re, "label": f"Force Realign {pick_re['action_name']}"})
+                        _req(f"{engine_url}/commit_action", {"flat_action_id": pick_re["flat_action_id"]})
+                        if p_re is not None:
+                            _restore_map_pan(hud_url, p_re)
+                        steps += 1
+                        waits = 0
+                        time.sleep(0.75)
+                        continue
             if done_hit is None and not has_right_confirm and not has_bottom_btn and waits < 3:
                 waits += 1
                 time.sleep(0.45)

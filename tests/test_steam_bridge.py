@@ -7913,6 +7913,71 @@ def test_match17_aldrich_ames_filter_rejects_map_region_banners_and_centers_card
     assert abs(kept[0]["click_norm"][1] - 0.6011) < 0.005
 
 
+def test_match18_revealed_headline_scoring_banner_beats_south_african_unrest(monkeypatch):
+    """Match 18 T10 Headline regression: when top-left revealed US Headline shows
+    'MAY NOT BE HELD / SOUTH / AMERICA' (with 'SCORING' clipped at the bottom edge),
+    _detect_revealed_headline_pair must resolve #81 South America Scoring FIRST and
+    NEVER fuzzy-match #53 South African Unrest."""
+    from scripts import play_ussr_vs_steam_ai as pussr
+
+    frame = np.zeros((900, 1600, 3), dtype=np.uint8)
+
+    def fake_ocr(_p, _f, roi):
+        if roi == [0.095, 0.04, 0.19, 0.17]:
+            return [
+                ("MAY NOT BE HELD", 0.98, (0.14, 0.06)),
+                ("SOUTH", 0.97, (0.14, 0.09)),
+                ("AMERICA", 0.97, (0.14, 0.12)),
+            ]
+        return []
+
+    monkeypatch.setattr(pussr, "ocr_roi", fake_ocr)
+    us_cid, ussr_cid = pussr._detect_revealed_headline_pair(object(), frame, turn=10, known_ussr_cid=47)
+    assert us_cid == 81
+    assert ussr_cid == 47
+
+
+def test_match18_how_i_learned_branch_never_picks_setdefcon_1(monkeypatch):
+    """Match 18 T6 Headline regression: when US plays #46 How I Learned to Stop Worrying
+    (CHOOSE_BRANCH with SetDEFCON 1..5), _sync_us_from_gamelog_lines must pick live_defcon
+    (and NEVER blind-fallback to SetDEFCON 1!)."""
+    from scripts import play_ussr_vs_steam_ai as pussr
+    from scripts import play_vs_steam_ai as pvs
+
+    committed: list[int] = []
+
+    def fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/summary"):
+            if committed:
+                return {"turn": 6, "ar": 1, "phase": "ACTION_ROUND", "decision_player": "USSR", "decision_type": "SELECT_CARD", "resolving_card_id": 0, "ussr_hand": [], "history": [], "defcon": 2}
+            return {"turn": 6, "ar": 0, "phase": "HEADLINE", "decision_player": "US", "decision_type": "CHOOSE_BRANCH", "resolving_card_id": 46, "ussr_hand": [], "history": [], "defcon": 3}
+        if url.endswith("/legal_actions"):
+            return {
+                "actions": [
+                    {"ui_intent": "defcon", "semantic_button": "defcon_1", "flat_action_id": 201, "action_name": "SetDEFCON 1"},
+                    {"ui_intent": "defcon", "semantic_button": "defcon_2", "flat_action_id": 202, "action_name": "SetDEFCON 2"},
+                    {"ui_intent": "defcon", "semantic_button": "defcon_3", "flat_action_id": 203, "action_name": "SetDEFCON 3"},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            committed.append(int(body["flat_action_id"]))
+            return {"record": {"action_name": "SetDEFCON 2", "vp": -4, "defcon": 2}}
+        return {"ok": True}
+
+    monkeypatch.setattr(pussr, "_req", fake_req)
+    monkeypatch.setattr(pvs, "_req", fake_req)
+
+    ok = pussr._sync_us_from_gamelog_lines(
+        "http://eng",
+        ["ABMTreaty&HowILearnedToStopWorrying", "USHeadlinesHowILearnedToStopWorrying*"],
+        fake_req("http://eng/summary"),
+        live_defcon=2,
+    )
+    assert ok is True
+    assert committed == [202]
+
+
+
 
 def test_match16_model_align_headline_never_picks_scoring_card_as_low_ops_fallback(monkeypatch):
     """Match 16 T6 Headline regression: when US plays #49 Missile Envy and USSR's Headline card
