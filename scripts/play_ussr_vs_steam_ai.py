@@ -2434,6 +2434,15 @@ def run_ussr_vs_steam_ai(
                     (hud.get("active_side") == "USSR" and shadow.get("phase") == "ACTION_ROUND")
                     or (hud.get("turn") and int(hud["turn"]) < int(shadow["turn"]))
                 ):
+                    if has_zoomed_scoring_card_overlay(frame):
+                        print(
+                            f"[vs_ai_ussr] Clearing zoomed scoring card overlay on prior-turn modal (hud_t={hud.get('turn')}, sh_t={shadow['turn']}) -> (0.500, 0.450)",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Zoomed Scoring Card"})
+                        waits = 0
+                        time.sleep(0.55)
+                        continue
                     mx, my = find_modal_confirm_xy(frame)
                     print(
                         f"[vs_ai_ussr] Dismissing prior-turn/USSR-AR modal (hud_t={hud.get('turn')}, sh_t={shadow['turn']}) -> ({mx:.3f}, {my:.3f})",
@@ -2850,10 +2859,9 @@ def run_ussr_vs_steam_ai(
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Zoomed Card"})
                 time.sleep(0.55)
                 continue
-            # Match-9 T2 Headline regression: if USSR Headlined #104 The Cambridge Five and shadow committed
-            # a country from the wrong region (e.g. Europe when US revealed Asia Scoring), Playdek remains on
-            # `Headline / Place 1 Influence` with the real revealed region glowing white -> click a glowing target!
-            if "waitingforopponent" not in top_flat and "place1influence" in top_flat:
+            # Match-9 T2 Headline & Match-16 T3 Headline (#30 Decolonization) regression: if Playdek remains on
+            # `Headline / Place 1..4 [More] Influence` while shadow already moved to AR1, click a glowing target!
+            if "waitingforopponent" not in top_flat and re.search(r"place[1-4](?:more)?influence", top_flat):
                 c_dx_h, c_dy_h = detect_camera_offset(frame)
                 glow_h = _find_glowing_with_dy(frame, countries, c_dy_h)
                 if not glow_h:
@@ -3045,6 +3053,17 @@ def run_ussr_vs_steam_ai(
             want_cid = int(prop["target_card_id"])
             want_name = str(prop.get("target_card_name", f"#{want_cid}"))
             rcid = int(shadow.get("resolving_card_id") or 0)
+            if rcid != 0 and "waitingforopponent" in top_flat and waits < 12:
+                # Match-16 T6 AR6 regression: when #32 UN Intervention triggers #60 U-2 Incident (+1 VP),
+                # Playdek animates U-2 Incident for ~2.5s while the top banner still reads 'Waiting for
+                # Opponent to decide...'. Wait for the animation to finish BEFORE clicking the paired card!
+                print(
+                    f"[vs_ai_ussr] Waiting for Playdek in-event animation (rcid=#{rcid}, top={top_txt[:45]!r})...",
+                    flush=True,
+                )
+                waits += 1
+                time.sleep(0.55)
+                continue
             is_opp_hand_pick = rcid == 98 or "opponenthand" in top_flat or "fromopponent" in top_flat
             # If Playdek left the DISCARD or REMOVED tab open (e.g. right after SALT Negotiations!),
             # switch back to PLAYER HAND before reading/clicking USSR hand cards!
@@ -3289,9 +3308,10 @@ def run_ussr_vs_steam_ai(
                         time.sleep(0.75)
                     elif has_modal_confirm_circle(f_ev):
                         mx, my = find_modal_confirm_xy(f_ev)
-                        print(f"[vs_ai_ussr] In-event card confirm circle (rcid=#{rcid}) -> ({mx:.3f}, {my:.3f})", flush=True)
-                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "EventConfirm Circle"})
-                        time.sleep(0.75)
+                        if float(mx) >= 0.82:
+                            print(f"[vs_ai_ussr] In-event card confirm circle (rcid=#{rcid}) -> ({mx:.3f}, {my:.3f})", flush=True)
+                            _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "EventConfirm Circle"})
+                            time.sleep(0.75)
             elif want_cid in SCORING_CARD_IDS and prop.get("phase") != "HEADLINE":
                 time.sleep(0.55)
                 f_sc_btn = _capture_raw(hud_url)

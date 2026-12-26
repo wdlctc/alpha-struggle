@@ -306,9 +306,11 @@ def detect_camera_offset(
     if reference_eu_flag_y is None:
         reference_eu_flag_y = 0.220 if aspect >= 1.48 else 0.2878
     ref_x = float(reference_eu_flag_x) if reference_eu_flag_x is not None else _scale_center_x(0.2894, w, h)
-    # Widen horizontal search slightly vs [0.255..0.320] so horizontal pan up to |dx| <= 0.045 still finds the ribbon
+    # Widen horizontal search slightly vs [0.255..0.320] so horizontal pan up to |dx| <= 0.045 still finds the ribbon,
+    # while staying strictly left of Spain/Portugal's purple box (x >= 0.365 on 16:9) so dimmed Europe banner during
+    # #30 Decolonization never locks onto Spain/Portugal at y=0.30 (`dx=+0.035, dy=+0.074`)!
     eu_x0 = _scale_center_x(0.235, w, h)
-    eu_x1 = _scale_center_x(0.335, w, h)
+    eu_x1 = _scale_center_x(0.312, w, h)
     y0_px = int(0.10 * h)
     y1_px = int(0.37 * h)
     strip = frame[y0_px:y1_px, int(eu_x0 * w) : int(eu_x1 * w)]

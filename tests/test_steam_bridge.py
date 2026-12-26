@@ -7854,6 +7854,25 @@ def test_match16_forced_sole_confirm_done_commits_on_commit_your_decision(monkey
     assert committed == [208]
 
 
+def test_match16_detect_camera_offset_ignores_spain_portugal_when_europe_dimmed():
+    """Match 16 T3 Headline (#30 Decolonization) regression: on a 1600x900 16:9 frame where
+    the Europe ribbon at y=0.22 is dimmed while Spain/Portugal's purple box at x=[0.362..0.388],
+    y=[0.28..0.31] stays saturated, detect_camera_offset must stay left of Spain/Portugal and
+    track the real Europe ribbon at y=0.22 (dy~0, NOT dy=+0.074)."""
+    from alpha_struggle.steam_bridge.playdek_ui import detect_camera_offset
+
+    frame = np.full((900, 1600, 3), (125, 118, 108), dtype=np.uint8)  # pale muted ocean
+    # Dimmed Europe banner ribbon at x=[0.315..0.362], y=[0.212..0.228] (BGR saturated blue/red)
+    frame[int(0.212 * 900) : int(0.228 * 900), int(0.315 * 1600) : int(0.358 * 1600)] = (145, 70, 55)
+    # Brighter Spain/Portugal purple box at x=[0.362..0.388], y=[0.280..0.315]
+    frame[int(0.280 * 900) : int(0.315 * 900), int(0.362 * 1600) : int(0.388 * 1600)] = (210, 80, 180)
+
+    dx, dy = detect_camera_offset(frame)
+    assert abs(dy) < 0.015
+    assert abs(dx) < 0.025
+
+
+
 
 
 
