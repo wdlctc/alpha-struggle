@@ -289,7 +289,11 @@ def _inspect_modal(
             if die1 is None and kind == "war_result":
                 die1 = count_playdek_die_pips(frame, roi=(0.14, 0.24, 0.88, 0.66))
         if kind == "war_result":
-            m_low = " ".join(ln.lower() for ln in lines)
+            # Prioritize right-hand result panel (cx >= 0.54) and strip 'Victory Points'/'Victory on'
+            # so left-half War card rules text never spoofs a Defeat modal into die=6!
+            rp_war_lines = [ln.lower() for ln, _sc_w, cxy_w in items if float(cxy_w[0]) >= 0.54]
+            m_low = " ".join(rp_war_lines) if rp_war_lines else " ".join(ln.lower() for ln in lines)
+            m_low = re.sub(r"victory\s*(?:points?|on\b)", "", m_low)
             has_vic = any(k in m_low for k in ("victory", "success", "succeeded", "wins", "won", "conquered"))
             has_def = any(k in m_low for k in ("defeat", "failed", "failure", "unsuccessful", "no change", "no effect", "repelled", "stalemate"))
             if has_def and not has_vic:

@@ -394,22 +394,10 @@ def _classify_us_die_panel(die_texts: list[str], top_txt: str = "") -> str:
     die_joined = " ".join(str(t).lower() for t in (die_texts or []))
     die_flat = re.sub(r"[^a-z]", "", die_joined)
     top_low = str(top_txt or "").lower()
-    has_result = any(
-        k in die_flat
-        for k in (
-            "resultsummary",
-            "success",
-            "failed",
-            "failure",
-            "victory",
-            "defeat",
-            "wins",
-            "nochange",
-            "escaped",
-            "remains",
-        )
-    )
-    is_preview = (
+    # Explicit Playdek preview headers ('Result Preview', 'Operations Summary', 'Roll Die', etc.) MUST win
+    # over words like 'Victory' or 'Success' that appear inside War Event preview rules ('Victory on 4-6',
+    # '+2 Victory Points') — otherwise US commits a fake die=6 on the Preview screen before rolling!
+    has_explicit_preview = (
         any(
             k in die_flat
             for k in (
@@ -423,9 +411,26 @@ def _classify_us_die_panel(die_texts: list[str], top_txt: str = "") -> str:
             )
         )
         or "roll" in top_low
-    ) and not has_result
-    if is_preview:
+    )
+    if has_explicit_preview and "resultsummary" not in die_flat:
         return "preview"
+    # Strip preview/rules phrases like 'Victory Points' / 'Victory on' before checking result keywords
+    die_res_flat = re.sub(r"victory(?:points?|on)", "", die_flat)
+    has_result = any(
+        k in die_res_flat
+        for k in (
+            "resultsummary",
+            "success",
+            "failed",
+            "failure",
+            "victory",
+            "defeat",
+            "wins",
+            "nochange",
+            "escaped",
+            "remains",
+        )
+    )
     if has_result:
         return "result"
     return "unknown"
@@ -5745,9 +5750,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 else:
                     if rtype == "WAR_EVENT":
                         # War outcomes (#36 Brush War, #24 Indo-Pakistani War) are binary: Playdek's explicit
-                        # 'VICTORY' / 'DEFEAT' banner text overrides any miscounted die pip!
-                        has_vic_u = any(k in die_joined for k in ("victory", "success"))
-                        has_def_u = any(k in die_joined for k in ("defeat", "failed", "failure"))
+                        # 'VICTORY' / 'DEFEAT' banner text overrides any miscounted die pip (strip 'Victory Points'
+                        # / 'Victory on' so rules phrases never spoof a Victory!).
+                        war_clean = re.sub(r"victory\s*(?:points?|on\b)", "", die_joined)
+                        has_vic_u = any(k in war_clean for k in ("victory", "success"))
+                        has_def_u = any(k in war_clean for k in ("defeat", "failed", "failure"))
                         if has_def_u and not has_vic_u:
                             d1 = 1
                         elif has_vic_u and not has_def_u:

@@ -8103,6 +8103,37 @@ def test_match19_impossible_defcon2_coup_backs_out_via_undo_arrow(monkeypatch):
     assert clicks[-1][:2] == (0.032, 0.42)
 
 
+def test_match19_war_event_preview_with_victory_points_is_classified_as_preview():
+    """Match 19 T3 AR2 (#24 Indo-Pakistani War) & T5 AR2 (#36 Brush War) regression:
+    Playdek's War Event Result Preview panel prints 'Result Preview' alongside rules text like
+    'Victory on 4-6' / '+2 Victory Points'. _classify_us_die_panel must return 'preview' (NEVER
+    'result' -> fake die=6 before rolling!)."""
+    from scripts import play_vs_steam_ai as pvs
+
+    assert (
+        pvs._classify_us_die_panel(
+            ["Result Preview", "Indo-Pakistani War", "Target: Pakistan", "Victory on 4-6", "+2 Victory Points"],
+            top_txt="ar2:us",
+        )
+        == "preview"
+    )
+    assert (
+        pvs._classify_us_die_panel(
+            ["Result Summary", "Indo-Pakistani War", "Target: Pakistan", "DEFEAT"],
+            top_txt="ar2:us",
+        )
+        == "result"
+    )
+    assert (
+        pvs._classify_us_die_panel(
+            ["Result Summary", "Brush War", "Target: Brazil", "VICTORY", "+1 Victory Point"],
+            top_txt="ar2:us",
+        )
+        == "result"
+    )
+
+
+
 
 
 
