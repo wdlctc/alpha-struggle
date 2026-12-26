@@ -3256,7 +3256,7 @@ def run_ussr_vs_steam_ai(
                 " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.16, 0.16, 0.84, 0.34])),
             )
             is_trap_modal = (
-                "BEAR_TRAP_ACTIVE" in eff_set
+                (rcid == 0 and prop.get("phase") == "ACTION_ROUND" and "BEAR_TRAP_ACTIVE" in eff_set)
                 or any(k in trap_hdr for k in ("beartrap", "dragcardtotarget", "breaktrap"))
             ) and not any(k in trap_hdr for k in ("escaped", "remains", "resultsummary"))
             if is_trap_modal and want_cid not in SCORING_CARD_IDS:

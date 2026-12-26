@@ -6353,7 +6353,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     waits = 0
                     continue
             is_trap_modal = False
-            if "QUAGMIRE_ACTIVE" in (shadow.get("active_effects") or []) or not any(
+            # QUAGMIRE_ACTIVE only triggers the Break-Trap modal on US's own Action Round card play (rcid == 0,
+            # ACTION_ROUND) — NEVER during an in-event card discard like #10 Blockade, #77 Ask Not, or #108 Tehran!
+            if (
+                rcid == 0
+                and prop.get("phase") == "ACTION_ROUND"
+                and "QUAGMIRE_ACTIVE" in (shadow.get("active_effects") or [])
+            ) or not any(
                 k in top_txt for k in ("play", "action", "headline", "select", "discard", "card", "choose", "return", "reveal")
             ):
                 trap_hdr = re.sub(
