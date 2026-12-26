@@ -7263,6 +7263,80 @@ def test_match13_ar1_tehran_while_shadow_in_headline_reads_missile_envy_tab_firs
     assert committed == [48, 107, 110]
 
 
+def test_matches10_to_14_audit_fixes_space_event_missile_envy_4op_and_stale_vp(monkeypatch):
+    from scripts import play_vs_steam_ai as pvs
+
+    # 1. Match 13 L471: #18 Captured Nazi Scientist* Game Log says 'Event:CapturedNaziScientist* ... SpaceRace.'
+    # MUST replay as mode='event' (NEVER 'space' -> FallbackMode(space))!
+    committed_modes: list[int] = []
+
+    def fake_req_space(url, payload=None):
+        if url.endswith("/summary"):
+            if committed_modes:
+                return {"turn": 3, "ar": 4, "phase": "ACTION_ROUND", "decision_player": "US", "decision_type": "SELECT_CARD", "us_hand": [], "ussr_hand": []}
+            return {
+                "turn": 3,
+                "ar": 4,
+                "phase": "ACTION_ROUND",
+                "decision_player": "USSR",
+                "decision_type": "SELECT_PLAY_MODE",
+                "pending_op_card_id": 18,
+                "us_hand": [],
+                "ussr_hand": [],
+            }
+        if url.endswith("/legal_actions"):
+            return {
+                "actions": [
+                    {"semantic_button": "play_mode_event", "flat_action_id": 110, "action_name": "Resolution: EVENT"},
+                    {"semantic_button": "play_mode_ops_influence", "flat_action_id": 112, "action_name": "Resolution: OPS_INFLUENCE"},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            committed_modes.append(int(payload["flat_action_id"]))
+            return {"record": {"action_name": "Resolution: EVENT", "vp": -3, "defcon": 2}}
+        raise AssertionError(f"unexpected {url}")
+
+    monkeypatch.setattr(pvs, "_req", fake_req_space)
+    pvs._sync_ussr_from_gamelog_lines(
+        "http://eng",
+        ["Turn3,USSRAR4", "Captured Nazi Scientist*", "Event:CapturedNaziScientist*", "USSRadvancesto2inthe", "SpaceRace."],
+        {"turn": 3, "ar": 4, "phase": "ACTION_ROUND", "decision_player": "USSR", "decision_type": "SELECT_PLAY_MODE", "pending_op_card_id": 18, "us_hand": [], "ussr_hand": []},
+    )
+    assert committed_modes == [110]
+
+    # 2. Match 12 L875: _preinject_missile_envy_stolen_card for a 4-Op stolen card (#59 Flower Power)
+    # MUST evict OTHER 4-Op dummy cards (e.g. #23 Marshall Plan, #34 Nuclear Test Ban) so #59 is unique max!
+    synced_hands: list[list[int]] = []
+
+    def fake_req_me(url, payload=None):
+        if url.endswith("/sync_observed_hand"):
+            synced_hands.append(list(payload["card_ids"]))
+            return {"ok": True}
+        raise AssertionError(f"unexpected {url}")
+
+    monkeypatch.setattr(pvs, "_req", fake_req_me)
+    sh_me = {
+        "turn": 6,
+        "us_hand": [{"id": 49}],
+        "ussr_hand": [{"id": 38}, {"id": 23}, {"id": 34}, {"id": 54}],
+    }
+    assert pvs._preinject_missile_envy_stolen_card("http://eng", sh_me, 59, ussr_hl_cid=38) is True
+    assert len(synced_hands) == 1
+    assert 59 in synced_hands[0] and 38 in synced_hands[0]
+    assert 23 not in synced_hands[0] and 34 not in synced_hands[0]
+
+    # 3. Match 14 L867/1060: _sync_live_hud_scalars MUST NOT overwrite freshly scored US VP (+4) with
+    # Steam's stale pre-Banner-Continue 'AR 6: USSR' VP (-2)!
+    scalar_calls: list[dict] = []
+    monkeypatch.setattr(pvs, "_req", lambda url, payload=None: scalar_calls.append(payload) or {})
+    pvs._sync_live_hud_scalars(
+        "http://eng",
+        {"vp": -2, "defcon": 2, "turn": 5, "ar": 6, "active_side": "USSR"},
+        {"turn": 5, "ar": 6, "phase": "ACTION_ROUND", "decision_player": "US", "vp": 4, "defcon": 2, "resolving_card_id": 0},
+    )
+    assert scalar_calls == []
+
+
 def test_match10_headline_artwork_text_prefix_match_reagan_bombs_libya(monkeypatch):
     from scripts import play_ussr_vs_steam_ai as pussr
 

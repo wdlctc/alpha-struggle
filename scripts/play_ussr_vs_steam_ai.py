@@ -915,7 +915,10 @@ def _sync_us_from_gamelog_lines(
     else:
         mode = modal_mode
         if mode is None:
-            if "spacerace" in flat or ("space" in low and "attempt" in low):
+            if (
+                ("spacerace" in flat or ("space" in low and "attempt" in low))
+                and not (int(summary.get("pending_op_card_id") or 0) in (18, 80) and "event:" in low)
+            ):
                 mode = "space"
             elif "coup" in flat:
                 mode = "coup"

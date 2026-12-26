@@ -485,6 +485,10 @@ def _sync_live_hud_scalars(
         shadow.get("decision_player") == opp_side_u
         or shadow.get("waiting_for_die") is not None
         or int(shadow.get("resolving_card_id") or 0) != 0
+        or (
+            shadow.get("phase") == "ACTION_ROUND"
+            and str(hud.get("active_side") or "").upper() == opp_side_u
+        )
     ):
         _PENDING_DEFCON_JUMP = None
         _PENDING_VP_JUMP = None
@@ -911,19 +915,20 @@ def _preinject_missile_envy_stolen_card(
     stolen_cid: int,
     ussr_hl_cid: int | None = None,
 ) -> bool:
-    """Ensure `stolen_cid` is in USSR's shadow hand AND cap all other non-Headline USSR shadow cards
-    to `ops <= ops(stolen_cid)` so `ts_engine` Missile Envy (#49) ALWAYS hands US the real stolen
-    card event (e.g. #77 Ask Not What Your Country Can Do For You...) instead of stealing a higher-Ops
-    4-Op dummy card from USSR's guessed hand!"""
+    """Ensure `stolen_cid` is in USSR's shadow hand AND strictly highest-Ops among all non-Headline USSR
+    shadow cards (evicting other cards with `ops >= ops(stolen_cid)` when `stolen_ops >= 2`, else `>`)
+    so `ts_engine` Missile Envy (#49) deterministically hands US the real stolen card (e.g. #59 Flower Power
+    or #77 Ask Not...) with ZERO ties and ZERO fallback!"""
     stolen_ops = int(CARDS_BY_ID.get(int(stolen_cid), {}).get("ops", 3))
     us_ids = {int(c["id"]) for c in (shadow.get("us_hand") or [])}
     cur_ussr = [int(c["id"]) for c in (shadow.get("ussr_hand") or [])]
+    cap_ops = (stolen_ops - 1) if stolen_ops >= 2 else stolen_ops
     higher_dummies = [
         c
         for c in cur_ussr
         if c != int(stolen_cid)
         and (ussr_hl_cid is None or c != int(ussr_hl_cid))
-        and int(CARDS_BY_ID.get(c, {}).get("ops", 0)) > stolen_ops
+        and int(CARDS_BY_ID.get(c, {}).get("ops", 0)) > cap_ops
     ]
     if higher_dummies:
         keep: list[int] = [c for c in cur_ussr if c not in higher_dummies]
@@ -931,7 +936,7 @@ def _preinject_missile_envy_stolen_card(
             keep.append(int(stolen_cid))
         if ussr_hl_cid is not None and int(ussr_hl_cid) not in keep:
             keep.append(int(ussr_hl_cid))
-        # Pad evicted higher-Ops dummy slots with valid <= stolen_ops non-scoring cards so USSR hand size never shrinks
+        # Pad evicted >= stolen_ops dummy slots with valid strictly-lower-Ops non-scoring cards so USSR hand size never shrinks
         excl_pad = set(keep) | us_ids | {6, 49} | _era_excluded_card_ids(int(shadow.get("turn", 10)))
         for cand_c in range(1, 111):
             if len(keep) >= len(cur_ussr):
@@ -939,7 +944,7 @@ def _preinject_missile_envy_stolen_card(
             if cand_c in excl_pad:
                 continue
             c_ops = int(CARDS_BY_ID.get(cand_c, {}).get("ops", 0))
-            if 1 <= c_ops <= stolen_ops:
+            if 1 <= c_ops <= cap_ops:
                 keep.append(cand_c)
                 excl_pad.add(cand_c)
         _req(
@@ -947,7 +952,7 @@ def _preinject_missile_envy_stolen_card(
             {"side": "USSR", "card_ids": keep, "mark_known": False, "preserve_min_size": False},
         )
         print(
-            f"[vs_ai] Capped USSR shadow hand ops <= {stolen_ops} (evicted {higher_dummies}) & injected Missile Envy card #{stolen_cid}",
+            f"[vs_ai] Capped USSR shadow hand ops <= {cap_ops} (evicted {higher_dummies}) & injected unique max Missile Envy card #{stolen_cid}",
             flush=True,
         )
         return True
@@ -1182,7 +1187,9 @@ def _sync_ussr_from_gamelog_lines(
     low_ns = low.replace(" ", "")
     mode = modal_mode
     if mode is None:
-        if "spacerace" in low_ns:
+        if "spacerace" in low_ns and not (
+            int(summary.get("pending_op_card_id") or 0) in (18, 80) and "event:" in low_ns
+        ):
             mode = "space"
         elif "coup" in low:
             mode = "coup"
@@ -3812,6 +3819,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
     effect_icon_cache: dict[str, int] = {}
     last_effect_sigs: list[str] = []
     last_ussr_floating_cid: tuple[int, int, int] | None = None  # (turn, ar, card_id)
+    last_headline_preview_cid: tuple[int, int] | None = None  # (turn, card_id) for Missile Envy stolen card
     capture_misses = 0
     commit_streak = 0
     modal_dismiss_streak = 0
@@ -4292,6 +4300,16 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         waits = 0
                         is_us_choice_wait = True
                     else:
+                        if shadow.get("phase") == "HEADLINE" and shadow.get("decision_player") == "USSR":
+                            try:
+                                us_h_prev = {int(c["id"]) for c in (shadow.get("us_hand") or [])} | {49}
+                                prev_me_cid = _read_grain_sales_stolen_card(
+                                    perceptor, frame, us_hand_ids=us_h_prev, top_txt=top_txt
+                                )
+                                if prev_me_cid is not None:
+                                    last_headline_preview_cid = (int(shadow["turn"]), int(prev_me_cid))
+                            except Exception:
+                                pass
                         print("[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)", flush=True)
                         _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Card Preview"})
                         time.sleep(0.85)
@@ -4454,6 +4472,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     us_hand_ids=us_hand_me,
                     top_txt=top_txt,
                 )
+            if (
+                pre_stolen_me_cid is None
+                and shadow.get("phase") == "HEADLINE"
+                and shadow.get("decision_player") == "USSR"
+                and last_headline_preview_cid is not None
+                and last_headline_preview_cid[0] == int(shadow.get("turn", 0))
+            ):
+                pre_stolen_me_cid = int(last_headline_preview_cid[1])
             if not _right_menu_ready and has_center_card_preview(frame):
                 print("[vs_ai] Closing zoomed card preview before 'Select Use' floating card -> (0.500, 0.450)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview For Floating Card"})
