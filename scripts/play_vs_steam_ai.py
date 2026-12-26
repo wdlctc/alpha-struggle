@@ -4206,6 +4206,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     or (shadow["decision_type"] == "SELECT_CARD" and int(shadow.get("resolving_card_id") or 0) != 0)
                 )
             ):
+                if (
+                    re.sub(r"[^a-z]", "", opt_hit[0].lower()) == "pass"
+                    and shadow["decision_player"] == "USSR"
+                    and _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow)
+                ):
+                    waits = 0
+                    continue
                 if has_center_card_preview(frame):
                     print(f"[vs_ai] Closing zoomed card preview before banner '{opt_hit[0]}' -> (0.500, 0.450)", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": f"Close Preview Before {opt_hit[0]}"})
@@ -6846,6 +6853,21 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if reopened:
                     waits += 1
                     continue
+                if (
+                    intent == "op_mode"
+                    and shadow.get("allow_early_stop")
+                    and is_map_influence_prompt(top_txt)
+                ):
+                    # Optional event free Ops (e.g. #96 Tear Down This Wall) was already passed/resolved on
+                    # Steam while Steam is now prompting the next map-influence step (e.g. #106 NORAD 'Place 1 Influence')!
+                    done_rec = _commit_legal(
+                        engine_url,
+                        lambda a: a.get("ui_intent") == "confirm_done",
+                        f"Skip Already-Passed Optional OpMode (pcid={shadow.get('pending_op_card_id')})",
+                    )
+                    if done_rec is not None:
+                        waits = 0
+                        continue
                 waits += 1
                 if waits >= 4:
                     print(f"[vs_ai] US Button '{sem}' not visible (saw {[t for t, _, _ in right_items]}). Pausing.", flush=True)
