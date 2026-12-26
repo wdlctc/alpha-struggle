@@ -1215,7 +1215,7 @@ def _sync_ussr_from_gamelog_lines(
         "influence": ("play_mode_ops_influence", "op_mode_influence"),
         "event": ("play_mode_event", "play_mode_event_first"),
     }
-    _EVENT_GRANTS_OPS_CARDS: frozenset[int] = frozenset({26, 32, 47, 49, 57, 62, 107})
+    _EVENT_GRANTS_OPS_CARDS: frozenset[int] = frozenset({26, 32, 47, 49, 57, 62, 90, 107})
     for _ in range(6):
         summary = _req(f"{engine_url}/summary")
         dt = str(summary["decision_type"])
@@ -1282,14 +1282,17 @@ def _sync_ussr_from_gamelog_lines(
                         _req(f"{engine_url}/ensure_card_in_hand", {"side": "USSR", "card_id": int(pre_p32)})
             elif (
                 dt == "SELECT_PLAY_MODE"
-                and pend_cid == 57
+                and pend_cid in (57, 90)
                 and cur_mode == "coup"
                 and (
                     "event:" in low_ns
                     or (
-                        int(summary.get("defcon", 5)) <= 2
-                        and modal_country_id is not None
+                        modal_country_id is not None
                         and bool(COUNTRIES_BY_ID.get(int(modal_country_id), {}).get("battleground"))
+                        and (
+                            int(summary.get("defcon", 5)) <= 2
+                            or (live_defcon is not None and int(live_defcon) >= int(summary.get("defcon", 5)))
+                        )
                     )
                 )
             ):
