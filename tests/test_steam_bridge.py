@@ -7916,6 +7916,22 @@ def test_match16_model_align_headline_never_picks_scoring_card_as_low_ops_fallba
     assert committed == [11]
 
 
+def test_match17_has_center_card_preview_detects_upper_right_missile_envy_popup():
+    """Match 17 T7 Headline regression: Missile Envy #49 stolen card preview (#57 ABM Treaty)
+    renders upper-right-offset at x=[0.495..0.70], y=[0.095..0.555]. has_center_card_preview
+    must detect it while returning False on a dark/normal map background."""
+    from alpha_struggle.steam_bridge.playdek_ui import has_center_card_preview
+
+    bg = np.full((900, 1440, 3), (90, 95, 100), dtype=np.uint8)
+    assert has_center_card_preview(bg) is False
+
+    frame = bg.copy()
+    # White upper-right card popup (x=[0.495..0.70], y=[0.095..0.555])
+    frame[int(0.095 * 900) : int(0.555 * 900), int(0.495 * 1440) : int(0.70 * 1440)] = (238, 238, 238)
+    assert has_center_card_preview(frame) is True
+
+
+
 
 
 

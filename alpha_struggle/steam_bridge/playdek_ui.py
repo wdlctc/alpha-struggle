@@ -712,6 +712,17 @@ def has_center_card_preview(frame: np.ndarray) -> bool:
     right_card = frame[int(0.45 * h) : int(0.74 * h), int(0.58 * w) : int(0.71 * w)]
     if right_card.size > 0 and float((cv2.cvtColor(right_card, cv2.COLOR_BGR2GRAY) > 200).mean()) >= 0.55:
         return True
+    # Upper-right-offset stolen/revealed card popups (e.g. Missile Envy #49 showing #57 ABM Treaty at
+    # x=[0.495..0.70], y=[0.095..0.555]): pure-white top header strip + bright rules text body!
+    ur_body = frame[int(0.32 * h) : int(0.53 * h), int(0.51 * w) : int(0.68 * w)]
+    ur_top = frame[int(0.10 * h) : int(0.135 * h), int(0.51 * w) : int(0.68 * w)]
+    if (
+        ur_body.size > 0
+        and ur_top.size > 0
+        and float((cv2.cvtColor(ur_body, cv2.COLOR_BGR2GRAY) > 200).mean()) >= 0.65
+        and float((cv2.cvtColor(ur_top, cv2.COLOR_BGR2GRAY) > 200).mean()) >= 0.70
+    ):
+        return True
     return False
 
 

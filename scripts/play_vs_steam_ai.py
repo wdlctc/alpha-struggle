@@ -4423,8 +4423,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                                     last_headline_preview_cid = (int(shadow["turn"]), int(prev_me_cid))
                             except Exception:
                                 pass
-                        print("[vs_ai] Dismissing opponent card preview -> clicking (0.500, 0.450)", flush=True)
-                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Card Preview"})
+                        # Click strictly outside upper-right-offset card previews (x=[0.495..0.70], e.g. Missile Envy
+                        # #57 ABM Treaty popup) because clicking (0.500, 0.450) hits inside the card and won't close it!
+                        _h_cp, _w_cp = frame.shape[:2]
+                        _ur_top_cp = frame[int(0.10 * _h_cp) : int(0.135 * _h_cp), int(0.51 * _w_cp) : int(0.68 * _w_cp)]
+                        _is_ur_cp = _ur_top_cp.size > 0 and float((cv2.cvtColor(_ur_top_cp, cv2.COLOR_BGR2GRAY) > 200).mean()) >= 0.70
+                        _dx_cp, _dy_cp = (0.300, 0.500) if _is_ur_cp else (0.500, 0.450)
+                        print(f"[vs_ai] Dismissing opponent card preview -> clicking ({_dx_cp:.3f}, {_dy_cp:.3f})", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": _dx_cp, "ny": _dy_cp, "label": "Dismiss Card Preview"})
                         time.sleep(0.85)
                         continue
                 if not is_us_choice_wait:
@@ -4433,8 +4439,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             waits = 0
                             continue
                     if waits >= 12 and waits % 12 == 0:
-                        print(f"[vs_ai] Still waiting ({waits}x) on '{top_txt}' -> clicking neutral (0.500, 0.450) to advance popup", flush=True)
-                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Advance Waiting Popup"})
+                        _wx_n, _wy_n = (0.300, 0.500) if (waits % 24 == 0) else (0.500, 0.450)
+                        print(f"[vs_ai] Still waiting ({waits}x) on '{top_txt}' -> clicking neutral ({_wx_n:.3f}, {_wy_n:.3f}) to advance popup", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": _wx_n, "ny": _wy_n, "label": "Advance Waiting Popup"})
                         time.sleep(0.85)
                         continue
                     if waits >= 8 and waits % 8 == 0 and (shadow["decision_player"] == "US" or waits == 16):
@@ -7029,6 +7036,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     if done_rec is not None:
                         waits = 0
                         continue
+                if has_center_card_preview(frame) and waits < 6:
+                    print(f"[vs_ai] Card preview covering '{sem}' menu -> dismissing (0.300, 0.500)", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.300, "ny": 0.500, "label": f"Dismiss Preview Before {sem}"})
+                    waits += 1
+                    time.sleep(0.60)
+                    continue
                 waits += 1
                 if waits >= 4:
                     print(f"[vs_ai] US Button '{sem}' not visible (saw {[t for t, _, _ in right_items]}). Pausing.", flush=True)
@@ -7055,6 +7068,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     _req(f"{hud_url}/api/click_norm", {"nx": 0.732, "ny": 0.625, "label": "Scroll Region List Down"})
                     waits += 1
                     time.sleep(0.55)
+                    continue
+                if has_center_card_preview(frame) and waits < 6:
+                    print(f"[vs_ai] Card preview covering '{sem}' menu -> dismissing (0.300, 0.500)", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.300, "ny": 0.500, "label": f"Dismiss Preview Before {sem}"})
+                    waits += 1
+                    time.sleep(0.60)
                     continue
                 waits += 1
                 if waits >= 4:
