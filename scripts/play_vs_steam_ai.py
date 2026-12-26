@@ -2368,7 +2368,8 @@ def _sync_active_effect_icons(
     uncached_right_all = [s for s in slots if s["side"] == "right" and s["sig"] not in icon_cache]
 
     pre_top_txt = " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.22, 0.06, 0.78, 0.14]))
-    pre_was_map_prompt = is_map_influence_prompt(pre_top_txt)
+    pre_top_flat = re.sub(r"[^a-z]", "", pre_top_txt)
+    pre_was_map_prompt = is_map_influence_prompt(pre_top_txt) or ("remove" in pre_top_flat)
 
     active_cids: list[int] = []
     cmc_us: bool | None = None
@@ -2420,8 +2421,8 @@ def _sync_active_effect_icons(
                     if any(k in c_txt for k in ("cubanmissile", "cancelcuban", "westgermanyorturkey", "remove2")):
                         center_cmc = True
                 if (
-                    (not pre_was_map_prompt and is_map_influence_prompt(pop_top_txt))
-                    or any(k in pop_top_flat for k in ("cuban", "missile", "remove", "cancel", "westgermany", "turkey"))
+                    (not pre_was_map_prompt and (is_map_influence_prompt(pop_top_txt) or "remove" in pop_top_flat))
+                    or any(k in pop_top_flat for k in ("cuban", "missile", "cancel", "westgermany", "turkey"))
                     or cancel_hit is not None
                     or center_cmc
                 ):

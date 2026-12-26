@@ -7397,6 +7397,58 @@ def test_match13_missile_envy_us_reveals_flower_power(monkeypatch):
     assert committed == [58]
 
 
+def test_match14_cmc_icon_ignores_preexisting_remove_prompt(monkeypatch):
+    """Match 14 regression: when the top banner ALREADY shows a map removal prompt (e.g.
+    #99 Pershing II Deployed 'Even AR7: US Remove 3 Influence' OCR'd as 'remove3lnfluence'),
+    clicking an unrelated active-effect icon must NOT match 'remove' in pop_top_flat and
+    falsely cache that icon as #40 Cuban Missile Crisis."""
+    from scripts import play_vs_steam_ai as pvs
+
+    frame = np.zeros((900, 1600, 3), dtype=np.uint8)
+    slot = {"side": "left", "row": 0, "slot": 4, "sig": "left:r0:4:abc", "click_xy": (0.04, 0.25)}
+    monkeypatch.setattr(pvs, "detect_active_effect_icon_slots", lambda _f: [slot])
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: frame)
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: False)
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda _f: False)
+    monkeypatch.setattr(pvs, "_has_colored_continue_btn", lambda _f: False)
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    def fake_ocr(_p, _f, roi):
+        if roi == [0.22, 0.06, 0.78, 0.14]:
+            return [("even ar7:us remove3lnfluence 5 5", 0.9, (0.5, 0.09))]
+        if roi == [0.00, 0.19, 0.24, 0.66]:
+            return [("Warsaw Pact Formed", 0.95, (0.10, 0.30))]
+        return []
+
+    monkeypatch.setattr(pvs, "ocr_roi", fake_ocr)
+
+    synced: list[dict] = []
+
+    def fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/sync_active_effects"):
+            synced.append(dict(body or {}))
+            return {"active_effects": ["WARSAW_PACT_FORMED"], "added": ["WARSAW_PACT_FORMED"], "removed": []}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+
+    icon_cache: dict[str, int] = {}
+    sigs = pvs._sync_active_effect_icons(
+        "http://hud",
+        "http://eng",
+        object(),
+        frame,
+        icon_cache,
+        [],
+        shadow={"active_effects": [], "history": []},
+    )
+    assert sigs == ["left:r0:4:abc"]
+    assert icon_cache["left:r0:4:abc"] == 16
+    assert synced and synced[0]["active_card_ids"] == [16]
+    assert synced[0].get("cmc_us") is None
+
+
+
 
 
 

@@ -2784,6 +2784,27 @@ def run_ussr_vs_steam_ai(
                         _restore_map_pan(hud_url, p_dh)
                     time.sleep(0.75)
                     continue
+            # Match-14 T9 Headline regression: if shadow skipped Headline (e.g. after a North Sea Oil AR8)
+            # and is already in `ACTION_ROUND` while Steam explicitly shows `Select a Card to Headline`,
+            # re-import live Steam Headline state so USSR selects its real Headline card instead of spinning!
+            if "selectacardtoheadline" in top_flat:
+                print(
+                    f"[vs_ai_ussr] Steam is on T{hud.get('turn') or shadow['turn']} Headline ('{top_txt[:45]}') while shadow already skipped to AR{shadow.get('ar')} -> re-importing live HEADLINE state!",
+                    flush=True,
+                )
+                import_live_steam_state(
+                    hud_url,
+                    engine_url,
+                    override_phase="HEADLINE",
+                    override_player="USSR",
+                    override_ar=0,
+                    allow_turn_regression=True,
+                    full_scan=False,
+                    my_side="USSR",
+                )
+                waits = 0
+                time.sleep(0.5)
+                continue
             print("[vs_ai_ussr] Waiting for Playdek Headline -> AR1 transition...", flush=True)
             time.sleep(0.55)
             continue
