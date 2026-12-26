@@ -4051,11 +4051,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         is_discard_pile_pick = (
             (not is_map_influence_prompt(top_probe_txt))
             and (not has_continue_banner)
+            and (not any(k in top_probe_flat for k in ("selectuse", "foroperations", "useforevent")))
             and (
                 is_shadow_discard_pick
                 or any(k in top_probe_flat for k in ("discardpile", "fromthediscard", "eventcardfrom", "selectaneventcard"))
                 or (
                     shadow.get("decision_player") == "US"
+                    and shadow.get("decision_type") == "SELECT_CARD"
                     and fl_ev is not None
                     and int(fl_ev[0]) in (43, 85)
                     and "waiting" not in top_probe_flat
