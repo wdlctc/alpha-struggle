@@ -2640,7 +2640,7 @@ def _align_shadow_to_us_event(
                     if m is not None:
                         ussr_hl_cid = int(m[0])
                         break
-            if ussr_hl_cid is None and live_ar_align == 0 and us_hl_id != 49:
+            if ussr_hl_cid is None and live_ar_align == 0 and us_hl_id not in (49, 67):
                 fc_hl = read_floating_event_card(perceptor, frame)
                 if fc_hl is not None and int(fc_hl[0]) not in excluded:
                     ussr_hl_cid = int(fc_hl[0])
