@@ -574,7 +574,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 rec_ts = time.strftime("%Y%m%d_%H%M%S")
                 rec_path = Path(args.record_dir).expanduser() / f"game_{args.side.upper()}_g{game_idx}_{rec_ts}.mp4"
-                recorder = SteamGameRecorder(rec_path, fps=args.record_fps)
+                recorder = SteamGameRecorder(rec_path, fps=args.record_fps, hud_url=hud_url)
                 recorder.start()
                 recorder_started = True
 

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -43,11 +44,16 @@ class SteamGameRecorder:
         fps: float = 5.0,
         max_width: int = 1280,
         log_fn: Any = print,
+        hud_url: str | None = None,
+        min_free_gb_for_native_sc: float = 25.0,
     ) -> None:
         self.output_path = Path(output_path)
         self.fps = max(1.0, min(30.0, float(fps)))
         self.max_width = max(320, int(max_width))
         self.log_fn = log_fn
+        self.hud_url = hud_url.rstrip("/") if hud_url else None
+        self.min_free_gb_for_native_sc = float(min_free_gb_for_native_sc)
+        self._use_hud_stream = False
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
         self._sc_proc: subprocess.Popen[bytes] | None = None
@@ -67,6 +73,18 @@ class SteamGameRecorder:
         """
         if sys.platform != "darwin":
             return False
+        if self.hud_url:
+            try:
+                free_gb = shutil.disk_usage(self.output_path.parent).free / float(1024**3)
+            except Exception:
+                free_gb = 999.0
+            if free_gb < self.min_free_gb_for_native_sc:
+                self._use_hud_stream = True
+                self.log_fn(
+                    f"[record] Free disk {free_gb:.1f} GiB < {self.min_free_gb_for_native_sc:.0f} GiB -> "
+                    f"using compact HUD-stream H.264 MP4 ({self.fps:.1f} fps) instead of 15GB+ screencapture .mov"
+                )
+                return False
         sc_bin = "/usr/sbin/screencapture"
         if not Path(sc_bin).exists():
             return False
@@ -246,6 +264,20 @@ class SteamGameRecorder:
             except Exception:
                 pass
 
+    def _grab_hud_frame(self) -> np.ndarray | None:
+        if not self.hud_url:
+            return None
+        try:
+            with urllib.request.urlopen(f"{self.hud_url}/api/frame.jpg", timeout=1.5) as resp:
+                raw = resp.read()
+            if not raw:
+                return None
+            arr = np.frombuffer(raw, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            return frame if (frame is not None and frame.size > 0) else None
+        except Exception:
+            return None
+
     def _run(self) -> None:
         period = 1.0 / self.fps
         backend = "none"
@@ -256,22 +288,26 @@ class SteamGameRecorder:
         try:
             while not self._stop_evt.is_set():
                 t0 = time.monotonic()
-                if win is None or (t0 - last_win_refresh) >= 5.0:
-                    win = find_twilight_window()
-                    last_win_refresh = t0
-                if win is not None:
-                    try:
-                        frame = capture_rect_bgr(win)
-                    except Exception:
-                        frame = None
-                        win = None
-                    if frame is not None and frame.size > 0:
-                        if writer is None:
-                            out_w, out_h = _fit_target_size(frame.shape[1], frame.shape[0], self.max_width)
-                            backend, writer = self._open_writer(out_w, out_h)
-                            self._backend = backend
-                        if self._write_frame(backend, writer, frame, out_w, out_h):
-                            self._frame_count += 1
+                frame: np.ndarray | None = None
+                if self._use_hud_stream:
+                    frame = self._grab_hud_frame()
+                else:
+                    if win is None or (t0 - last_win_refresh) >= 5.0:
+                        win = find_twilight_window()
+                        last_win_refresh = t0
+                    if win is not None:
+                        try:
+                            frame = capture_rect_bgr(win)
+                        except Exception:
+                            frame = None
+                            win = None
+                if frame is not None and frame.size > 0:
+                    if writer is None:
+                        out_w, out_h = _fit_target_size(frame.shape[1], frame.shape[0], self.max_width)
+                        backend, writer = self._open_writer(out_w, out_h)
+                        self._backend = f"hud+{backend}" if self._use_hud_stream else backend
+                    if self._write_frame(backend, writer, frame, out_w, out_h):
+                        self._frame_count += 1
                 elapsed = time.monotonic() - t0
                 rem = period - elapsed
                 if rem > 0:

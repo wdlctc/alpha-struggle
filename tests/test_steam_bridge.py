@@ -7983,6 +7983,25 @@ def test_match17_star_wars_copy_button_matches_event_confirm_card():
     assert btn[0] == "Copy ABM Treaty"
 
 
+def test_video_recorder_uses_compact_hud_stream_when_macos_disk_low(monkeypatch, tmp_path):
+    """When macOS free disk is below min_free_gb_for_native_sc (25 GiB) and hud_url is given,
+    SteamGameRecorder must skip 15GB+ native screencapture .mov and record compact HUD-stream MP4."""
+    from collections import namedtuple
+    import shutil
+    from alpha_struggle.steam_bridge import video_recorder as vr
+
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    monkeypatch.setattr(vr.sys, "platform", "darwin")
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(100 * 1024**3, 89 * 1024**3, 11 * 1024**3))
+
+    out_mp4 = tmp_path / "compact_test.mp4"
+    rec = vr.SteamGameRecorder(out_mp4, fps=5.0, hud_url="http://127.0.0.1:8770", log_fn=lambda _m: None)
+    assert rec._try_start_macos_screencapture() is False
+    assert rec._use_hud_stream is True
+    assert rec.output_path.suffix == ".mp4"
+
+
+
 
 
 
