@@ -8066,6 +8066,44 @@ def test_video_recorder_uses_compact_hud_stream_when_macos_disk_low(monkeypatch,
     assert rec.output_path.suffix == ".mp4"
 
 
+def test_match19_impossible_defcon2_coup_backs_out_via_undo_arrow(monkeypatch):
+    """Match 19 T4 AR3 regression: at DEFCON 2 when zero safe non-battleground USSR targets exist,
+    _resolve_unexpected_coup_or_realign must NEVER click a battleground and must click Playdek's
+    left blue Undo arrow (0.032, 0.420) to cancel Coup Attempt cleanly instead of looping forever."""
+    from scripts import play_vs_steam_ai as pvs
+
+    clicks: list[tuple[float, float, str]] = []
+    frame = np.zeros((900, 1440, 3), dtype=np.uint8)
+
+    def fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/api/click_norm"):
+            clicks.append((float(body["nx"]), float(body["ny"]), str(body["label"])))
+            return {"ok": True}
+        raise AssertionError(url)
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: frame)
+    monkeypatch.setattr(pvs, "detect_camera_dy", lambda _f: 0.0)
+    monkeypatch.setattr(pvs, "find_glowing_countries", lambda _f, _c, cam_dy=0.0: [70, 77, 79])  # only BGs glowing!
+    monkeypatch.setattr(pvs, "ocr_roi", lambda _p, _f, _r: [("Select Coup Country", 0.99, [0.5, 0.1])])
+    monkeypatch.setattr(pvs, "_has_colored_continue_btn", lambda _f: False)
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    ok = pvs._resolve_unexpected_coup_or_realign(
+        "http://hud",
+        object(),
+        {"70": [0.18, 0.49], "77": [0.23, 0.50], "79": [0.30, 0.62], "56": [0.45, 0.55]},
+        initial_frame=frame,
+        top_flat="ussrar3usselectcoupcountry",
+        cur_defcon=2,
+    )
+    assert ok is True
+    # Must NEVER click any battleground (70, 77, 79) and MUST finish with Undo arrow (0.032, 0.420)!
+    assert all("Panama" not in lbl and "Venezuela" not in lbl and "Brazil" not in lbl for _, _, lbl in clicks)
+    assert clicks[-1][:2] == (0.032, 0.42)
+
+
+
 
 
 

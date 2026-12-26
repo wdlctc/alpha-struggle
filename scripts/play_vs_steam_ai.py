@@ -3514,7 +3514,7 @@ def _resolve_unexpected_coup_or_realign(
     if frame is None:
         return False
     cam_dy = detect_camera_dy(frame)
-    glow = find_glowing_countries(frame, countries)
+    glow = _find_glowing_with_dy(frame, countries, cam_dy)
     is_defcon2_coup = "selectcoup" in top_flat and int(cur_defcon) <= 2
     if "selectwar" in top_flat:
         # Indo-Pakistani War (India #33, Pakistan #32), Iran-Iraq War (Iran #25, Iraq #24), then Brush War (stability <= 2)
@@ -3603,12 +3603,19 @@ def _resolve_unexpected_coup_or_realign(
                     _req(f"{hud_url}/api/click_norm", {"nx": mx3, "ny": my3, "label": "Dismiss Healed Coup/Realign/War"})
                     time.sleep(0.8)
             return True
-    # All candidates rejected -> back out via Undo/Cancel/Done if available instead of spinning forever on candidate #0
+    # All candidates rejected -> back out via Continue/Done or Playdek's left blue Undo arrow (0.032, 0.420)
+    # (e.g. DEFCON 2 Select Coup Country when zero safe non-battleground targets exist on the board!)
     if _has_colored_continue_btn(frame):
         _req(f"{hud_url}/api/click_norm", {"nx": 0.936, "ny": 0.7266, "label": "Finish Healed Coup/Realign/War"})
         time.sleep(0.7)
         return True
-    return False
+    print(
+        "[vs_ai] No safe Coup/Realign/War target accepted (e.g. DEFCON-2 zero non-BG targets) -> clicking left Undo arrow (0.032, 0.420)",
+        flush=True,
+    )
+    _req(f"{hud_url}/api/click_norm", {"nx": 0.032, "ny": 0.420, "label": "Undo Impossible Coup/Realign/War"})
+    time.sleep(0.85)
+    return True
 
 
 def _load_countries_profile(hud_url: str, profile_path: str | None = None) -> dict[str, list[float]]:
