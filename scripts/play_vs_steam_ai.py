@@ -7171,7 +7171,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 c_acts_re = [a for a in legal_re if a.get("ui_intent") == "country" and a.get("target_country_id") is not None]
                 if c_acts_re:
                     c_dx_re, c_dy_re = detect_camera_offset(frame)
-                    glow_re = set(find_glowing_countries(frame, countries, dy=c_dy_re))
+                    glow_re = set(_find_glowing_with_dy(frame, countries, c_dy_re))
                     pick_re = next((a for a in c_acts_re if int(a["target_country_id"]) in glow_re), c_acts_re[0])
                     cid_re = int(pick_re["target_country_id"])
                     if str(cid_re) in countries:
