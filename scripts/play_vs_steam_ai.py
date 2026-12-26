@@ -3679,6 +3679,71 @@ def _parse_trap_escape_outcome(trap_lines: list[str], pip_die: int | None) -> in
     return int(pip_die) if pip_die is not None else None
 
 
+def _match_modal_target_country_from_boxes(mid_boxes: list[tuple[str, float, tuple[float, float]]]) -> int | None:
+    """Match a Playdek Coup/Realign/War modal target country, prioritizing the right-hand
+    result panel (cx >= 0.54) BEFORE the left-half card rules box so card body text
+    (e.g. #53 South African Unrest: 'adds 2 Influence in South Africa') never overrides
+    the real right-panel target country (e.g. 'Colombia')."""
+    _m_noise = (
+        "result",
+        "summary",
+        "military",
+        "coup",
+        "realign",
+        "war",
+        "success",
+        "failure",
+        "failed",
+        "victory",
+        "defeat",
+        "roll",
+        "unrest",
+        "adds",
+        "removes",
+        "either",
+        "influence",
+    )
+    for _min_x_m in (0.54, 0.35):
+        for idx_m, (t, _, cxy_m) in enumerate(mid_boxes):
+            cx_m = float(cxy_m[0])
+            if cx_m < _min_x_m:
+                continue
+            s_m = t.strip()
+            if not s_m or len(s_m) > 26 or re.search(r"\s+[1-5]$", s_m):
+                continue
+            if any(k in s_m.lower() for k in _m_noise):
+                continue
+            if idx_m + 1 < len(mid_boxes):
+                s_m2 = mid_boxes[idx_m + 1][0].strip()
+                cx_m2 = float(mid_boxes[idx_m + 1][2][0])
+                if (
+                    cx_m2 >= _min_x_m
+                    and s_m2
+                    and len(s_m2) <= 22
+                    and not re.search(r"\s+[1-5]$", s_m2)
+                    and not any(k in s_m2.lower() for k in _m_noise)
+                ):
+                    mc_pair = match_country_name(f"{s_m} {s_m2}")
+                    if mc_pair is not None:
+                        return mc_pair
+            mc = match_country_name(s_m)
+            if mc is not None:
+                return mc
+    return None
+
+
+def _select_phantom_drain_action(engine_url: str, shadow: dict, fallback_prop: dict | None) -> dict | None:
+    """When draining a phantom shadow-only US event substep, ALWAYS prefer CONFIRM_DONE / PASS
+    on optional SELECT_CARD substeps (#77 Ask Not / #108 Tehran / Space Box 6) so draining
+    never discards cards from US's shadow hand or deck."""
+    if shadow.get("decision_type") == "SELECT_CARD":
+        leg_ph = _req(f"{engine_url}/legal_actions").get("actions") or []
+        pass_act = next((a for a in leg_ph if a.get("ui_intent") == "confirm_done"), None)
+        if pass_act is not None:
+            return pass_act
+    return fallback_prop
+
+
 def _is_phantom_us_event_during_ussr_modal(
     shadow: dict[str, Any], hud: dict[str, Any], modal_kind: str | None
 ) -> bool:
@@ -4633,14 +4698,18 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     # Shadow is stuck on a phantom US event substep (e.g. #22 Independent Reds skipped by Playdek)
                     # while Steam already moved to USSR's turn and opened USSR's action modal! Drain the phantom
                     # step WITHOUT dismissing the modal so the next loop replays USSR's modal cleanly at true DEFCON!
-                    prop_ph = _req(f"{engine_url}/propose_action")["proposal"]
-                    if prop_ph is not None and prop_ph.get("side") == "US":
+                    ph_act = _select_phantom_drain_action(engine_url, shadow, None)
+                    if ph_act is None:
+                        prop_ph = _req(f"{engine_url}/propose_action")["proposal"]
+                        if prop_ph is not None and prop_ph.get("side") == "US":
+                            ph_act = prop_ph
+                    if ph_act is not None:
                         print(
                             f"[vs_ai] Draining phantom US event rcid={shadow.get('resolving_card_id')} "
-                            f"({prop_ph['action_name']}) BEFORE USSR '{m_kind}' modal (preserving modal & DEFCON)",
+                            f"({ph_act['action_name']}) BEFORE USSR '{m_kind}' modal (preserving modal & DEFCON)",
                             flush=True,
                         )
-                        _req(f"{engine_url}/commit_action", {"flat_action_id": prop_ph["flat_action_id"]})
+                        _req(f"{engine_url}/commit_action", {"flat_action_id": ph_act["flat_action_id"]})
                         waits = 0
                         continue
                 if m_kind in ("view_hand", "defcon_change", "turn_summary", "generic_summary", "scoring_result", "coup_result", "war_result", "realign_result", "space_result", "olympic_result", "summit_result", "trap_result"):
@@ -4923,22 +4992,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                                     needs_post_ussr_board_sync = True
 
                     if modal_country_id is None and modal_kind in ("coup_result", "realign_result", "war_result"):
-                        mid_boxes = ocr_roi(perceptor, frame, [0.35, 0.20, 0.72, 0.46])
-                        for idx_m, (t, _, _) in enumerate(mid_boxes):
-                            s_m = t.strip()
-                            if not s_m or re.search(r"\s+[1-5]$", s_m):
-                                continue
-                            if idx_m + 1 < len(mid_boxes):
-                                s_m2 = mid_boxes[idx_m + 1][0].strip()
-                                if s_m2 and not re.search(r"\s+[1-5]$", s_m2):
-                                    mc_pair = match_country_name(f"{s_m} {s_m2}")
-                                    if mc_pair is not None:
-                                        modal_country_id = mc_pair
-                                        break
-                            mc = match_country_name(s_m)
-                            if mc is not None:
-                                modal_country_id = mc
-                                break
+                        mid_boxes = ocr_roi(perceptor, frame, [0.35, 0.20, 0.88, 0.56])
+                        modal_country_id = _match_modal_target_country_from_boxes(mid_boxes)
 
                 # Never misattribute US's own just-played card modal (e.g. Captured Nazi Scientist Space Race, Korean War, etc.) to USSR
                 # when shadow is already on USSR's NEXT Action Round (`SELECT_CARD`).
@@ -5228,28 +5283,34 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             if _handle_unexpected_choice_modal(hud_url, perceptor, frame, cur_vp=cur_vp, cur_defcon=cur_d, modal_items=modal_items):
                 waits = 0
                 continue
-            # Catch unhandled optional US discard prompt during USSR/Headline wait (e.g. Missile Envy #49
-            # stealing #77 "Ask Not What Your Country Can Do For You..." -> 'You May Discard a Card from Your Hand'
-            # with bottom-right 'Do Not Discard' button when shadow already moved past Headline!).
-            if any(k in top_flat for k in ("youmaydiscard", "maydiscardacard", "discardacardfromyourhand")):
-                dnd_items = ocr_roi(perceptor, frame, [0.76, 0.65, 0.99, 0.79])
-                dnd_btn = next(
-                    (
-                        (t, cxy)
-                        for t, _, cxy in dnd_items
-                        if any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("donotdiscar", "donot", "done", "cancel", "skip"))
-                    ),
-                    None,
-                )
-                if dnd_btn is not None:
-                    print(
-                        f"[vs_ai] Optional US discard prompt '{top_txt}' during USSR wait -> clicking '{dnd_btn[0]}' {dnd_btn[1]}",
-                        flush=True,
-                    )
-                    _req(f"{hud_url}/api/click_norm", {"nx": dnd_btn[1][0], "ny": dnd_btn[1][1], "label": f"Dismiss Optional Discard ({dnd_btn[0]})"})
+            # Optional US discard prompt during USSR/Headline wait (e.g. #108 Our Man in Tehran
+            # 'You May Discard Cards from the Deck' or #77 "Ask Not What Your Country Can Do For You..."
+            # 'You May Discard a Card from Your Hand'): ALWAYS align shadow into US's SELECT_CARD substep
+            # FIRST so AlphaStruggle makes the real neural discard decision instead of blindly clicking
+            # 'Do Not Discard' and desyncing shadow!
+            if any(k in top_flat for k in ("youmaydiscard", "maydiscardacard", "discardacardfromyourhand", "discardcardsfromthedeck")):
+                if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
                     waits = 0
-                    time.sleep(0.9)
                     continue
+                if waits >= 3:
+                    dnd_items = ocr_roi(perceptor, frame, [0.76, 0.65, 0.99, 0.79])
+                    dnd_btn = next(
+                        (
+                            (t, cxy)
+                            for t, _, cxy in dnd_items
+                            if any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("donotdiscar", "donot", "done", "cancel", "skip"))
+                        ),
+                        None,
+                    )
+                    if dnd_btn is not None:
+                        print(
+                            f"[vs_ai] Optional US discard prompt '{top_txt}' unaligned after {waits} waits -> clicking '{dnd_btn[0]}' {dnd_btn[1]}",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": dnd_btn[1][0], "ny": dnd_btn[1][1], "label": f"Dismiss Optional Discard ({dnd_btn[0]})"})
+                        waits = 0
+                        time.sleep(0.9)
+                        continue
             # Catch any unhandled US question prompt ("Play <Card>?", "Return It", etc.) during USSR/Headline wait
             if "?" in top_txt and waits >= 2:
                 q_items = ocr_roi(perceptor, frame, [0.16, 0.20, 0.99, 0.78])
@@ -5996,11 +6057,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 waits += 1
                 time.sleep(0.45)
                 continue
+            drain_act = _select_phantom_drain_action(engine_url, shadow, prop) or prop
             print(
-                f"[vs_ai] Shadow-only phantom drain (Steam='Play Your Action Round'): {prop['action_name']} (rcid={rcid}, op_mode={is_phantom_event_op})",
+                f"[vs_ai] Shadow-only phantom drain (Steam='Play Your Action Round'): {drain_act['action_name']} (rcid={rcid}, op_mode={is_phantom_event_op})",
                 flush=True,
             )
-            _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+            _req(f"{engine_url}/commit_action", {"flat_action_id": drain_act["flat_action_id"]})
             if rcid == 23:
                 # Phantom Marshall Plan drain means Marshall Plan Event never happened on Steam
                 # (e.g. cancelled by USSR UN Intervention) -> clear MARSHALL_PLAN_PLAYED so future NATO* won't falsely activate!
@@ -6525,7 +6587,26 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     mx, my = find_modal_confirm_xy(f_tr)
                     print(f"[vs_ai] Rolling Quagmire escape die -> ({mx:.3f}, {my:.3f})", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Roll Quagmire Die"})
-                    time.sleep(1.8)
+                    # Poll briefly right after clicking Roll so we capture the real Quagmire result die
+                    # BEFORE Playdek auto-transitions to the End-of-Turn banner on AR6/AR7!
+                    for _qt_i in range(5):
+                        time.sleep(0.35)
+                        f_qt = _capture_raw(hud_url)
+                        if f_qt is None:
+                            continue
+                        qt_pip_raw = count_playdek_die_pips(f_qt)
+                        if qt_pip_raw is None:
+                            qt_pip_raw = count_playdek_die_pips(f_qt, roi=(0.14, 0.12, 0.88, 0.68))
+                        qt_lines = [t.lower() for t, _, _ in ocr_roi(perceptor, f_qt, [0.14, 0.12, 0.88, 0.68])]
+                        qt_pip = _parse_trap_escape_outcome(qt_lines, qt_pip_raw)
+                        if qt_pip is not None:
+                            rec_qt = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(qt_pip), "opp_die": 0})["record"]
+                            print(
+                                f"[vs_ai] US Quagmire Escape Die={qt_pip} (pip={qt_pip_raw}) -> "
+                                f"{rec_qt['action_name']} (VP={rec_qt['vp']}, DEFCON={rec_qt['defcon']})",
+                                flush=True,
+                            )
+                            break
                 continue
             if prop.get("phase") == "HEADLINE" and rcid == 0:
                 # Atomic Headline commit: click the card FIRST and ONLY commit `SelectCard` in shadow AFTER
@@ -6988,7 +7069,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 "end",
             )
             if rcid == 108:
-                done_kws = ("donotdiscard", "discard", "donot", "return", "done", "confirm", "continue", "finish")
+                done_kws = ("donotdiscar", "discard", "donot", "return", "done", "confirm", "continue", "finish")
+            elif rcid == 77:
+                done_kws = ("donotdiscar", "donot", "done", "decline", "skip", "pass", "cancel", "continue", "finish")
             elif rcid == 67:
                 done_kws = ("returnit", "returncard", "return", "done", "decline", "skip", "pass")
             done_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])

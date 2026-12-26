@@ -7782,6 +7782,43 @@ def test_match15_our_man_in_tehran_substep_commits_pass_instead_of_refusing_108(
     assert committed == [208]
 
 
+def test_match15_us_modal_country_prioritizes_right_panel_over_left_card_rules():
+    """Match 15 mirror into US driver: right-panel Coup target ('Colombia' #74) must win over
+    left-half card rules text ('South Africa' in #53 South African Unrest)."""
+    from scripts import play_vs_steam_ai as pvs
+
+    boxes = [
+        ("South African Unrest", 0.96, (0.36, 0.30)),
+        ("South Africa", 0.94, (0.38, 0.44)),
+        ("Result Summary", 0.98, (0.72, 0.24)),
+        ("Colombia", 0.97, (0.72, 0.35)),
+        ("SUCCESS", 0.97, (0.72, 0.48)),
+    ]
+    assert pvs._match_modal_target_country_from_boxes(boxes) == 74
+
+
+def test_match15_us_phantom_drain_prefers_pass_on_optional_select_card(monkeypatch):
+    """Match 15 T7 HL (#77 Ask Not) & T6 HL (#108 Tehran) regression: phantom drain on optional
+    SELECT_CARD must pick CONFIRM_DONE / PASS instead of discarding US hand/deck cards."""
+    from scripts import play_vs_steam_ai as pvs
+
+    def fake_req(url: str, body=None, method="POST"):
+        assert url.endswith("/legal_actions")
+        return {
+            "actions": [
+                {"ui_intent": "select_card", "target_card_id": 7, "flat_action_id": 6, "action_name": "SelectCard #7"},
+                {"ui_intent": "confirm_done", "flat_action_id": 208, "action_name": "CONFIRM_DONE / PASS"},
+            ]
+        }
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    prop = {"ui_intent": "select_card", "target_card_id": 7, "flat_action_id": 6, "action_name": "SelectCard #7"}
+    chosen = pvs._select_phantom_drain_action("http://eng", {"decision_type": "SELECT_CARD", "resolving_card_id": 77}, prop)
+    assert chosen is not None
+    assert chosen["flat_action_id"] == 208
+
+
+
 
 
 
