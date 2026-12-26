@@ -1409,7 +1409,9 @@ class ShadowEngineBridge:
         73: ("SHUTTLE_DIPLOMACY_ACTIVE",),
         82: ("IRANIAN_HOSTAGE_CRISIS_PLAY",),
         83: ("IRON_LADY_PLAYED",),
-        86: ("NORTH_SEA_OIL_ACTIVE", "NORTH_SEA_OIL_PLAYED"),
+        # North Sea Oil (#86): Row-0 icon stays visible all game for permanent OPEC lock (`NORTH_SEA_OIL_PLAYED`),
+        # while the 8th AR (`NORTH_SEA_OIL_ACTIVE`) is strictly turn-local (set by ts_engine on Event & cleared at EOT).
+        86: ("NORTH_SEA_OIL_PLAYED",),
         87: ("THE_REFORMER_PLAYED",),
         93: ("IRAN_CONTRA_ACTIVE",),
         94: ("CHERNOBYL_ACTIVE",),
@@ -1435,7 +1437,6 @@ class ShadowEngineBridge:
         "FLOWER_POWER_ACTIVE",
         "U2_INCIDENT_ACTIVE",
         "SHUTTLE_DIPLOMACY_ACTIVE",
-        "NORTH_SEA_OIL_ACTIVE",
         "IRAN_CONTRA_ACTIVE",
         "CHERNOBYL_ACTIVE",
         "ALDRICH_AMES_ACTIVE",

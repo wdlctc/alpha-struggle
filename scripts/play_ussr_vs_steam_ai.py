@@ -667,6 +667,33 @@ def _strip_lone_gunman_ussr_ops(lines: list[str]) -> list[str]:
     return out
 
 
+def _strip_che_ussr_event_lines(lines: list[str]) -> tuple[list[str], bool]:
+    """Strip USSR's `Event: Che` Coup block from a US `#107 Che` Game Log!
+
+    When US plays `#107 Che` for Ops (either Ops-First `PlaceInfluence(3Ops): US+1... Event:Che Coup(3Ops): ...`
+    or Event-First `Event:Che Coup(3Ops): ... PlaceInfluence(3Ops): US+1...`), the `Event:Che` section belongs
+    to **USSR's** free Coup(s) — NEVER parse USSR's `Coup(3Ops)` as a US battleground Coup (which would trigger
+    a phantom DEFCON-1 terminal + full re-import)! Returns `(us_only_lines, had_che_event)`.
+    """
+    out: list[str] = []
+    in_che_event = False
+    had_che_event = False
+    for ln in lines:
+        fl = re.sub(r"[^a-z0-9]", "", ln.lower())
+        if "event" in fl and "che" in fl:
+            in_che_event = True
+            had_che_event = True
+            continue
+        if in_che_event:
+            # Stop skipping once US's own subsequent Ops block starts (Event-First ordering)
+            if any(k in fl for k in ("placeinfluence", "realignment", "spacerace")) or fl.startswith(("us+", "us-", "usrolls")):
+                in_che_event = False
+            else:
+                continue
+        out.append(ln)
+    return out, had_che_event
+
+
 def _sync_us_from_gamelog_lines(
     engine_url: str,
     lines: list[str],
@@ -902,6 +929,14 @@ def _sync_us_from_gamelog_lines(
             joined = " ".join(lines)
             low = joined.lower()
             flat = re.sub(r"[^a-z0-9]", "", low)
+    che_had_event = False
+    if (cid == 107 or cur_pcid == 107) and modal_mode is None:
+        che_us_lines, che_had_event = _strip_che_ussr_event_lines(lines)
+        if che_had_event and che_us_lines:
+            lines = che_us_lines
+            joined = " ".join(lines)
+            low = joined.lower()
+            flat = re.sub(r"[^a-z0-9]", "", low)
     un_paired_mode: str | None = None
     event_followup_mode: str | None = None
     if cid == 32 and "eventunintervention" in flat:
@@ -937,6 +972,28 @@ def _sync_us_from_gamelog_lines(
             and ("event:" in low or "event:" in flat or (cid == 49 and "reveals" in flat))
         ):
             event_followup_mode = mode
+            mode = "event"
+        # Match-14 T6 AR4 (#57 ABM Treaty) & T8 AR3 (#90 Glasnost) regression:
+        # When US plays #57 ABM Treaty (Event -> DEFCON +1 + 4 Ops) or #90 Glasnost (Event First -> DEFCON +1 + 4 Ops)
+        # to Coup a battleground at DEFCON 2, Playdek's `coup_result` modal omits 'Event:' while live DEFCON stays >=
+        # shadow DEFCON (without Nuclear Subs). Commit Event/Event-First BEFORE Coup to avoid phantom DEFCON-1!
+        _is_bg_coup = (
+            mode == "coup"
+            and modal_country_id is not None
+            and bool(COUNTRIES_BY_ID.get(int(modal_country_id), {}).get("battleground"))
+        )
+        _has_nuc_subs = "NUCLEAR_SUBS_ACTIVE" in set(summary.get("active_effects") or [])
+        if (
+            _is_bg_coup
+            and not _has_nuc_subs
+            and cid in (57, 90)
+            and event_followup_mode is None
+            and (
+                int(summary.get("defcon", 5)) <= 2
+                or (live_defcon is not None and int(live_defcon) >= int(summary.get("defcon", 5)))
+            )
+        ):
+            event_followup_mode = "coup"
             mode = "event"
 
     # Pre-inject UN Intervention (#32)'s paired opponent-event card BEFORE `SELECT_PLAY_MODE` (`Mode=event`)

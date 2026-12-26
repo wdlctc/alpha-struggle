@@ -7522,6 +7522,200 @@ def test_match14_cmc_icon_ignores_preexisting_remove_prompt(monkeypatch):
     assert synced[0].get("cmc_us") is None
 
 
+def test_match14_cmc_not_inferred_from_ops_selectcard_and_preserves_nuclear_subs(monkeypatch):
+    """Match 14 T7 AR2 regression: if US played #40 Cuban Missile Crisis for Ops (so SelectCard #40
+    is in recent_hist, but CMC_ACTIVE_US is NOT in active_effects), a brand-new row-1 US icon (#41
+    Nuclear Subs) must be inspected normally and NEVER mislabeled as #40 CMC."""
+    from scripts import play_vs_steam_ai as pvs
+
+    frame = np.zeros((900, 1600, 3), dtype=np.uint8)
+    slot = {"side": "left", "row": 1, "slot": 0, "sig": "left:r1:0:nuc", "click_xy": (0.0165, 0.181)}
+    monkeypatch.setattr(pvs, "detect_active_effect_icon_slots", lambda _f: [slot])
+    monkeypatch.setattr(pvs, "_capture_raw", lambda _u: frame)
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: False)
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda _f: False)
+    monkeypatch.setattr(pvs, "_has_colored_continue_btn", lambda _f: False)
+    monkeypatch.setattr(pvs.time, "sleep", lambda _s: None)
+
+    def fake_ocr(_p, _f, roi):
+        if roi == [0.00, 0.19, 0.24, 0.66]:
+            return [("Nuclear Subs", 0.96, (0.08, 0.30))]
+        return []
+
+    monkeypatch.setattr(pvs, "ocr_roi", fake_ocr)
+
+    synced: list[dict] = []
+
+    def fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/sync_active_effects"):
+            synced.append(dict(body or {}))
+            return {"active_effects": ["NUCLEAR_SUBS_ACTIVE"], "added": [], "removed": []}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+
+    icon_cache: dict[str, int] = {}
+    pvs._sync_active_effect_icons(
+        "http://hud",
+        "http://eng",
+        object(),
+        frame,
+        icon_cache,
+        [],
+        shadow={
+            "active_effects": ["NUCLEAR_SUBS_ACTIVE"],
+            "history": [
+                {"side": "US", "action_name": "SelectCard #40 (Cuban Missile Crisis)"},
+                {"side": "US", "action_name": "Resolution: OPS_INFLUENCE / OpMode: INFLUENCE"},
+            ],
+        },
+    )
+    assert icon_cache["left:r1:0:nuc"] == 41
+    assert synced and synced[0]["active_card_ids"] == [41]
+    assert synced[0].get("cmc_us") is None
+
+
+def test_match14_north_sea_oil_icon_never_clears_or_resets_turn_local_active():
+    """Match 14 T8/T9 regression: #86 North Sea Oil's permanent Row-0 icon must ONLY sync
+    NORTH_SEA_OIL_PLAYED — never clearing T8's NORTH_SEA_OIL_ACTIVE on missed icon OCR,
+    and never re-setting NORTH_SEA_OIL_ACTIVE on T9/T10 when the permanent icon remains."""
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge, _get_ts
+
+    ts = _get_ts()
+    bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    bridge.state = ts.GameState()
+    ts.Engine.init_game(bridge.state, 42)
+    bridge.autosave_path = None
+    bridge._autosave = lambda: None
+
+    # Turn 8: NORTH_SEA_OIL_ACTIVE is active -> icon sync missing #86 must NOT clear it!
+    bridge.state.set_flag(ts.EffectBits.NORTH_SEA_OIL_ACTIVE)
+    bridge.state.set_flag(ts.EffectBits.NORTH_SEA_OIL_PLAYED)
+    res_t8 = bridge.sync_active_effects(active_card_ids=[21, 106], clear_missing=True)
+    assert "NORTH_SEA_OIL_ACTIVE" not in (res_t8.get("cleared") or [])
+    assert bridge.state.has_flag(ts.EffectBits.NORTH_SEA_OIL_ACTIVE)
+
+    # Turn 9: turn cleanup cleared NORTH_SEA_OIL_ACTIVE -> seeing #86 Row-0 icon must NOT re-enable it!
+    bridge.state.clear_flag(ts.EffectBits.NORTH_SEA_OIL_ACTIVE)
+    res_t9 = bridge.sync_active_effects(active_card_ids=[21, 86, 106], clear_missing=True)
+    assert "NORTH_SEA_OIL_ACTIVE" not in (res_t9.get("added") or [])
+    assert not bridge.state.has_flag(ts.EffectBits.NORTH_SEA_OIL_ACTIVE)
+    assert bridge.state.has_flag(ts.EffectBits.NORTH_SEA_OIL_PLAYED)
+
+
+def test_match14_abm_treaty_and_glasnost_defcon2_battleground_coup_commits_event_first(monkeypatch):
+    """Match 14 T6 AR4 (#57 ABM Treaty) & T8 AR3 (#90 Glasnost) regression: when Playdek shows
+    a US battleground `coup_result` modal at DEFCON 2 while live DEFCON stays 2 (no Nuclear Subs),
+    _sync_us_from_gamelog_lines must commit Event / Event-First BEFORE Coup so shadow raises
+    DEFCON 2->3->2 instead of triggering a phantom DEFCON-1 terminal!"""
+    from scripts import play_ussr_vs_steam_ai as pussr
+    from scripts import play_vs_steam_ai as pvs
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge, _get_ts
+
+    ts = _get_ts()
+
+    def _run_case(turn: int, card_id: int, country_id: int, die: int):
+        bridge = ShadowEngineBridge.__new__(ShadowEngineBridge)
+        bridge.state = ts.GameState()
+        ts.Engine.init_game(bridge.state, 42)
+        bridge.autosave_path = None
+        bridge._autosave = lambda: None
+        bridge.macro_influence = False
+        bridge.step_count = 0
+        bridge.synced_turns = {"US": turn, "USSR": turn}
+        bridge.history = []
+        bridge.model_update = 0
+        bridge.model_label = "test"
+        bridge.backend_kind = "test"
+        bridge.device = "cpu"
+        bridge.use_mcts = False
+        bridge._space_attempts_by_turn = {}
+        bridge._pre_select_card_snapshot = None
+        bridge._pre_select_card_id = None
+        bridge.import_board_state(
+            {
+                "turn": turn,
+                "ar": 4,
+                "phase": "ACTION_ROUND",
+                "decision_player": "US",
+                "vp": 3,
+                "defcon": 2,
+                "ussr_hand": [10, 11, 12, 13],
+            }
+        )
+        bridge.state.set_country(country_id, 0, 3)  # USSR influence in target battleground
+
+        def fake_req(url: str, body=None, method="POST"):
+            if url.endswith("/summary"):
+                return bridge.summary()
+            if url.endswith("/legal_actions"):
+                return {"actions": bridge.legal_actions()}
+            if url.endswith("/ensure_card_in_hand"):
+                return bridge.ensure_card_in_hand(body["side"], body["card_id"], force_from_opp=bool(body.get("force_from_opp")))
+            if url.endswith("/commit_action"):
+                return {"record": bridge.commit_action(body["flat_action_id"])}
+            if url.endswith("/commit_die_roll"):
+                return {"record": bridge.commit_die_roll(body["roller_die"], body.get("opp_die", 0))}
+            return {"ok": True}
+
+        monkeypatch.setattr(pussr, "_req", fake_req)
+        monkeypatch.setattr(pvs, "_req", fake_req)
+
+        ok = pussr._sync_us_from_gamelog_lines(
+            "http://eng",
+            ["COUP ATTEMPT"],
+            bridge.summary(),
+            modal_card_id=card_id,
+            modal_mode="coup",
+            modal_country_id=country_id,
+            modal_die=die,
+            live_defcon=2,
+        )
+        assert ok is True
+        s = bridge.summary()
+        assert bool(s.get("is_terminal")) is False
+        assert s["defcon"] == 2
+        assert s["decision_player"] == "USSR"
+
+    _run_case(turn=6, card_id=57, country_id=79, die=3)  # #57 ABM Treaty -> Brazil
+    _run_case(turn=8, card_id=90, country_id=57, die=4)  # #90 Glasnost -> Zaire
+
+
+def test_match14_che_gamelog_strips_ussr_event_coup_before_us_ops():
+    """Match 14 T9 AR6 regression: #107 Che Game Log contains USSR's `Event:Che Coup(3Ops):`
+    lines alongside US's `PlaceInfluence(3Ops):`. _strip_che_ussr_event_lines must remove ONLY
+    USSR's Event:Che Coup block in both Ops-First and Event-First log orders."""
+    from scripts import play_ussr_vs_steam_ai as pussr
+
+    ops_first = [
+        "Che",
+        "PlaceInfluence(3Ops):",
+        "US+1inAngola[1][0]",
+        "US+1inPanama[6][4]",
+        "Event:Che",
+        "Coup(3Ops):",
+        "Target:Panama",
+        "USSRrolls1",
+    ]
+    cleaned, had_ev = pussr._strip_che_ussr_event_lines(ops_first)
+    assert had_ev is True
+    assert cleaned == ["Che", "PlaceInfluence(3Ops):", "US+1inAngola[1][0]", "US+1inPanama[6][4]"]
+
+    event_first = [
+        "Che",
+        "Event:Che",
+        "Coup(3Ops):",
+        "Target:Costa Rica",
+        "USSRrolls2",
+        "PlaceInfluence(3Ops):",
+        "US+1inAngola[1][0]",
+    ]
+    cleaned2, had_ev2 = pussr._strip_che_ussr_event_lines(event_first)
+    assert had_ev2 is True
+    assert cleaned2 == ["Che", "PlaceInfluence(3Ops):", "US+1inAngola[1][0]"]
+
+
+
 
 
 

@@ -2355,16 +2355,30 @@ def _sync_active_effect_icons(
 
     cur_eff = set((shadow or {}).get("active_effects") or [])
     recent_hist = (shadow or {}).get("history") or []
-    # ts_engine semantics: CMC_ACTIVE_US = US played #40 (left icon, threatens USSR);
-    # CMC_ACTIVE_USSR = USSR played #40 (right icon, threatens US)!
-    cmc_us_known = "CMC_ACTIVE_US" in cur_eff or any(
-        rec.get("side") == "US" and "SelectCard #40" in str(rec.get("action_name", ""))
-        for rec in recent_hist[-14:]
-    )
-    cmc_ussr_known = "CMC_ACTIVE_USSR" in cur_eff or any(
-        rec.get("side") == "USSR" and "SelectCard #40" in str(rec.get("action_name", ""))
-        for rec in recent_hist[-14:]
-    )
+    # ts_engine semantics: CMC_ACTIVE_US = US played #40 Event (left icon, threatens USSR);
+    # CMC_ACTIVE_USSR = USSR played #40 Event (right icon, threatens US)!
+    # Match-14 T7 AR2 regression: NEVER infer CMC from `SelectCard #40` in `recent_hist` when
+    # the next record for that side played #40 for Ops/Space (`OPS_INFLUENCE` / `OPS_COUP` /
+    # `OPS_REALIGN` / `SPACE`) — doing so mislabeled #41 Nuclear Subs as #40 and cleared NUCLEAR_SUBS_ACTIVE!
+    def _cmc_event_in_hist(side_name: str) -> bool:
+        tail = list(recent_hist[-14:])
+        for idx_h, rec in enumerate(tail):
+            if rec.get("side") == side_name and "SelectCard #40" in str(rec.get("action_name", "")):
+                next_mode = next(
+                    (
+                        str(r2.get("action_name", ""))
+                        for r2 in tail[idx_h + 1 :]
+                        if r2.get("side") == side_name and ("Resolution:" in str(r2.get("action_name", "")) or "SelectCard #" in str(r2.get("action_name", "")))
+                    ),
+                    "",
+                )
+                if any(k in next_mode for k in ("OPS_INFLUENCE", "OPS_COUP", "OPS_REALIGN", "SPACE")):
+                    continue
+                return True
+        return False
+
+    cmc_us_known = "CMC_ACTIVE_US" in cur_eff or _cmc_event_in_hist("US")
+    cmc_ussr_known = "CMC_ACTIVE_USSR" in cur_eff or _cmc_event_in_hist("USSR")
 
     # Count uncached slots per side on Row 1 (turn-long effects) so if Cuban Missile Crisis (#40)
     # is already known active in shadow, we recognize its icon WITHOUT clicking it (clicking an active
@@ -2484,7 +2498,10 @@ def _sync_active_effect_icons(
                             None,
                         )
                 else:
-                    roi = [0.00, 0.19, 0.24, 0.66] if slot["side"] == "left" else [0.76, 0.19, 1.00, 0.66]
+                    if slot["side"] == "left":
+                        roi = [0.00, 0.19, 0.24, 0.66] if cx <= 0.12 else [max(0.00, round(cx - 0.12, 3)), 0.19, min(0.42, round(cx + 0.14, 3)), 0.66]
+                    else:
+                        roi = [0.76, 0.19, 1.00, 0.66] if cx >= 0.88 else [max(0.58, round(cx - 0.14, 3)), 0.19, min(1.00, round(cx + 0.12, 3)), 0.66]
                     pop_lines = [t for t, _, _ in ocr_roi(perceptor, f_pop, roi)]
                     cid = parse_effect_card_popup(pop_lines)
                     if cid is not None:
