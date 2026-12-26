@@ -7163,6 +7163,34 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     )
             has_right_confirm = has_modal_confirm_circle(frame) or _has_glowing_right_circle(frame)
             has_bottom_btn = _has_colored_continue_btn(frame)
+            # Mirror 2be358b (Match-18 T9 AR5): Playdek does NOT allow passing with 0 realignments spent
+            # after choosing `Realignment Rolls` (`Attempt Realignment in N Countries` has no Pass button
+            # and no confirm circle!). Pick a live glowing legal country instead of clicking empty (0.960, 0.420)!
+            if done_hit is None and not has_right_confirm and not has_bottom_btn and "realign" in top_flat:
+                legal_re = _req(f"{engine_url}/legal_actions")["actions"]
+                c_acts_re = [a for a in legal_re if a.get("ui_intent") == "country" and a.get("target_country_id") is not None]
+                if c_acts_re:
+                    c_dx_re, c_dy_re = detect_camera_offset(frame)
+                    glow_re = set(find_glowing_countries(frame, countries, dy=c_dy_re))
+                    pick_re = next((a for a in c_acts_re if int(a["target_country_id"]) in glow_re), c_acts_re[0])
+                    cid_re = int(pick_re["target_country_id"])
+                    if str(cid_re) in countries:
+                        rx_re, ry_re = countries[str(cid_re)]
+                        c_dy_re, p_re = _pan_map_for_country(hud_url, ry_re, c_dy_re)
+                        nx_re = max(0.02, min(0.98, rx_re + c_dx_re))
+                        ny_re = max(0.08, min(0.77, ry_re + c_dy_re))
+                        print(
+                            f"[vs_ai] Playdek Realignment has no Pass button -> rolling on {pick_re['action_name']} ({nx_re:.3f},{ny_re:.3f}) instead of Confirm Done!",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": nx_re, "ny": ny_re, "label": f"Force Realign {pick_re['action_name']}"})
+                        _req(f"{engine_url}/commit_action", {"flat_action_id": pick_re["flat_action_id"]})
+                        if p_re is not None:
+                            pending_camera_restore = p_re
+                        steps += 1
+                        waits = 0
+                        time.sleep(0.55)
+                        continue
             if done_hit is None and not has_right_confirm and not has_bottom_btn and waits < 3:
                 # Wait briefly for post-modal 'Continue' / 'End Realignment' button to slide in instead of
                 # blindly clicking empty right edge (0.960, 0.420) and stranding remaining Realignment Ops!
