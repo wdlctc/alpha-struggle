@@ -7872,6 +7872,51 @@ def test_match16_detect_camera_offset_ignores_spain_portugal_when_europe_dimmed(
     assert abs(dx) < 0.025
 
 
+def test_match16_model_align_headline_never_picks_scoring_card_as_low_ops_fallback(monkeypatch):
+    """Match 16 T6 Headline regression: when US plays #49 Missile Envy and USSR's Headline card
+    is unreadable, ModelAlign HEADLINE low-Ops fallback must prefer non-Scoring cards (e.g. #12 1-Op)
+    over 0-Op Scoring cards (#2 Europe Scoring) so shadow never triggers a phantom +6 VP swing."""
+    from scripts import play_vs_steam_ai as pvs
+
+    committed: list[int] = []
+
+    def fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/legal_actions"):
+            return {
+                "actions": [
+                    {"ui_intent": "select_card", "target_card_id": 2, "flat_action_id": 1, "action_name": "SelectCard #2 (Europe Scoring)"},
+                    {"ui_intent": "select_card", "target_card_id": 12, "flat_action_id": 11, "action_name": "SelectCard #12 (Romanian Abdication)"},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            committed.append(int(body["flat_action_id"]))
+            return {"record": {"action_name": "SelectCard #12", "vp": 2, "defcon": 3}}
+        if url.endswith("/summary"):
+            return {"turn": 6, "ar": 0, "phase": "HEADLINE", "decision_player": "US", "decision_type": "POINT_NODE", "resolving_card_id": 23, "us_hand": [], "history": []}
+        raise AssertionError(url)
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    monkeypatch.setattr(pvs, "ocr_roi", lambda *_a, **_kw: [])
+    monkeypatch.setattr(pvs, "read_floating_event_card", lambda *_a, **_kw: None)
+    monkeypatch.setattr(pvs, "_read_grain_sales_stolen_card", lambda *_a, **_kw: None)
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: True)
+
+    sh = {
+        "turn": 6,
+        "ar": 0,
+        "phase": "HEADLINE",
+        "decision_player": "USSR",
+        "decision_type": "SELECT_CARD",
+        "us_hand": [],
+        "ussr_hand": [{"id": 2}, {"id": 12}],
+        "history": [{"side": "US", "action_name": "SelectCard #49 (Missile Envy)"}],
+    }
+    ok = pvs._align_shadow_to_us_event("http://hud", "http://eng", object(), np.zeros((10, 10, 3), dtype=np.uint8), [], {"turn": 6, "ar": 0}, sh)
+    assert ok is True
+    assert committed == [11]
+
+
+
 
 
 

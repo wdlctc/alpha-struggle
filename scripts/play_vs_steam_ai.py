@@ -2728,11 +2728,18 @@ def _align_shadow_to_us_event(
                 if ens.get("ok", True):
                     _commit_legal(engine_url, lambda a: a.get("target_card_id") == ussr_hl_cid, f"ModelAlign USSR Headline #{ussr_hl_cid}")
             else:
-                # USSR's Headline not revealed yet because US's higher-Ops Headline is resolving first -> pick lowest-Ops legal USSR Headline card
+                # USSR's Headline not revealed yet because US's higher-Ops Headline is resolving first -> pick lowest-Ops
+                # NON-SCORING legal USSR Headline card so we NEVER trigger a phantom Scoring VP swing (e.g. Europe Scoring +6 VP)!
                 legal = _req(f"{engine_url}/legal_actions")["actions"]
                 hl_opts = [a for a in legal if a.get("target_card_id") is not None and int(a["target_card_id"]) not in excluded]
                 if hl_opts:
-                    hl_opts.sort(key=lambda a: (int(CARDS_BY_ID.get(int(a["target_card_id"]), {}).get("ops", 4)), int(a["target_card_id"])))
+                    hl_opts.sort(
+                        key=lambda a: (
+                            1 if int(a["target_card_id"]) in SCORING_CARD_IDS else 0,
+                            int(CARDS_BY_ID.get(int(a["target_card_id"]), {}).get("ops", 4)),
+                            int(a["target_card_id"]),
+                        )
+                    )
                     pick = hl_opts[0]
                     _req(f"{engine_url}/commit_action", {"flat_action_id": pick["flat_action_id"]})
                     print(f"[vs_ai] ModelAlign HEADLINE -> committed low-Ops USSR Headline {pick['action_name']} so US model plays Headline event!", flush=True)
