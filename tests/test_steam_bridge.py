@@ -7872,6 +7872,48 @@ def test_match16_detect_camera_offset_ignores_spain_portugal_when_europe_dimmed(
     assert abs(dx) < 0.025
 
 
+def test_match17_aldrich_ames_filter_rejects_map_region_banners_and_centers_card():
+    """Match 17 T9 AR7 regression: during #98 Aldrich Ames 'Discard a Card from Opponent Hand',
+    _filter_revealed_opp_hand_cards must reject exposed map banners ('South America' -> #81 with
+    green map background / no 'Scoring' word), reject #6/#98, keep genuine white-face revealed
+    US cards (#102 Iran-Iraq War*), and aim click_norm at the true bbox center."""
+    from scripts import play_ussr_vs_steam_ai as pussr
+
+    frame = np.full((900, 1600, 3), (75, 130, 85), dtype=np.uint8)  # green South America map
+    # Paint genuine white Playdek card face for #102 Iran-Iraq War* at [0.478..0.566, 0.561..0.641]
+    frame[int(0.555 * 900) : int(0.665 * 900), int(0.475 * 1600) : int(0.570 * 1600)] = (242, 242, 242)
+
+    raw_cards = [
+        {
+            "card_id": 81,
+            "name": "South America Scoring",
+            "ocr_text": "South America",
+            "click_norm": [0.2732, 0.6394],
+            "bbox_norm": [0.2519, 0.5833, 0.2944, 0.5944],
+        },
+        {
+            "card_id": 98,
+            "name": "Aldrich Ames Remix",
+            "ocr_text": "ALDRICH AMES REMIX*",
+            "click_norm": [0.718, 0.720],
+            "bbox_norm": [0.68, 0.68, 0.75, 0.76],
+        },
+        {
+            "card_id": 102,
+            "name": "Iran-Iraq War",
+            "ocr_text": "IRAN-IRAQ WAR* 2",
+            "click_norm": [0.5222, 0.6861],
+            "bbox_norm": [0.4781, 0.5611, 0.5663, 0.6411],
+        },
+    ]
+    kept = pussr._filter_revealed_opp_hand_cards(frame, raw_cards)
+    assert len(kept) == 1
+    assert kept[0]["card_id"] == 102
+    assert abs(kept[0]["click_norm"][0] - 0.5222) < 0.005
+    assert abs(kept[0]["click_norm"][1] - 0.6011) < 0.005
+
+
+
 def test_match16_model_align_headline_never_picks_scoring_card_as_low_ops_fallback(monkeypatch):
     """Match 16 T6 Headline regression: when US plays #49 Missile Envy and USSR's Headline card
     is unreadable, ModelAlign HEADLINE low-Ops fallback must prefer non-Scoring cards (e.g. #12 1-Op)

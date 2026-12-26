@@ -710,6 +710,45 @@ def _strip_che_ussr_event_lines(lines: list[str]) -> tuple[list[str], bool]:
     return out, had_che_event
 
 
+def _filter_revealed_opp_hand_cards(frame: np.ndarray | None, cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Filter `#98 Aldrich Ames` revealed mid-screen opponent hand detections (`[0.12..0.88, 0.48..0.69]`).
+
+    Match-17 T9 AR7 regression:
+      1. Never include #6 (The China Card) or #98 (floating Aldrich Ames Remix itself).
+      2. Never confuse exposed world-map region banners (e.g. 'South America' at y=0.58 -> #81 South America
+         Scoring with white_frac=0.000!) for a revealed opponent card: require 'scoring' in OCR text for
+         Scoring cards AND require bright white Playdek card-face pixels (white_frac >= 0.12) on non-blank frames.
+      3. Aim `click_norm` at the true center of `bbox_norm` (instead of the bottom-tray downward offset that
+         pushed single revealed cards onto their bottom border at y=0.686).
+    """
+    has_real_pixels = frame is not None and frame.size > 0 and int(frame.max()) > 0
+    h, w = (frame.shape[:2] if has_real_pixels else (0, 0))
+    out: list[dict[str, Any]] = []
+    for c in cards:
+        cid = int(c.get("card_id") or 0)
+        if cid in (0, 6, 98):
+            continue
+        ocr_low = str(c.get("ocr_text") or "").lower()
+        if cid in SCORING_CARD_IDS and "scoring" not in ocr_low:
+            continue
+        bbox = c.get("bbox_norm")
+        if has_real_pixels and isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            x0, y0, x1, y1 = [float(v) for v in bbox]
+            px0, px1 = max(0, int(x0 * w)), min(w, int(x1 * w))
+            py0, py1 = max(0, int((y0 - 0.01) * h)), min(h, int((y1 + 0.03) * h))
+            patch = frame[py0:py1, px0:px1]
+            if patch.size > 0:
+                white_frac = float(((patch[:, :, 0] > 195) & (patch[:, :, 1] > 195) & (patch[:, :, 2] > 195)).mean())
+                if white_frac < 0.12:
+                    continue
+        c_copy = dict(c)
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            x0, y0, x1, y1 = [float(v) for v in bbox]
+            c_copy["click_norm"] = [round(0.5 * (x0 + x1), 4), round(min(0.66, 0.5 * (y0 + y1)), 4)]
+        out.append(c_copy)
+    return out
+
+
 def _sync_us_from_gamelog_lines(
     engine_url: str,
     lines: list[str],
@@ -2974,6 +3013,39 @@ def run_ussr_vs_steam_ai(
                         waits = 0
                         time.sleep(0.75)
                         continue
+            # Match-17 T9 AR7 regression: if Steam is waiting on USSR to discard from US's revealed hand
+            # (`Discard a Card from Opponent Hand` for #98 Aldrich Ames) while shadow already advanced past
+            # rcid=98, click a verified white-face revealed US card and confirm `Discard` directly!
+            if "waitingforopponent" not in top_flat and ("opponenthand" in top_flat or "fromopponent" in top_flat):
+                raw_aa = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.12, 0.48, 0.88, 0.69])]
+                aa_cards = _filter_revealed_opp_hand_cards(frame, _dedup_cards(raw_aa))
+                if aa_cards:
+                    aa_cards.sort(key=lambda c: int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)), reverse=True)
+                    aa_pick = aa_cards[0]
+                    ax, ay = float(aa_pick["click_norm"][0]), float(aa_pick["click_norm"][1])
+                    print(
+                        f"[vs_ai_ussr] Recovering skipped Aldrich Ames (#98) discard -> clicking #{aa_pick['card_id']} ({aa_pick['name']}) ({ax:.3f}, {ay:.3f})",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": ax, "ny": ay, "label": f"AldrichAmes Recover #{aa_pick['card_id']}"})
+                    time.sleep(0.65)
+                    f_aa = _capture_raw(hud_url)
+                    if f_aa is not None:
+                        aa_right = [
+                            it
+                            for it in ocr_roi(perceptor, f_aa, [0.65, 0.22, 0.99, 0.65])
+                            if "do not" not in it[0].lower() and "donot" not in re.sub(r"[^a-z]", "", it[0].lower())
+                        ]
+                        aa_btn = match_event_choice_button(aa_right, "event_confirm_card")
+                        if aa_btn is not None:
+                            print(f"[vs_ai_ussr] Aldrich Ames recover confirm -> '{aa_btn[0]}' {aa_btn[1]}", flush=True)
+                            _req(
+                                f"{hud_url}/api/click_norm",
+                                {"nx": float(aa_btn[1][0]), "ny": float(aa_btn[1][1]), "label": f"AldrichAmes Confirm {aa_btn[0]}"},
+                            )
+                            time.sleep(0.85)
+                    waits = 0
+                    continue
             print(f"[vs_ai_ussr] Waiting for Steam US AR to finish before USSR SELECT_CARD ({top_txt[:50]!r})...", flush=True)
             waits += 1
             time.sleep(0.75)
@@ -3077,13 +3149,14 @@ def run_ussr_vs_steam_ai(
                 f_glc_sc = _ensure_gamelog_popups_closed(hud_url, frame, reason="before_ussr_select_card")
                 if f_glc_sc is not None:
                     frame = f_glc_sc
-            # Match-12 T8 AR7 regression: for Aldrich Ames (#98) revealed US hand, keep scan_roi strictly ABOVE
-            # the floating card dock (y<=0.69) and ALWAYS exclude #98 (Aldrich Ames itself!) & #6 (China Card)!
+            # Match-12 T8 AR7 & Match-17 T9 AR7 regression: for Aldrich Ames (#98) revealed US hand, keep scan_roi
+            # strictly ABOVE the floating card dock (y<=0.69), exclude #98 & #6, reject map region labels like
+            # 'South America' (white_frac=0.000), and click the true center of the white card box!
             scan_roi = [0.12, 0.48, 0.88, 0.69] if is_opp_hand_pick else [0.06, 0.77, 0.94, 0.95]
             raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, scan_roi)]
             clean_cards = _dedup_cards(raw_cards)
             if is_opp_hand_pick:
-                clean_cards = [c for c in clean_cards if int(c["card_id"]) not in (6, 98)]
+                clean_cards = _filter_revealed_opp_hand_cards(frame, clean_cards)
             if is_opp_hand_pick and clean_cards:
                 # Sync US's ACTUAL revealed hand cards to shadow (never USSR's hand and never floating #98!)
                 opp_cids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) not in (6, 98)]
@@ -3240,7 +3313,7 @@ def run_ussr_vs_steam_ai(
                 continue
             # Atomic Headline click when USSR acts first in HEADLINE (e.g. US Space Race level 2+):
             # Verify Playdek opens/confirms the 'Headline <Card>' button BEFORE committing shadow SelectCard!
-            if prop.get("phase") == "HEADLINE" and rcid == 0:
+            if prop.get("phase") == "HEADLINE" and rcid == 0 and not is_opp_hand_pick:
                 _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": prop["action_name"]})
                 time.sleep(0.65)
                 hl_confirmed = False
@@ -3282,6 +3355,49 @@ def run_ussr_vs_steam_ai(
                     waits = 0
                 else:
                     waits += 1
+                continue
+
+            # Atomic Aldrich Ames (#98) opponent-hand discard: verify Playdek opened a real right-hand `Discard`
+            # confirm button BEFORE committing `/commit_action` in shadow (so a mis-clicked map label can NEVER
+            # prematurely advance shadow while Steam still waits on `Discard a Card from Opponent Hand`)!
+            if is_opp_hand_pick:
+                _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": prop["action_name"]})
+                time.sleep(0.65)
+                aa_confirmed = False
+                f_ev = _capture_raw(hud_url)
+                if f_ev is not None:
+                    ev_right = [
+                        it
+                        for it in ocr_roi(perceptor, f_ev, [0.65, 0.22, 0.99, 0.65])
+                        if "do not" not in it[0].lower() and "donot" not in re.sub(r"[^a-z]", "", it[0].lower())
+                    ]
+                    ev_btn = match_event_choice_button(ev_right, "event_confirm_card")
+                    if ev_btn is not None:
+                        print(f"[vs_ai_ussr] In-event card confirm (rcid=#{rcid}) -> '{ev_btn[0]}' {ev_btn[1]}", flush=True)
+                        _req(
+                            f"{hud_url}/api/click_norm",
+                            {"nx": float(ev_btn[1][0]), "ny": float(ev_btn[1][1]), "label": f"EventConfirm {ev_btn[0]}"},
+                        )
+                        aa_confirmed = True
+                        time.sleep(0.75)
+                    elif has_modal_confirm_circle(f_ev):
+                        mx, my = find_modal_confirm_xy(f_ev)
+                        if float(mx) >= 0.82:
+                            print(f"[vs_ai_ussr] In-event card confirm circle (rcid=#{rcid}) -> ({mx:.3f}, {my:.3f})", flush=True)
+                            _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "EventConfirm Circle"})
+                            aa_confirmed = True
+                            time.sleep(0.75)
+                if not aa_confirmed:
+                    print(
+                        f"[vs_ai_ussr] Aldrich Ames click #{want_cid} ({want_name}) at ({cx:.3f},{cy:.3f}) did NOT open Discard confirm -> retrying without committing shadow!",
+                        flush=True,
+                    )
+                    waits += 1
+                    time.sleep(0.45)
+                    continue
+                _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+                steps += 1
+                waits = 0
                 continue
 
             _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": prop["action_name"]})
