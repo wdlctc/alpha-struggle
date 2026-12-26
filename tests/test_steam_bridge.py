@@ -7931,6 +7931,17 @@ def test_match17_has_center_card_preview_detects_upper_right_missile_envy_popup(
     assert has_center_card_preview(frame) is True
 
 
+def test_match17_star_wars_copy_button_matches_event_confirm_card():
+    """Match 17 T8 AR1 (#85 Star Wars) regression: Playdek's right confirmation button for
+    Star Wars discard-pile selection is 'Copy <Card>' (e.g. 'Copy ABM Treaty')."""
+    from alpha_struggle.steam_bridge.playdek_ui import match_event_choice_button
+
+    btn = match_event_choice_button([("Copy ABM Treaty", 0.99, [0.865, 0.420])], "event_confirm_card")
+    assert btn is not None
+    assert btn[0] == "Copy ABM Treaty"
+
+
+
 
 
 
