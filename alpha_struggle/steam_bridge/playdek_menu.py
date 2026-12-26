@@ -740,10 +740,28 @@ def accept_online_invite(
 
         if scr == "main_menu":
             hit = _find_text_xy(items, ("play online", "online"))
-            if hit:
-                log_fn(f"[menu:online] Main Menu -> clicking PLAY ONLINE {hit}")
-                _click(hud_url, hit[0], hit[1], "Play Online")
+            if hit is None:
+                # Hover tooltip ("Log into your Playdek account...") can cover "NLINE" in "PLAY ONLINE",
+                # causing OCR to read "PLAY O" -> fall back to fixed PLAY ONLINE button coordinates!
+                hit = (0.190, 0.784)
+            log_fn(f"[menu:online] Main Menu -> clicking PLAY ONLINE {hit}")
+            _click(hud_url, hit[0], hit[1], "Play Online")
             time.sleep(1.5)
+            continue
+
+        if "onlinelogin" in flat_all or ("rememberpassword" in flat_all and "login" in flat_all):
+            # Playdek ': ONLINE LOGIN :' screen after fresh client launch (saved email/password pre-filled)
+            login_hit = next(
+                (
+                    (round(float(cxy[0]), 4), round(float(cxy[1]), 4))
+                    for t, _, cxy in items
+                    if t.strip().lower() == "login" and float(cxy[0]) >= 0.65 and float(cxy[1]) >= 0.85
+                ),
+                (0.820, 0.928),
+            )
+            log_fn(f"[menu:online] Online Login -> clicking LOGIN {login_hit}")
+            _click(hud_url, login_hit[0], login_hit[1], "Online Login")
+            time.sleep(2.0)
             continue
 
         if scr == "game_over":
