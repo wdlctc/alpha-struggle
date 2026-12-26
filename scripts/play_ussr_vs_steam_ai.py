@@ -2495,7 +2495,11 @@ def run_ussr_vs_steam_ai(
             if has_modal_confirm_circle(frame):
                 if (
                     (hud.get("active_side") == "USSR" and shadow.get("phase") == "ACTION_ROUND")
-                    or (hud.get("turn") and int(hud["turn"]) < int(shadow["turn"]))
+                    or (
+                        shadow.get("phase") == "HEADLINE"
+                        and hud.get("turn")
+                        and int(hud["turn"]) < int(shadow["turn"])
+                    )
                 ):
                     if has_zoomed_scoring_card_overlay(frame):
                         print(
