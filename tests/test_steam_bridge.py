@@ -7818,6 +7818,43 @@ def test_match15_us_phantom_drain_prefers_pass_on_optional_select_card(monkeypat
     assert chosen["flat_action_id"] == 208
 
 
+def test_match16_forced_sole_confirm_done_commits_on_commit_your_decision(monkeypatch):
+    """Match 16 T3 Headline (#29 East European Unrest) regression: when USSR only has influence in
+    2 Eastern European countries, ts_engine's ONLY legal action after 2 clicks is CONFIRM_DONE / PASS (208),
+    while Playdek shows 'Commit Your Decision'. _maybe_commit_forced_pass must commit 208 automatically,
+    and must NOT commit when multiple legal actions still exist."""
+    from scripts import play_vs_steam_ai as pvs
+
+    committed: list[int] = []
+    legal_payload = {"actions": [{"ui_intent": "confirm_done", "flat_action_id": 208, "action_name": "CONFIRM_DONE / PASS"}]}
+
+    def fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/legal_actions"):
+            return legal_payload
+        if url.endswith("/commit_action"):
+            committed.append(int(body["flat_action_id"]))
+            return {"record": {"action_name": "CONFIRM_DONE / PASS", "vp": -5, "defcon": 3}}
+        raise AssertionError(url)
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    sh = {"decision_player": "US", "decision_type": "POINT_NODE", "resolving_card_id": 29, "is_terminal": False, "waiting_for_die": None}
+    rec = pvs._maybe_commit_forced_pass("http://eng", sh, my_side="US")
+    assert rec is not None
+    assert committed == [208]
+
+    # When other legal actions exist, MUST NOT auto-pass!
+    legal_payload = {
+        "actions": [
+            {"ui_intent": "country", "target_country_id": 18, "flat_action_id": 18, "action_name": "PointNode #18"},
+            {"ui_intent": "confirm_done", "flat_action_id": 208, "action_name": "CONFIRM_DONE / PASS"},
+        ]
+    }
+    rec2 = pvs._maybe_commit_forced_pass("http://eng", sh, my_side="US")
+    assert rec2 is None
+    assert committed == [208]
+
+
+
 
 
 

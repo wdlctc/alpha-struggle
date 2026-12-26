@@ -3744,6 +3744,27 @@ def _select_phantom_drain_action(engine_url: str, shadow: dict, fallback_prop: d
     return fallback_prop
 
 
+def _maybe_commit_forced_pass(engine_url: str, shadow: dict, my_side: str = "US") -> dict | None:
+    """When shadow is on my_side and the ONLY legal action is CONFIRM_DONE / PASS
+    (e.g. #29 East European Unrest after removing from the only 2 USSR countries in Eastern Europe),
+    auto-commit that forced PASS so Playdek's 'Commit Your Decision' / 'Waiting for Opponent' never
+    leaves shadow stranded on the finished event."""
+    if shadow.get("is_terminal") or shadow.get("waiting_for_die") is not None:
+        return None
+    if shadow.get("decision_player") != my_side:
+        return None
+    leg = _req(f"{engine_url}/legal_actions").get("actions") or []
+    if len(leg) == 1 and leg[0].get("ui_intent") == "confirm_done":
+        rec = _req(f"{engine_url}/commit_action", {"flat_action_id": leg[0]["flat_action_id"]})["record"]
+        print(
+            f"[vs_ai] Auto-committed forced sole CONFIRM_DONE / PASS (rcid={shadow.get('resolving_card_id')}): "
+            f"{rec['action_name']} (VP={rec['vp']}, DEFCON={rec['defcon']})",
+            flush=True,
+        )
+        return rec
+    return None
+
+
 def _is_phantom_us_event_during_ussr_modal(
     shadow: dict[str, Any], hud: dict[str, Any], modal_kind: str | None
 ) -> bool:
@@ -4400,6 +4421,10 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         time.sleep(0.85)
                         continue
                 if not is_us_choice_wait:
+                    if shadow.get("decision_player") == "US" and shadow.get("decision_type") == "POINT_NODE":
+                        if _maybe_commit_forced_pass(engine_url, shadow, my_side="US") is not None:
+                            waits = 0
+                            continue
                     if waits >= 12 and waits % 12 == 0:
                         print(f"[vs_ai] Still waiting ({waits}x) on '{top_txt}' -> clicking neutral (0.500, 0.450) to advance popup", flush=True)
                         _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Advance Waiting Popup"})
@@ -4435,6 +4460,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             cx, cy = find_modal_confirm_xy(frame) if commit_streak >= 3 else (0.960, 0.420)
             print(f"[vs_ai] 'Commit Your Decision' -> clicking ({cx:.3f}, {cy:.3f})", flush=True)
             _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": "Commit Your Decision"})
+            _maybe_commit_forced_pass(engine_url, shadow, my_side="US")
             waits = 0
             time.sleep(0.40)
             continue

@@ -1712,6 +1712,15 @@ def run_ussr_vs_steam_ai(
             mx, my = find_modal_confirm_xy(frame)
             print(f"[vs_ai_ussr] 'Commit Your Decision' -> clicking ({mx:.3f}, {my:.3f})", flush=True)
             _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Commit Decision"})
+            if shadow.get("decision_player") == "USSR" and not shadow.get("is_terminal") and shadow.get("waiting_for_die") is None:
+                leg_c = _req(f"{engine_url}/legal_actions").get("actions") or []
+                if len(leg_c) == 1 and leg_c[0].get("ui_intent") == "confirm_done":
+                    rec_c = _req(f"{engine_url}/commit_action", {"flat_action_id": leg_c[0]["flat_action_id"]})["record"]
+                    print(
+                        f"[vs_ai_ussr] Auto-committed forced sole CONFIRM_DONE / PASS (rcid={shadow.get('resolving_card_id')}): "
+                        f"{rec_c['action_name']} (VP={rec_c['vp']}, DEFCON={rec_c['defcon']})",
+                        flush=True,
+                    )
             time.sleep(0.8)
             waits = 0
             continue
