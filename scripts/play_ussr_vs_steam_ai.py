@@ -165,18 +165,26 @@ def _inspect_modal(
                     break
     if kind in ("coup_result", "realign_result", "war_result"):
         # Pass 1: prioritize explicit modal target phrases (e.g. 'COUP ATTEMPT IN SAHARAN STATES', 'Target: Panama')
-        # so exposed background map labels (like 'Gulf States 3') NEVER shadow the real modal target!
-        for ln in lines:
-            m_t = re.search(
-                r"(?:target|coup\s+attempt\s+in|coup\s+in|realignment\s+in|war\s+in|invades?|in)\s*[:\s]+([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)",
-                ln,
-                re.IGNORECASE,
+        # and restrict bare `in <Country>` matching to the right-hand result panel (cx >= 0.54) so card rules text
+        # on the left half (e.g. #53 South African Unrest: 'adds 2 Influence in South Africa') NEVER overrides
+        # the real Coup target ('Colombia') and triggers a phantom DEFCON-1 battleground coup!
+        for _pass_strict in (True, False):
+            if country_id is not None:
+                break
+            pat = (
+                r"(?:target|coup\s+attempt\s+in|coup\s+in|realignment\s+in|war\s+in|invades?)\s*[:\s]+([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)"
+                if _pass_strict
+                else r"(?:target|coup\s+attempt\s+in|coup\s+in|realignment\s+in|war\s+in|invades?|in)\s*[:\s]+([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)"
             )
-            if m_t:
-                cm = match_country_name(m_t.group(1))
-                if cm is not None:
-                    country_id = cm
-                    break
+            for ln, _sc_p1, cxy_p1 in items:
+                if not _pass_strict and float(cxy_p1[0]) < 0.54:
+                    continue
+                m_t = re.search(pat, ln, re.IGNORECASE)
+                if m_t:
+                    cm = match_country_name(m_t.group(1))
+                    if cm is not None:
+                        country_id = cm
+                        break
         # Pass 2: standalone country title inside the modal dialog box, strictly rejecting map labels
         # that carry a trailing stability digit (e.g. 'Gulf States 3', 'France 3', 'South Africa 1')!
         if country_id is None:
@@ -192,37 +200,45 @@ def _inspect_modal(
                 "failure",
                 "success",
                 "roll",
+                "unrest",
+                "adds",
+                "removes",
+                "either",
             )
-            for idx_it, (ln, _sc_it, cxy_it) in enumerate(items):
-                s_ln = ln.strip()
-                cx_it, cy_it = float(cxy_it[0]), float(cxy_it[1])
-                if not (0.24 <= cx_it <= 0.90 and 0.18 <= cy_it <= 0.62):
-                    continue
-                if not (3 <= len(s_ln) <= 26):
-                    continue
-                if re.search(r"\s+[1-5]$", s_ln):
-                    continue
-                if any(k in s_ln.lower() for k in _modal_noise):
-                    continue
-                # Try adjacent 2-line join first for wrapped names ('Saharan' + 'States', 'West African' + 'States')
-                if idx_it + 1 < len(items):
-                    s_next = items[idx_it + 1][0].strip()
-                    nx_it, ny_it = float(items[idx_it + 1][2][0]), float(items[idx_it + 1][2][1])
-                    if (
-                        0.24 <= nx_it <= 0.90
-                        and 0.18 <= ny_it <= 0.62
-                        and 2 <= len(s_next) <= 22
-                        and not re.search(r"\s+[1-5]$", s_next)
-                        and not any(k in s_next.lower() for k in _modal_noise)
-                    ):
-                        cm_pair = match_country_name(f"{s_ln} {s_next}")
-                        if cm_pair is not None:
-                            country_id = cm_pair
-                            break
-                cm2 = match_country_name(s_ln)
-                if cm2 is not None:
-                    country_id = cm2
+            # Scan right-hand result panel (cx >= 0.54) before left-half card preview!
+            for _min_x in (0.54, 0.24):
+                if country_id is not None:
                     break
+                for idx_it, (ln, _sc_it, cxy_it) in enumerate(items):
+                    s_ln = ln.strip()
+                    cx_it, cy_it = float(cxy_it[0]), float(cxy_it[1])
+                    if not (_min_x <= cx_it <= 0.90 and 0.18 <= cy_it <= 0.62):
+                        continue
+                    if not (3 <= len(s_ln) <= 26):
+                        continue
+                    if re.search(r"\s+[1-5]$", s_ln):
+                        continue
+                    if any(k in s_ln.lower() for k in _modal_noise):
+                        continue
+                    # Try adjacent 2-line join first for wrapped names ('Saharan' + 'States', 'West African' + 'States')
+                    if idx_it + 1 < len(items):
+                        s_next = items[idx_it + 1][0].strip()
+                        nx_it, ny_it = float(items[idx_it + 1][2][0]), float(items[idx_it + 1][2][1])
+                        if (
+                            _min_x <= nx_it <= 0.90
+                            and 0.18 <= ny_it <= 0.62
+                            and 2 <= len(s_next) <= 22
+                            and not re.search(r"\s+[1-5]$", s_next)
+                            and not any(k in s_next.lower() for k in _modal_noise)
+                        ):
+                            cm_pair = match_country_name(f"{s_ln} {s_next}")
+                            if cm_pair is not None:
+                                country_id = cm_pair
+                                break
+                    cm2 = match_country_name(s_ln)
+                    if cm2 is not None:
+                        country_id = cm2
+                        break
 
     def _is_target_country_line(text_ln: str) -> bool:
         """On coup/realign modals, never fuzzy-match the target country name (e.g. 'North Korea',
@@ -868,6 +884,15 @@ def _sync_us_from_gamelog_lines(
                 engine_url,
                 lambda a: a.get("ui_intent") == "confirm_done",
                 "US Blockade Decline Discard (PASS)",
+            )
+            summary = _req(f"{engine_url}/summary")
+        elif int(summary.get("resolving_card_id") or 0) == 108 and (cid is None or int(cid) == 108):
+            # Match-15 T6 Headline regression: #108 Our Man in Tehran is ALREADY resolving its hidden
+            # top-5 deck discard substep (so #108 itself is not a legal SelectCard). Commit PASS cleanly!
+            _commit_legal(
+                engine_url,
+                lambda a: a.get("ui_intent") == "confirm_done",
+                "US Our Man in Tehran Done (PASS)",
             )
             summary = _req(f"{engine_url}/summary")
     if summary.get("decision_player") == "US" and summary.get("decision_type") == "SELECT_CARD":

@@ -7715,6 +7715,74 @@ def test_match14_che_gamelog_strips_ussr_event_coup_before_us_ops():
     assert cleaned2 == ["Che", "PlaceInfluence(3Ops):", "US+1inAngola[1][0]"]
 
 
+def test_match15_coup_modal_ignores_left_card_rules_in_country_phrase(monkeypatch):
+    """Match 15 T7 AR1 regression: when US plays #53 South African Unrest to Coup #74 Colombia
+    (non-battleground) at DEFCON 2, left-half card body text ('adds 2 Influence in South Africa')
+    must NOT match bare `in <Country>` before right-hand 'Colombia' (preventing a phantom DEFCON-1
+    battleground coup on South Africa and mis-matching card #29 East European Unrest)."""
+    from scripts import play_ussr_vs_steam_ai as pussr
+
+    frame = np.zeros((900, 1600, 3), dtype=np.uint8)
+    monkeypatch.setattr(
+        pussr,
+        "ocr_roi",
+        lambda _p, _f, _roi: [
+            ("South African Unrest", 0.96, (0.36, 0.30)),
+            ("The USSR either adds 2 Influence in South Africa", 0.94, (0.36, 0.45)),
+            ("Result Summary", 0.98, (0.72, 0.24)),
+            ("Military Coup", 0.98, (0.72, 0.29)),
+            ("Colombia", 0.97, (0.72, 0.35)),
+            ("SUCCESS", 0.97, (0.72, 0.48)),
+        ],
+    )
+    monkeypatch.setattr(pussr, "count_playdek_die_pips", lambda _f, **kw: 3)
+
+    kind, _lines, cid, country_id, d1, d2 = pussr._inspect_modal(object(), frame, turn=7, extra_excluded_ids=set())
+    assert kind == "coup_result"
+    assert cid == 53
+    assert country_id == 74
+    assert d1 == 3
+
+
+def test_match15_our_man_in_tehran_substep_commits_pass_instead_of_refusing_108(monkeypatch):
+    """Match 15 T6 Headline regression: when shadow is already in #108 Our Man in Tehran's
+    deck-discard substep (resolving_card_id=108) and Headline Game Log re-parses #108,
+    _sync_us_from_gamelog_lines must commit CONFIRM_DONE/PASS instead of refusing #108 5 times."""
+    from scripts import play_ussr_vs_steam_ai as pussr
+    from scripts import play_vs_steam_ai as pvs
+
+    committed: list[int] = []
+
+    def fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/summary"):
+            if committed:
+                return {"turn": 6, "ar": 1, "phase": "ACTION_ROUND", "decision_player": "USSR", "decision_type": "SELECT_CARD", "resolving_card_id": 0, "ussr_hand": [], "history": []}
+            return {"turn": 6, "ar": 0, "phase": "HEADLINE", "decision_player": "US", "decision_type": "SELECT_CARD", "resolving_card_id": 108, "ussr_hand": [], "history": []}
+        if url.endswith("/legal_actions"):
+            return {
+                "actions": [
+                    {"ui_intent": "select_card", "target_card_id": 8, "flat_action_id": 7, "action_name": "SelectCard #8"},
+                    {"ui_intent": "confirm_done", "flat_action_id": 208, "action_name": "CONFIRM_DONE / PASS"},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            committed.append(int(body["flat_action_id"]))
+            return {"record": {"action_name": "CONFIRM_DONE / PASS", "vp": -10, "defcon": 5}}
+        raise AssertionError(f"Unexpected RPC {url}")
+
+    monkeypatch.setattr(pussr, "_req", fake_req)
+    monkeypatch.setattr(pvs, "_req", fake_req)
+
+    ok = pussr._sync_us_from_gamelog_lines(
+        "http://eng",
+        ["SoutheastAsiaScoring*&OurManin Tehran*", "USSRHeadlinesSoutheastAsia", "USHeadlinesOurManinTehran*"],
+        fake_req("http://eng/summary"),
+    )
+    assert ok is True
+    assert committed == [208]
+
+
+
 
 
 
