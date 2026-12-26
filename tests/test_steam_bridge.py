@@ -7977,6 +7977,35 @@ def test_match18_how_i_learned_branch_never_picks_setdefcon_1(monkeypatch):
     assert committed == [202]
 
 
+def test_match19_war_modal_reads_victory_defeat_from_right_panel_ignoring_card_body(monkeypatch):
+    """Match 19 T3 (#24) & T5 (#36) regression: left-half card text contains 'Victory Points' and
+    'no effect', which used to set both has_vic and has_def to True and fall back to a miscounted
+    die=2 on US War victories. _inspect_modal must check the right-hand Result panel (cx >= 0.54)
+    first and strip 'Victory Points'."""
+    from scripts import play_ussr_vs_steam_ai as pussr
+
+    frame = np.zeros((900, 1600, 3), dtype=np.uint8)
+    monkeypatch.setattr(pussr, "count_playdek_die_pips", lambda _f, **kw: 2)
+    monkeypatch.setattr(
+        pussr,
+        "ocr_roi",
+        lambda _p, _f, _roi: [
+            ("Brush War", 0.98, (0.36, 0.28)),
+            ("Gain 1 Victory Point; otherwise no effect.", 0.95, (0.36, 0.45)),
+            ("Result Summary", 0.98, (0.72, 0.24)),
+            ("Brush War", 0.98, (0.72, 0.29)),
+            ("Brazil", 0.97, (0.72, 0.35)),
+            ("SUCCESS", 0.98, (0.72, 0.48)),
+        ],
+    )
+    kind, _lines, cid, country_id, d1, _d2 = pussr._inspect_modal(object(), frame, turn=5, extra_excluded_ids=set())
+    assert kind == "war_result"
+    assert cid == 36
+    assert country_id == 79
+    assert d1 == 6
+
+
+
 
 
 def test_match16_model_align_headline_never_picks_scoring_card_as_low_ops_fallback(monkeypatch):

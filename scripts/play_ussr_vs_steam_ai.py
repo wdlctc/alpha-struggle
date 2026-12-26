@@ -289,19 +289,27 @@ def _inspect_modal(
             if die1 is None and kind == "war_result":
                 die1 = count_playdek_die_pips(frame, roi=(0.14, 0.24, 0.88, 0.66))
         if kind == "war_result":
-            # Prioritize right-hand result panel (cx >= 0.54) and strip 'Victory Points'/'Victory on'
-            # so left-half War card rules text never spoofs a Defeat modal into die=6!
-            rp_war_lines = [ln.lower() for ln, _sc_w, cxy_w in items if float(cxy_w[0]) >= 0.54]
-            m_low = " ".join(rp_war_lines) if rp_war_lines else " ".join(ln.lower() for ln in lines)
-            m_low = re.sub(r"victory\s*(?:points?|on\b)", "", m_low)
-            has_vic = any(k in m_low for k in ("victory", "success", "succeeded", "wins", "won", "conquered"))
-            has_def = any(k in m_low for k in ("defeat", "failed", "failure", "unsuccessful", "no change", "no effect", "repelled", "stalemate"))
+            # Match-19 T3 (#24) & T5 (#36) regression: prioritize right-hand result panel (cx >= 0.54)
+            # and strip 'Victory Points'/'Victory on' so left-half card rules text never spoofs or cancels
+            # explicit Victory/Success vs Defeat/Failure!
+            m_right_low = re.sub(
+                r"victory\s*(?:points?|on\b)",
+                "",
+                " ".join(ln.lower() for ln, _, cxy in items if float(cxy[0]) >= 0.54),
+            )
+            m_low = re.sub(r"victory\s*(?:points?|on\b)", "", " ".join(ln.lower() for ln in lines))
+            chk_low = m_right_low if any(
+                k in m_right_low
+                for k in ("victory", "success", "succeeded", "wins", "won", "conquered", "defeat", "failed", "failure", "unsuccessful", "repelled", "stalemate")
+            ) else m_low
+            has_vic = any(k in chk_low for k in ("victory", "success", "succeeded", "wins", "won", "conquered"))
+            has_def = any(k in chk_low for k in ("defeat", "failed", "failure", "unsuccessful", "no change", "no effect", "repelled", "stalemate"))
             if has_def and not has_vic:
                 die1 = 1
             elif has_vic and not has_def:
                 die1 = 6
             elif die1 is None:
-                m_wd = re.search(r"(?:victory|defeat|roll|die|result)\s*[:=]?\s*([1-6])", m_low)
+                m_wd = re.search(r"(?:victory|defeat|roll|die|result)\s*[:=]?\s*([1-6])", chk_low)
                 if m_wd:
                     die1 = int(m_wd.group(1))
     return kind, lines, cid, country_id, die1, die2
