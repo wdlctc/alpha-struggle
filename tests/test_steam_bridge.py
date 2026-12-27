@@ -8724,10 +8724,85 @@ def test_match25_summit_actor_none_two_dice_opp_die_guard():
 
     us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
     assert '{"roller_die": 1, "opp_die": 1 if w_die.get("needs_two_dice") else 0}' in us_src
-    assert "int(a[\"target_card_id\"]) in (20, 45, 49, 103)" in us_src
+    assert "int(a[\"target_card_id\"]) in (10, 20, 45, 49, 95, 103)" in us_src
     # Match-25 T9 AR3 regression: check game_over before PlayMode/EventChoice abort breaks!
     assert "scr_pm = classify_playdek_screen(full_lines_pm)" in us_src
     assert "scr_ec = classify_playdek_screen(full_lines_ec)" in us_src
+
+
+def test_match25_26_us_recording_bug_fixes(monkeypatch):
+    """Comprehensive regressions from M24-M26 video & log audit:
+    1. _sync_live_hud_scalars blocks 2-frame same-sign >=6 VP jumps (M25 T9 AR3 -8 -> -1 -> -8 popup bounce)
+       AND blocks pre-reveal HEADLINE SELECT_CARD DEFCON drops (M25 T9 cleanup 3 -> 2 -> 3 bounce).
+    2. Zero-3-Op #95 Latin American Debt Crisis (under Purge) & USSR #10 Blockade click 'Do Not Discard'
+       cleanly while preserving shadow on USSR rcid=95 (NEVER prematurely draining USSR's event via
+       `_align_shadow_to_us_event`).
+    3. US-side mirrors of 0f96e81 & 8f394b6: atomic AR Scoring confirmation, 0.32s event-burst click spacing,
+       glowing-target Missed US Influence Click self-heal, and Pacific Ocean x=0.08 full-scan drags."""
+    from pathlib import Path
+    from scripts import play_vs_steam_ai as pvs
+
+    # 1a. Same-sign >=6 VP jump (-8 -> -1) must require 4 consecutive agreeing frames
+    pvs._PENDING_VP_JUMP = None
+    pvs._PENDING_VP_JUMP_COUNT = 0
+    pvs._PENDING_DEFCON_JUMP = None
+    synced: list[dict] = []
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/sync_scalars"):
+            synced.append(dict(body))
+            return {"changed": body}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    sh_ar = {
+        "decision_player": "US",
+        "decision_type": "SELECT_CARD",
+        "waiting_for_die": None,
+        "resolving_card_id": 0,
+        "vp": -8,
+        "defcon": 2,
+        "turn": 9,
+        "phase": "ACTION_ROUND",
+    }
+    hud_bounce = {"vp": -1, "defcon": 2, "turn": 9, "ar": 3, "active_side": "US", "is_headline": False}
+    for _ in range(3):
+        pvs._sync_live_hud_scalars("http://eng", hud_bounce, sh_ar)
+    assert synced == [], f"3-frame same-sign -8 -> -1 bounce must be rejected, got {synced}"
+    pvs._sync_live_hud_scalars("http://eng", hud_bounce, sh_ar)
+    assert synced == [{"vp": -1}]
+
+    # 1b. Pre-reveal HEADLINE SELECT_CARD must NOT drop DEFCON 3 -> 2 during Turn Cleanup Banner Continue
+    synced.clear()
+    pvs._PENDING_VP_JUMP = None
+    pvs._PENDING_VP_JUMP_COUNT = 0
+    pvs._PENDING_DEFCON_JUMP = None
+    sh_hl = {
+        "decision_player": "US",
+        "decision_type": "SELECT_CARD",
+        "waiting_for_die": None,
+        "resolving_card_id": 0,
+        "vp": -8,
+        "defcon": 3,
+        "turn": 9,
+        "phase": "HEADLINE",
+    }
+    hud_hl_cleanup = {"vp": -8, "defcon": 2, "turn": 9, "ar": 0, "active_side": "US", "is_headline": True}
+    pvs._sync_live_hud_scalars("http://eng", hud_hl_cleanup, sh_hl)
+    assert synced == [], f"Pre-reveal HEADLINE SELECT_CARD must not drop DEFCON 3->2, got {synced}"
+
+    # 2 & 3. Verify structural guards in play_vs_steam_ai.py & import_steam_state.py
+    root = Path(__file__).resolve().parents[1]
+    us_src = (root / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    imp_src = (root / "scripts" / "import_steam_state.py").read_text(encoding="utf-8")
+    assert 'int(shadow.get("resolving_card_id") or 0) == 95' in us_src
+    assert "_is_zero_3op_ussr_handoff =" in us_src
+    assert "US AR Scoring Card #{target_cid} click at" in us_src
+    assert "did NOT open confirm button -> retrying without committing shadow!" in us_src
+    assert "elif burst > 0 and burst_rcid != 0:" in us_src
+    assert "Missed US influence click (" in us_src
+    assert "drag_x = 0.08" in imp_src
+
 
 
 

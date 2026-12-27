@@ -507,16 +507,16 @@ def _sync_live_hud_scalars(
     # Only sync non-terminal values (-19..19, DEFCON 2..5) so a misread digit never terminates the engine
     if live_vp is not None and -19 <= int(live_vp) <= 19 and int(live_vp) != cur_vp:
         lvp = int(live_vp)
-        # Filter 2-digit VP OCR single-digit drops (4 frames), sign-flipping huge jumps from
-        # Playdek's floating red/blue "+1/+2 VP" gain animation (e.g. +16 -> -1 on USSR Brush War!),
-        # AND general >=3 VP single-frame misreads with multi-frame agreement!
+        # Filter 2-digit VP OCR single-digit drops (4 frames), Playdek's floating red/blue "+1/+2 VP" gain
+        # animation covering the scoreboard (4 frames for ANY >=6 VP jump, whether same-sign like -8 -> -1 on
+        # Match 25 T9 AR3 USSR Brush War or sign-flipping like +16 -> -1!), AND general >=3 VP single-frame misreads!
         is_single_digit_drop = (
             abs(cur_vp) >= 10
             and (cur_vp * lvp > 0)
             and (abs(cur_vp) - abs(lvp) == 10 or abs(lvp) == abs(cur_vp) // 10)
         )
-        is_huge_sign_flip = (cur_vp * lvp < 0) and abs(lvp - cur_vp) >= 6
-        needed_frames = 4 if (is_single_digit_drop or is_huge_sign_flip) else (2 if abs(lvp - cur_vp) >= 3 else 1)
+        is_huge_vp_jump = abs(lvp - cur_vp) >= 6
+        needed_frames = 4 if (is_single_digit_drop or is_huge_vp_jump) else (3 if abs(lvp - cur_vp) >= 3 else 1)
         if needed_frames > 1:
             if _PENDING_VP_JUMP == lvp:
                 _PENDING_VP_JUMP_COUNT += 1
@@ -550,6 +550,12 @@ def _sync_live_hud_scalars(
                 or bool(hud.get("is_end_of_turn"))
                 or int(hud.get("ar") or 0) >= 6
                 or (hud_turn_val is not None and int(hud_turn_val) < sh_turn_val)
+                or (
+                    shadow.get("decision_type") == "SELECT_CARD"
+                    and int(shadow.get("resolving_card_id") or 0) == 0
+                    and live_defcon is not None
+                    and int(live_defcon) < cur_defcon
+                )
             )
         )
         or (
@@ -2754,7 +2760,7 @@ def _align_shadow_to_us_event(
                 if hl_opts:
                     hl_opts.sort(
                         key=lambda a: (
-                            2 if int(a["target_card_id"]) in SCORING_CARD_IDS else (1 if int(a["target_card_id"]) in (20, 45, 49, 103) else 0),
+                            2 if int(a["target_card_id"]) in SCORING_CARD_IDS else (1 if int(a["target_card_id"]) in (10, 20, 45, 49, 95, 103) else 0),
                             int(CARDS_BY_ID.get(int(a["target_card_id"]), {}).get("ops", 4)),
                             int(a["target_card_id"]),
                         )
@@ -4301,9 +4307,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     waits = 0
                     time.sleep(0.45)
                     continue
-            # Blockade (#10) with ZERO 3+ Op cards in US hand: Playdek still shows
-            # "You May Discard a Card from Your Hand" with a blue "Do Not Discard" button at (0.932, 0.727),
-            # whereas ts_engine already auto-resolved Blockade's event and advanced to SELECT_OP_MODE!
+            # Blockade (#10) or Latin American Debt Crisis (#95) with ZERO legal 3+ Op cards in US hand
+            # (including under Red Scare/Purge where 3-Op cards drop to 2 Ops — Match 25 T9 AR3!):
+            # Playdek still shows "You May Discard a Card from Your Hand" with a blue "Do Not Discard" button at
+            # (0.932, 0.727), whereas ts_engine already skipped the empty discard menu and advanced to either:
+            #   - US SELECT_OP_MODE (US-played #10 Blockade), OR
+            #   - USSR POINT_NODE rcid=95 (US-played #95 Debt Crisis awaiting USSR to double 2 SA countries!), OR
+            #   - USSR SELECT_OP_MODE pcid=10 (USSR-played #10 Blockade).
+            # Click "Do Not Discard" cleanly WITHOUT prematurely draining USSR's #95 event in shadow!
             dnd_hit = next(
                 (
                     (t, cxy)
@@ -4313,13 +4324,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 ),
                 None,
             )
-            if (
-                dnd_hit is not None
-                and shadow["decision_player"] == "US"
-                and shadow["decision_type"] != "SELECT_CARD"
+            if dnd_hit is not None and (
+                (shadow["decision_player"] == "US" and shadow["decision_type"] != "SELECT_CARD")
+                or (
+                    shadow["decision_player"] == "USSR"
+                    and shadow["decision_type"] != "SELECT_CARD"
+                    and (
+                        int(shadow.get("resolving_card_id") or 0) == 95
+                        or int(shadow.get("pending_op_card_id") or 0) == 10
+                    )
+                )
             ):
                 print(
-                    f"[vs_ai] Auto-clicking '{dnd_hit[0]}' (shadow already past discard at {shadow['decision_type']}) -> {dnd_hit[1]}",
+                    f"[vs_ai] Auto-clicking '{dnd_hit[0]}' (shadow already past zero-3op discard at {shadow['decision_player']} {shadow['decision_type']} rcid={shadow.get('resolving_card_id', 0)}) -> {dnd_hit[1]}",
                     flush=True,
                 )
                 _req(f"{hud_url}/api/click_norm", {"nx": dnd_hit[1][0], "ny": dnd_hit[1][1], "label": "Do Not Discard"})
@@ -5363,10 +5380,21 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             # FIRST so AlphaStruggle makes the real neural discard decision instead of blindly clicking
             # 'Do Not Discard' and desyncing shadow!
             if any(k in top_flat for k in ("youmaydiscard", "maydiscardacard", "discardacardfromyourhand", "discardcardsfromthedeck")):
-                if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
+                # Match 25 T9 AR3 guard: if shadow is ALREADY on USSR rcid=95 (zero-3op #95 Debt Crisis under Purge)
+                # or USSR pcid=10 (zero-3op #10 Blockade), NEVER call `_align_shadow_to_us_event` — that would
+                # prematurely drain USSR's #95 double-influence substeps before US even clicks 'Do Not Discard'!
+                _is_zero_3op_ussr_handoff = (
+                    shadow.get("decision_player") == "USSR"
+                    and shadow.get("decision_type") != "SELECT_CARD"
+                    and (
+                        int(shadow.get("resolving_card_id") or 0) == 95
+                        or int(shadow.get("pending_op_card_id") or 0) == 10
+                    )
+                )
+                if (not _is_zero_3op_ussr_handoff) and _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
                     waits = 0
                     continue
-                if waits >= 3:
+                if _is_zero_3op_ussr_handoff or waits >= 3:
                     dnd_items = ocr_roi(perceptor, frame, [0.76, 0.65, 0.99, 0.79])
                     dnd_btn = next(
                         (
@@ -5483,6 +5511,47 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     )
                 time.sleep(0.6)
                 continue
+
+            # Self-heal missed US influence click (mirror of Match 25 USSR fix 8f394b6): if shadow already moved
+            # to USSR while Steam is STILL on US's own AR asking `Place N More Influence`, verify `retry_cid`
+            # from US's recent PointNode history is actually glowing on Steam; otherwise click a glowing legal country!
+            if (
+                waits >= 2
+                and shadow.get("phase") == "ACTION_ROUND"
+                and hud.get("active_side") == "US"
+                and "selectcoup" not in top_flat
+                and re.search(r"place\d+moreinfluence", top_flat)
+            ):
+                hist_r = shadow.get("history") or []
+                retry_cid: int | None = None
+                for rec_h in reversed(hist_r[-8:]):
+                    if rec_h.get("side") == "US":
+                        m_pn = re.search(r"PointNode #(\d+)", str(rec_h.get("action_name", "")))
+                        if m_pn:
+                            retry_cid = int(m_pn.group(1))
+                            break
+                c_dx, c_dy = detect_camera_offset(frame)
+                glow_inf = _find_glowing_countries_compat(frame, countries, cam_dy=c_dy)
+                if glow_inf and (retry_cid is None or retry_cid not in glow_inf):
+                    retry_cid = next(
+                        (c for c in glow_inf if COUNTRIES_BY_ID.get(c, {}).get("battleground") and str(c) in countries),
+                        next((c for c in glow_inf if str(c) in countries), retry_cid),
+                    )
+                if retry_cid is not None and str(retry_cid) in countries:
+                    rx, ry = countries[str(retry_cid)]
+                    c_dy, p_d = _pan_map_for_country(hud_url, ry, c_dy)
+                    rx_adj = max(0.02, min(0.98, rx + c_dx))
+                    ry_adj = max(0.08, min(0.77, ry + c_dy))
+                    print(
+                        f"[vs_ai] Missed US influence click ({top_txt[:40]!r}) -> clicking #{retry_cid} ({COUNTRIES_BY_ID.get(retry_cid, {}).get('name', '?')}) ({rx_adj:.3f}, {ry_adj:.3f})",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": rx_adj, "ny": ry_adj, "label": f"Retry Missed US #{retry_cid}"})
+                    if p_d is not None:
+                        _restore_map_pan(hud_url, p_d)
+                    waits = 0
+                    time.sleep(0.6)
+                    continue
 
             # First: if shadow is stuck on residual non-SELECT_CARD substeps of an ALREADY-KNOWN card (e.g. USSR resolving
             # US-triggered Warsaw Pact Formed from the prior AR, OR an unresolved USSR WAR_EVENT die roll) while Steam is
@@ -6373,9 +6442,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 and steps < max_steps
             ):
                 cid = str(int(prop["target_country_id"]))
+                burst_rcid = int(prop.get("resolving_card_id") or 0)
                 if last_clicked_cid == cid:
                     # Avoid Unity/macOS coalescing rapid consecutive clicks on the SAME country into a single click!
                     time.sleep(0.22)
+                elif burst > 0 and burst_rcid != 0:
+                    # Match 25 T9 AR3 event-burst regression (mirror of 0f96e81): give Playdek ~0.32s between
+                    # multi-country event clicks so chip animations never drop click #2!
+                    time.sleep(0.32)
                 nx, ny = countries[cid]
                 if burst > 0 and not (0.112 <= ny + cam_dy <= 0.758):
                     # Let Playdek's preceding influence chip-flight animation finish before panning the map!
@@ -6925,6 +6999,48 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         waits += 1
                         time.sleep(0.6)
                 continue
+            if rcid == 0 and target_cid in SCORING_CARD_IDS and prop.get("phase") != "HEADLINE":
+                # Match 26 T2 AR4 regression (mirror of 0f96e81): verify Playdek ACTUALLY opened the right-hand
+                # 'Play <Region> Scoring' confirmation button BEFORE committing shadow, so a missed/swallowed click
+                # on the hand card never advances shadow to USSR while Steam stays on 'AR X: US Play Your Action Round'!
+                _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": prop["target_card_name"]})
+                time.sleep(0.65)
+                f_sc_btn = _capture_raw(hud_url)
+                sc_hit = None
+                if f_sc_btn is not None:
+                    sc_right = ocr_roi(perceptor, f_sc_btn, [0.72, 0.22, 0.99, 0.68])
+                    sc_hit = next(
+                        (
+                            cxy
+                            for t, _, cxy in sc_right
+                            if any(k in t.lower() for k in ("score", "scoring", "play event", "play"))
+                        ),
+                        None,
+                    )
+                if sc_hit is None and waits < 3:
+                    print(
+                        f"[vs_ai] US AR Scoring Card #{target_cid} click at ({cx:.3f},{cy:.3f}) did NOT open confirm button -> retrying without committing shadow!",
+                        flush=True,
+                    )
+                    if f_sc_btn is not None and has_center_card_preview(f_sc_btn):
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Zoomed AR Scoring Preview"})
+                    waits += 1
+                    time.sleep(0.45)
+                    continue
+                sx_btn, sy_btn = (float(sc_hit[0]), float(sc_hit[1])) if sc_hit is not None else (0.879, 0.422)
+                print(f"[vs_ai] Confirming US AR Scoring Card #{target_cid} -> ({sx_btn:.3f}, {sy_btn:.3f})", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": sx_btn, "ny": sy_btn, "label": "Play US Scoring Card"})
+                _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+                steps += 1
+                waits = 0
+                time.sleep(1.15)
+                f_sc = _capture_raw(hud_url)
+                if f_sc is not None and (has_modal_confirm_circle(f_sc) or _has_glowing_right_circle(f_sc)):
+                    mx, my = find_modal_confirm_xy(f_sc)
+                    print(f"[vs_ai] Dismissing Own US Scoring Modal -> ({mx:.3f}, {my:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Own US Scoring Modal"})
+                    time.sleep(0.95)
+                continue
             _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": prop["target_card_name"]})
             _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
             steps += 1
@@ -6948,12 +7064,6 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     elif rcid != 108 and _has_glowing_right_circle(f_ev):
                         _req(f"{hud_url}/api/click_norm", {"nx": 0.960, "ny": 0.420, "label": "EventConfirm Circle"})
                         time.sleep(0.8)
-            elif target_cid in SCORING_CARD_IDS and prop.get("phase") != "HEADLINE":
-                time.sleep(0.55)
-                _req(f"{hud_url}/api/click_norm", {"nx": 0.850, "ny": 0.420, "label": "Play Scoring Card"})
-                time.sleep(1.1)
-                _req(f"{hud_url}/api/click_norm", {"nx": 0.960, "ny": 0.420, "label": "Dismiss Own Scoring Modal"})
-                time.sleep(0.9)
             else:
                 time.sleep(0.25)
             continue

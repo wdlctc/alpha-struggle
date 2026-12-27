@@ -608,8 +608,11 @@ def _scan_edge_map_countries(
 ) -> dict[int, tuple[int, int]]:
     """Pan map down (Nordics) and up (Argentina/far South) to capture all 84/84 countries, then recenter."""
     merged = dict(board)
+    # Use empty Pacific Ocean x=0.08 (matching `_restore_map_pan`) instead of x=0.30 (over South America tiles)
+    # so drags are never swallowed by country boxes and never leave dy=+0.060 drift after `--mode resume`!
+    drag_x = 0.08
     # 1. Pan DOWN to reveal Nordics (Norway, Sweden, Finland, Denmark: ny < 0.14)
-    if _api_drag(hud_url, 0.30, 0.28, 0.30, 0.66, label="FullScan Pan North (Nordics)", duration=0.38):
+    if _api_drag(hud_url, drag_x, 0.28, drag_x, 0.66, label="FullScan Pan North (Nordics)", duration=0.38):
         time.sleep(0.42)
         f_top = _capture_raw(hud_url)
         if f_top is not None:
@@ -620,9 +623,9 @@ def _scan_edge_map_countries(
                     merged[cid] = top_board[cid]
 
     # 2. Pan UP twice to reveal far South (Argentina, Uruguay, Chile: ny > 0.72)
-    if _api_drag(hud_url, 0.30, 0.66, 0.30, 0.28, label="FullScan Pan South #1", duration=0.38):
+    if _api_drag(hud_url, drag_x, 0.66, drag_x, 0.28, label="FullScan Pan South #1", duration=0.38):
         time.sleep(0.35)
-        _api_drag(hud_url, 0.30, 0.66, 0.30, 0.28, label="FullScan Pan South #2", duration=0.38)
+        _api_drag(hud_url, drag_x, 0.66, drag_x, 0.28, label="FullScan Pan South #2", duration=0.38)
         time.sleep(0.42)
         f_bot = _capture_raw(hud_url)
         if f_bot is not None:
@@ -635,7 +638,7 @@ def _scan_edge_map_countries(
     # 3. Closed-loop restore back to default center (|dy| < 0.008)
     prev_dy: float | None = None
     gain = 0.58
-    for attempt in range(5):
+    for attempt in range(7):
         f_chk = _capture_raw(hud_url)
         if f_chk is None:
             break
@@ -645,12 +648,12 @@ def _scan_edge_map_countries(
         if prev_dy is not None and (prev_dy * cur_dy < 0):
             gain *= 0.5
         prev_dy = cur_dy
-        mag = max(0.030, min(0.085, abs(cur_dy) * gain + 0.010))
+        mag = max(0.030, min(0.095, abs(cur_dy) * gain + 0.010))
         if cur_dy > 0:
             y0, y1 = 0.54, max(0.32, 0.54 - mag)
         else:
             y0, y1 = 0.36, min(0.58, 0.36 + mag)
-        _api_drag(hud_url, 0.30, y0, 0.30, y1, label=f"FullScan Recenter #{attempt + 1}", duration=0.40)
+        _api_drag(hud_url, drag_x, y0, drag_x, y1, label=f"FullScan Recenter #{attempt + 1}", duration=0.40)
         time.sleep(0.36)
     return merged
 
