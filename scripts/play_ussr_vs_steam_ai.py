@@ -2100,6 +2100,31 @@ def run_ussr_vs_steam_ai(
                 waits = 0
                 continue
             waits += 1
+            # Instant Bear Trap escape sync: after clicking Banner Continue on a Bear Trap roll, if Playdek
+            # has ALREADY advanced onto US's turn ('arX:us' / 'waitingforopponent') with no modal open,
+            # check live active-effect icons immediately at waits==2 instead of waiting 12 polls (~10s)!
+            if (
+                rtype == "TRAP_ESCAPE"
+                and waits == 2
+                and (hud.get("active_side") == "US" or "waitingforopponent" in top_flat)
+            ):
+                try:
+                    last_effect_sigs = _sync_active_effect_icons(
+                        hud_url, engine_url, perceptor, frame, effect_icon_cache, last_effect_sigs, shadow=shadow
+                    )
+                    sh_tr_fast = _req(f"{engine_url}/summary")
+                    still_trapped_fast = "BEAR_TRAP_ACTIVE" in {str(e).upper() for e in (sh_tr_fast.get("active_effects") or [])}
+                    fast_trap_die = 6 if still_trapped_fast else 1
+                    rec_tf = _req(f"{engine_url}/commit_die_roll", {"roller_die": fast_trap_die, "opp_die": 0})["record"]
+                    print(
+                        f"[vs_ai_ussr] USSR Bear Trap outcome synced via live icon (still_trapped={still_trapped_fast}) "
+                        f"-> die={fast_trap_die} ({rec_tf['action_name']}, VP={rec_tf['vp']}, DEFCON={rec_tf['defcon']})",
+                        flush=True,
+                    )
+                    waits = 0
+                    continue
+                except Exception:
+                    pass
             # Match 23 T3 AR1 regression: if USSR clicked a Coup/Realignment/War target and missed its hitbox
             # (e.g. slight camera offset shifting off Lebanon #21) so Steam is STILL on 'Select Coup/War/Realign
             # Country' with no Die Preview modal open, retry clicking the last USSR PointNode at its exact
@@ -3009,7 +3034,7 @@ def run_ussr_vs_steam_ai(
             if steam_back_to_ussr or allow_periodic_gamelog:
                 target_t = int(shadow["turn"])
                 target_ar = 0 if shadow.get("phase") == "HEADLINE" else int(shadow["ar"])
-                gl_retries = 1 if "endofturn" in top_flat else 2
+                gl_retries = 3 if ("endofturn" in top_flat or target_ar >= 5) else 2
                 gl_lines = _read_latest_us_gamelog(hud_url, perceptor, frame, target_t, target_ar, retries=gl_retries)
                 live_d = detect_defcon_from_top_bar(frame)
                 if gl_lines:
@@ -3323,7 +3348,16 @@ def run_ussr_vs_steam_ai(
 
         # Pre-AR board & active effects alignment once per (turn, ar)
         t_ar_key = (int(shadow["turn"]), int(shadow["ar"]))
-        if shadow.get("decision_type") == "SELECT_CARD" and t_ar_key != last_aligned_turn_ar and shadow.get("phase") != "SETUP":
+        bear_trap_overlay_open = (
+            "BEAR_TRAP_ACTIVE" in {str(e).upper() for e in (shadow.get("active_effects") or [])}
+            and any(k in top_flat for k in ("beartrap", "discard"))
+        )
+        if (
+            shadow.get("decision_type") == "SELECT_CARD"
+            and t_ar_key != last_aligned_turn_ar
+            and shadow.get("phase") != "SETUP"
+            and not bear_trap_overlay_open
+        ):
             _, f_al, last_effect_sigs = _align_live_board_in_place(
                 hud_url, engine_url, perceptor, countries, shadow, effect_icon_cache, last_effect_sigs, f"Pre-T{t_ar_key[0]}AR{t_ar_key[1]}"
             )

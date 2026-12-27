@@ -8566,6 +8566,25 @@ def test_match23_dimmed_europe_coup_overlay_rejects_jitter_while_preserving_real
     assert "Missed USSR Coup/Realign/War click" in src
 
 
+def test_marathon_hardening_fragmented_mp4_trap_escape_and_eot_gamelog():
+    """Marathon hardening regressions (Matches 14-23 audit):
+    1. SteamWindowRecorder must use fragmented MP4 flags (`+frag_keyframe+empty_moov+default_base_moof`)
+       so recordings remain playable even if interrupted mid-match (no `moov atom not found`).
+    2. `play_ussr_vs_steam_ai.py` must use `gl_retries = 3` on End-of-Turn / late ARs, resolve
+       Bear Trap `TRAP_ESCAPE` via live active-effect icon at `waits == 2`, and skip Pre-AR board
+       scans while the Bear Trap discard box covers the center map."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    rec_src = (root / "scripts" / "record_steam_match.py").read_text(encoding="utf-8")
+    assert "+frag_keyframe+empty_moov+default_base_moof" in rec_src
+
+    ussr_src = (root / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert 'gl_retries = 3 if ("endofturn" in top_flat or target_ar >= 5) else 2' in ussr_src
+    assert "USSR Bear Trap outcome synced via live icon" in ussr_src
+    assert "not bear_trap_overlay_open" in ussr_src
+
+
 
 
 

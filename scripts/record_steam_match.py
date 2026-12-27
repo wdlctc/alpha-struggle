@@ -120,10 +120,12 @@ class SteamWindowRecorder:
                 self.preset,
                 "-crf",
                 str(self.crf),
+                "-g",
+                str(max(10, int(round(self.fps * 2.0)))),
                 "-pix_fmt",
                 "yuv420p",
                 "-movflags",
-                "+faststart",
+                "+frag_keyframe+empty_moov+default_base_moof",
                 str(self.output_path),
             ]
             self._proc = subprocess.Popen(
