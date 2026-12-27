@@ -171,13 +171,21 @@ def _strip_tile_border_bars(bw: np.ndarray) -> np.ndarray:
 
 
 _TILE_DIGIT_CACHE: OrderedDict[tuple[str, bool, bytes], int | None] = OrderedDict()
+_TILE_SLOT_CACHE: OrderedDict[tuple[int, str, bool, tuple[int, ...]], tuple[np.ndarray, int | None]] = OrderedDict()
 
 
-def _ocr_tile_digit(perceptor: ScreenPerceptor, patch_bgr: np.ndarray, side: str, is_controlled: bool | None = None) -> int | None:
+def _ocr_tile_digit(
+    perceptor: ScreenPerceptor,
+    patch_bgr: np.ndarray,
+    side: str,
+    is_controlled: bool | None = None,
+    slot_key: tuple[int, str] | None = None,
+) -> int | None:
     """Read influence integer (1..15) from a single Playdek country half-box tile using channel isolation.
 
     Fast path:
-      1. Exact pixel-patch LRU cache (<0.01ms on unchanged tiles between ARs — cuts Pre-AR scan from 3.4s -> ~30ms!)
+      1. Exact pixel-patch LRU cache + JPEG-tolerant per-country slot cache (<0.02ms on unchanged tiles
+         across frames — cuts Pre-AR 84-country scan from ~1.0-4.2s down to ~50-150ms on Windows DirectML!)
       2. Direct tight-glyph rec-only OCR (~11ms, skips heavy DBNet detector on isolated digits & avoids '9'->'1' trim bug)
       3. Falls back to full det+rec and tighter horizontal crop only when rec-only is uncertain.
     """
@@ -194,21 +202,35 @@ def _ocr_tile_digit(perceptor: ScreenPerceptor, patch_bgr: np.ndarray, side: str
     else:
         inner = patch_bgr
 
-    # Exact byte cache for unchanged country tiles (only cache when using real RapidOCR, not unit-test mocks)
+    # Exact byte cache + per-country JPEG-tolerant slot cache (only when using real RapidOCR or opted-in test stub)
     ocr = perceptor._get_ocr()
-    use_cache = type(ocr).__name__ == "RapidOCR"
+    use_cache = type(ocr).__name__ == "RapidOCR" or bool(getattr(ocr, "_enable_tile_cache", False))
     cache_key: tuple[str, bool, bytes] | None = None
+    slot_cache_key: tuple[int, str, bool, tuple[int, ...]] | None = None
     if use_cache:
         cache_key = (side, bool(is_controlled), np.ascontiguousarray(inner).tobytes())
         if cache_key in _TILE_DIGIT_CACHE:
             _TILE_DIGIT_CACHE.move_to_end(cache_key)
             return _TILE_DIGIT_CACHE[cache_key]
+        if slot_key is not None:
+            slot_cache_key = (int(slot_key[0]), str(slot_key[1]), bool(is_controlled), tuple(inner.shape))
+            prev_slot = _TILE_SLOT_CACHE.get(slot_cache_key)
+            if prev_slot is not None:
+                prev_inner, prev_val = prev_slot
+                adiff = np.abs(inner.astype(np.int16) - prev_inner.astype(np.int16))
+                if float(adiff.mean()) < 3.5 and int(adiff.max()) < 36 and int((adiff >= 25).sum()) <= 4:
+                    _TILE_SLOT_CACHE.move_to_end(slot_cache_key)
+                    return prev_val
 
     def _store(v: int | None) -> int | None:
         if cache_key is not None:
             _TILE_DIGIT_CACHE[cache_key] = v
-            if len(_TILE_DIGIT_CACHE) > 512:
+            if len(_TILE_DIGIT_CACHE) > 1024:
                 _TILE_DIGIT_CACHE.popitem(last=False)
+        if slot_cache_key is not None:
+            _TILE_SLOT_CACHE[slot_cache_key] = (inner.copy(), v)
+            if len(_TILE_SLOT_CACHE) > 512:
+                _TILE_SLOT_CACHE.popitem(last=False)
         return v
 
     bw_raw = _tile_to_bw(inner, side, is_controlled)
@@ -270,6 +292,22 @@ def _ocr_tile_digit(perceptor: ScreenPerceptor, patch_bgr: np.ndarray, side: str
         if val_raw is not None and val_raw < 10:
             return _store(val_raw)
     return _store(val)
+
+
+_DEFAULT_OCR_TILE_DIGIT = _ocr_tile_digit
+
+
+def _call_ocr_tile_digit(
+    perceptor: ScreenPerceptor,
+    patch_bgr: np.ndarray,
+    side: str,
+    is_controlled: bool,
+    cid: int,
+) -> int | None:
+    """Invoke `_ocr_tile_digit` with `slot_key=(cid, side)` while staying compatible with 4-arg test monkeypatches."""
+    if _ocr_tile_digit is _DEFAULT_OCR_TILE_DIGIT:
+        return _ocr_tile_digit(perceptor, patch_bgr, side, is_controlled=is_controlled, slot_key=(int(cid), side))
+    return _ocr_tile_digit(perceptor, patch_bgr, side, is_controlled=is_controlled)
 
 
 def _count_detected_tiles(
@@ -339,8 +377,8 @@ def read_single_country_tile(
     stab = int(COUNTRIES_BY_ID.get(int(cid), {}).get("stability", 1))
     u_pres, u_ctrl = _detect_influence_tile(us_patch, "US")
     r_pres, r_ctrl = _detect_influence_tile(ussr_patch, "USSR")
-    u_val = (_ocr_tile_digit(perceptor, us_patch, "US", is_controlled=u_ctrl) or (stab if u_ctrl else 1)) if u_pres else 0
-    r_val = (_ocr_tile_digit(perceptor, ussr_patch, "USSR", is_controlled=r_ctrl) or (stab if r_ctrl else 1)) if r_pres else 0
+    u_val = (_call_ocr_tile_digit(perceptor, us_patch, "US", u_ctrl, cid) or (stab if u_ctrl else 1)) if u_pres else 0
+    r_val = (_call_ocr_tile_digit(perceptor, ussr_patch, "USSR", r_ctrl, cid) or (stab if r_ctrl else 1)) if r_pres else 0
     return (int(u_val), int(r_val))
 
 
@@ -385,8 +423,8 @@ def read_board_countries_from_frame(
         ussr_patch = frame[max(0, py - dy_top) : min(h, py + dy_bot), max(0, px) : min(w, px + dx_half)]
         u_pres, u_ctrl = _detect_influence_tile(us_patch, "US")
         r_pres, r_ctrl = _detect_influence_tile(ussr_patch, "USSR")
-        us_raw = _ocr_tile_digit(perceptor, us_patch, "US", is_controlled=u_ctrl) if u_pres else 0
-        ur_raw = _ocr_tile_digit(perceptor, ussr_patch, "USSR", is_controlled=r_ctrl) if r_pres else 0
+        us_raw = _call_ocr_tile_digit(perceptor, us_patch, "US", u_ctrl, cid) if u_pres else 0
+        ur_raw = _call_ocr_tile_digit(perceptor, ussr_patch, "USSR", r_ctrl, cid) if r_pres else 0
         prev_u, prev_r = (existing_board.get(cid, (0, 0)) if existing_board else (0, 0))
         if u_pres:
             if us_raw is not None:

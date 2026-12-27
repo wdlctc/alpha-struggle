@@ -249,6 +249,19 @@ class ScreenPerceptor:
         self.min_button_score = float(min_button_score)
         self._ocr: Any = None
         self._roi_cache: OrderedDict[tuple[Any, ...], list[Any]] = OrderedDict()
+        self._roi_slot_cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, list[Any]]] = OrderedDict()
+
+    @staticmethod
+    def _sub_nearly_identical(sub_a: np.ndarray, sub_b: np.ndarray) -> bool:
+        """Return True iff two subsampled uint8 ROI patches differ only by tiny JPEG/DirectX jitter.
+
+        Rejects any real text/digit change (where high-contrast glyph pixels jump by >=80 across >=10 pixels)
+        while hitting cache on static HUD/top-bar/bottom-log crops across consecutive `/api/raw_frame.jpg` captures.
+        """
+        if sub_a.shape != sub_b.shape or sub_a.size == 0:
+            return False
+        adiff = np.abs(sub_a.astype(np.int16) - sub_b.astype(np.int16))
+        return float(adiff.mean()) <= 2.0 and int((adiff >= 28).sum()) <= 2
 
     def _get_ocr(self) -> Any:
         global _SHARED_RAPID_OCR
@@ -285,16 +298,22 @@ class ScreenPerceptor:
         return self._ocr
 
     def ocr_crop_cached(self, crop_bgr: np.ndarray, tag: str = "") -> list[Any]:
-        """Run RapidOCR (`use_cls=False`) on a preprocessed crop with fast exact-pixel caching (<0.05ms on hit)."""
+        """Run RapidOCR (`use_cls=False`) on a preprocessed crop with exact + JPEG-tolerant caching (<0.1ms on hit)."""
         if crop_bgr is None or crop_bgr.size == 0:
             return []
         ch, cw = crop_bgr.shape[:2]
-        crop_sig = hashlib.blake2b(np.ascontiguousarray(crop_bgr[::2, ::2]).tobytes(), digest_size=8).digest()
+        sub = np.ascontiguousarray(crop_bgr[::2, ::2])
+        crop_sig = hashlib.blake2b(sub.tobytes(), digest_size=8).digest()
         cache_key = ("crop", tag, cw, ch, crop_sig)
         cached = self._roi_cache.get(cache_key)
         if cached is not None:
             self._roi_cache.move_to_end(cache_key)
             return list(cached)
+        slot_key = ("crop", tag, cw, ch)
+        prev_slot = self._roi_slot_cache.get(slot_key)
+        if prev_slot is not None and self._sub_nearly_identical(sub, prev_slot[0]):
+            self._roi_slot_cache.move_to_end(slot_key)
+            return list(prev_slot[1])
         ocr = self._get_ocr()
         try:
             result, _ = ocr(crop_bgr, use_cls=False)
@@ -304,6 +323,9 @@ class ScreenPerceptor:
         self._roi_cache[cache_key] = list(out)
         if len(self._roi_cache) > 128:
             self._roi_cache.popitem(last=False)
+        self._roi_slot_cache[slot_key] = (sub.copy(), list(out))
+        if len(self._roi_slot_cache) > 64:
+            self._roi_slot_cache.popitem(last=False)
         return out
 
     def ocr_roi(self, frame_bgr: np.ndarray, roi: list[float] | tuple[float, float, float, float]) -> list[OCRBox]:
@@ -317,14 +339,20 @@ class ScreenPerceptor:
         if crop.size == 0:
             return []
 
-        # Fast exact-ROI cache (<0.05ms): eliminates duplicate OCR calls on unchanged frames/regions
-        # (e.g. top_probe + top_bar in the same loop, or idle Waiting-on-Steam polling loops).
-        crop_sig = hashlib.blake2b(np.ascontiguousarray(crop[::2, ::2]).tobytes(), digest_size=8).digest()
+        # Fast exact + JPEG-tolerant ROI cache (<0.1ms): eliminates duplicate DirectML/CPU OCR calls
+        # on unchanged HUD/top-bar/hand/log regions across consecutive `/api/raw_frame.jpg` captures.
+        sub = np.ascontiguousarray(crop[::2, ::2])
+        crop_sig = hashlib.blake2b(sub.tobytes(), digest_size=8).digest()
         cache_key = (w, h, (x0, y0, x1, y1), crop_sig)
         cached = self._roi_cache.get(cache_key)
         if cached is not None:
             self._roi_cache.move_to_end(cache_key)
             return list(cached)
+        slot_key = ("roi", w, h, (x0, y0, x1, y1))
+        prev_slot = self._roi_slot_cache.get(slot_key)
+        if prev_slot is not None and self._sub_nearly_identical(sub, prev_slot[0]):
+            self._roi_slot_cache.move_to_end(slot_key)
+            return list(prev_slot[1])
 
         ocr = self._get_ocr()
         try:
@@ -336,6 +364,9 @@ class ScreenPerceptor:
             self._roi_cache[cache_key] = []
             if len(self._roi_cache) > 128:
                 self._roi_cache.popitem(last=False)
+            self._roi_slot_cache[slot_key] = (sub.copy(), [])
+            if len(self._roi_slot_cache) > 64:
+                self._roi_slot_cache.popitem(last=False)
             return boxes
 
         for item in result:
@@ -357,6 +388,9 @@ class ScreenPerceptor:
         self._roi_cache[cache_key] = list(boxes)
         if len(self._roi_cache) > 128:
             self._roi_cache.popitem(last=False)
+        self._roi_slot_cache[slot_key] = (sub.copy(), list(boxes))
+        if len(self._roi_slot_cache) > 64:
+            self._roi_slot_cache.popitem(last=False)
         return boxes
 
     def detect_hand_cards(

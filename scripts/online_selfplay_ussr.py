@@ -10,9 +10,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import re
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -29,6 +31,27 @@ from scripts.record_steam_match import SteamWindowRecorder
 
 def _flat(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+@contextmanager
+def _windows_keep_awake():
+    """Prevent Windows idle display-sleep / auto-lock during an active recorded self-play match."""
+    enabled = False
+    if sys.platform == "win32":
+        try:
+            # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x00000001) | ES_DISPLAY_REQUIRED (0x00000002)
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000003)
+            enabled = True
+        except Exception:
+            pass
+    try:
+        yield
+    finally:
+        if enabled:
+            try:
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+            except Exception:
+                pass
 
 
 def invite_friend_and_create_online_game(
@@ -264,20 +287,21 @@ def main() -> None:
         print(f"[online_selfplay] Video recording started -> {video_path} ({args.fps} fps)", flush=True)
 
     completed = False
-    try:
-        completed = run_ussr_vs_steam_ai(
-            args.hud_url,
-            args.engine_url,
-            max_steps=args.max_steps,
-            profile_path=args.profile,
-        )
-        # Capture 2.5 seconds of the final Game Over Victory screen before stopping video!
-        if recorder is not None:
-            time.sleep(2.5)
-    finally:
-        if recorder is not None:
-            stats = recorder.stop()
-            print(f"[online_selfplay] Video saved -> {stats}", flush=True)
+    with _windows_keep_awake():
+        try:
+            completed = run_ussr_vs_steam_ai(
+                args.hud_url,
+                args.engine_url,
+                max_steps=args.max_steps,
+                profile_path=args.profile,
+            )
+            # Capture 2.5 seconds of the final Game Over Victory screen before stopping video!
+            if recorder is not None:
+                time.sleep(2.5)
+        finally:
+            if recorder is not None:
+                stats = recorder.stop()
+                print(f"[online_selfplay] Video saved -> {stats}", flush=True)
 
     raise SystemExit(0 if completed else 1)
 

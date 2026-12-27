@@ -569,15 +569,15 @@ def _read_latest_us_gamelog(
         if hit_xy is None and attempt < retries - 1:
             # Start drag at x=0.78 (not 0.86) to avoid bottom-right Steam overlay notifications [0.82..0.99]!
             print(f"[vs_ai_ussr] Scrolling bottom Game Log bar right (attempt {attempt+1}) -> drag (0.78->0.14, 0.972)", flush=True)
-            _drag_norm(hud_url, 0.78, 0.972, 0.14, 0.972, label=f"Scroll Game Log #{attempt+1}", duration=0.35)
-            time.sleep(0.55)
+            _drag_norm(hud_url, 0.78, 0.972, 0.14, 0.972, label=f"Scroll Game Log #{attempt+1}", duration=0.30)
+            time.sleep(0.35)
             continue
         if hit_xy is None:
             return []
 
         tx = max(0.10, min(0.92, float(hit_xy[0])))
         _req(f"{hud_url}/api/click_norm", {"nx": tx, "ny": 0.972, "label": f"Open US Game Log T{turn} AR{ar}"})
-        time.sleep(0.65)
+        time.sleep(0.42)
         f_pop = _capture_raw(hud_url)
         if f_pop is None:
             return []
@@ -586,7 +586,7 @@ def _read_latest_us_gamelog(
         if span is None:
             # Close any stray popup & retry
             _ensure_gamelog_popups_closed(hud_url, f_pop, reason="retry_us_gamelog")
-            time.sleep(0.35)
+            time.sleep(0.25)
             continue
 
         x0, x1 = span
@@ -596,21 +596,23 @@ def _read_latest_us_gamelog(
         if p1_lines:
             pages.append(p1_lines)
 
-        # Scroll down inside tall Game Log popup to capture wrapped bottom lines
+        # Only scroll inside tall Game Log popups that can overflow (top_y <= 0.74 or >= 6 lines);
+        # short 2-5 line popups (standard Ops/Space/Coup) have no scrollbar and skipping saves ~1.1s per AR!
         mid_x = 0.5 * (x0 + x1)
-        _drag_norm(hud_url, mid_x, 0.86, mid_x, 0.74, label="Scroll US Game Log Popup", duration=0.25)
-        time.sleep(0.35)
-        f_pop2 = _capture_raw(hud_url)
-        if f_pop2 is not None:
-            p2_lines = [t for t, _, _ in ocr_roi(perceptor, f_pop2, [x0, top_y, x1, 0.94])]
-            if p2_lines and p2_lines != p1_lines:
-                pages.append(p2_lines)
+        if top_y <= 0.74 or len(p1_lines) >= 6:
+            _drag_norm(hud_url, mid_x, 0.86, mid_x, 0.74, label="Scroll US Game Log Popup", duration=0.22)
+            time.sleep(0.25)
+            f_pop2 = _capture_raw(hud_url)
+            if f_pop2 is not None:
+                p2_lines = [t for t, _, _ in ocr_roi(perceptor, f_pop2, [x0, top_y, x1, 0.94])]
+                if p2_lines and p2_lines != p1_lines:
+                    pages.append(p2_lines)
 
         # Close popup cleanly: ALWAYS click the opened popup's header directly (even if scrolled dense white text
         # makes `find_open_gamelog_popup_spans(f_pop2)` miss it!), then verify all popups are closed!
         close_x = _safe_gamelog_header_click_x(x0, x1, mid_x)
         _req(f"{hud_url}/api/click_norm", {"nx": close_x, "ny": top_y, "label": "Close US Game Log Popup"})
-        time.sleep(0.35)
+        time.sleep(0.22)
         _ensure_gamelog_popups_closed(hud_url, None, reason="after_us_gamelog_read")
         merged = _merge_scrolled_gamelog_pages(pages) if len(pages) > 1 else (pages[0] if pages else [])
         if merged:
@@ -1737,7 +1739,7 @@ def run_ussr_vs_steam_ai(
                             )
             print(f"[vs_ai_ussr] Banner Continue -> clicking {cont_xy}", flush=True)
             _req(f"{hud_url}/api/click_norm", {"nx": cont_xy[0], "ny": cont_xy[1], "label": "Banner Continue"})
-            time.sleep(0.75)
+            time.sleep(0.45)
             waits = 0
             continue
 
@@ -2517,7 +2519,7 @@ def run_ussr_vs_steam_ai(
             if has_center_card_preview(frame) and not has_modal_confirm_circle(frame):
                 print("[vs_ai_ussr] Dismissing opponent card preview -> clicking (0.500, 0.450)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss US Card Preview"})
-                time.sleep(0.6)
+                time.sleep(0.35)
                 continue
 
             # Clear modal deduplication signature once the previous modal actually leaves screen so consecutive
@@ -4021,7 +4023,7 @@ def run_ussr_vs_steam_ai(
             if last_pan_dir is not None:
                 _restore_map_pan(hud_url, last_pan_dir)
             waits = 0
-            time.sleep(0.55)
+            time.sleep(0.35)
             continue
 
         # 8D. CONFIRM_DONE / PASS

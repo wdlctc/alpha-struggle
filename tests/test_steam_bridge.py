@@ -8196,6 +8196,124 @@ def test_match18_ussr_headline_confirm_and_retry_guards():
     assert "if gamelog_miss_waits >= 60:" in us_src
 
 
+def test_perceptor_roi_cache_tolerates_jpeg_jitter_and_misses_on_digit_change():
+    """ScreenPerceptor.ocr_roi & ocr_crop_cached must hit cache across minor JPEG/DirectX jitter
+    (saving ~0.4-1.5s per loop on Windows DirectML) while immediately missing on real text changes."""
+    from alpha_struggle.steam_bridge.perception import ScreenPerceptor
+
+    p = ScreenPerceptor()
+    calls = {"n": 0}
+
+    def fake_ocr(img, use_cls=False):
+        calls["n"] += 1
+        return [([[[2, 2], [40, 2], [40, 18], [2, 18]], f"CALL{calls['n']}", 0.99])], None
+
+    p._ocr = fake_ocr
+
+    f1 = np.full((100, 200, 3), 40, dtype=np.uint8)
+    f1[20:40, 40:80] = 220
+    r1 = p.ocr_roi(f1, [0.1, 0.1, 0.9, 0.9])
+    assert calls["n"] == 1 and r1[0].text == "CALL1"
+
+    # ±1 intensity JPEG jitter -> MUST hit cache (0 extra OCR calls!)
+    f_jit = np.clip(f1.astype(np.int16) + 1, 0, 255).astype(np.uint8)
+    r2 = p.ocr_roi(f_jit, [0.1, 0.1, 0.9, 0.9])
+    assert calls["n"] == 1 and r2[0].text == "CALL1"
+
+    # Real glyph/digit change (small 12x10 white patch flips dark) -> MUST miss cache!
+    f_chg = f1.copy()
+    f_chg[22:34, 42:52] = 40
+    r3 = p.ocr_roi(f_chg, [0.1, 0.1, 0.9, 0.9])
+    assert calls["n"] == 2 and r3[0].text == "CALL2"
+
+    # Same guarantee for ocr_crop_cached (used by vp48 / turn48 in read_top_hud)
+    c1 = np.full((60, 80, 3), 30, dtype=np.uint8)
+    c1[10:40, 20:50] = 230
+    p.ocr_crop_cached(c1, tag="vp48")
+    assert calls["n"] == 3
+    p.ocr_crop_cached(np.clip(c1.astype(np.int16) + 1, 0, 255).astype(np.uint8), tag="vp48")
+    assert calls["n"] == 3
+    c_chg = c1.copy()
+    c_chg[12:24, 24:36] = 30
+    p.ocr_crop_cached(c_chg, tag="vp48")
+    assert calls["n"] == 4
+
+
+def test_tile_slot_cache_tolerates_jpeg_jitter_and_misses_on_digit_change():
+    """_ocr_tile_digit with slot_key=(cid, side) must reuse cached value across JPEG/H.264 noise
+    while strictly re-OCR'ing when a country's influence digit actually changes."""
+    from scripts import import_steam_state as iss
+
+    iss._TILE_DIGIT_CACHE.clear()
+    iss._TILE_SLOT_CACHE.clear()
+
+    calls = {"n": 0}
+
+    class FakeOCR:
+        _enable_tile_cache = True
+
+        def __call__(self, img, use_det=True, use_cls=False, use_rec=True):
+            calls["n"] += 1
+            if not use_det:
+                return [(str(calls["n"] + 1), 0.99)], None
+            return [([[[0, 0], [10, 0], [10, 10], [0, 10]], str(calls["n"] + 1), 0.99])], None
+
+    class FakePerceptor:
+        def __init__(self):
+            self.ocr = FakeOCR()
+
+        def _get_ocr(self):
+            return self.ocr
+
+    p = FakePerceptor()
+    # Controlled USSR crimson tile (red bg, yellow glyph stroke in middle)
+    patch1 = np.full((22, 24, 3), (30, 40, 200), dtype=np.uint8)
+    patch1[6:16, 9:15] = (30, 230, 240)
+
+    v1 = iss._ocr_tile_digit(p, patch1, "USSR", is_controlled=True, slot_key=(14, "USSR"))
+    assert v1 == 2 and calls["n"] == 1
+
+    # ±2 JPEG jitter on the same country tile -> cache hit (0 extra OCR calls!)
+    patch_jit = np.clip(patch1.astype(np.int16) + 2, 0, 255).astype(np.uint8)
+    v2 = iss._ocr_tile_digit(p, patch_jit, "USSR", is_controlled=True, slot_key=(14, "USSR"))
+    assert v2 == 2 and calls["n"] == 1
+
+    # Real digit change (new glyph pixels) -> cache miss & fresh OCR!
+    patch_new = np.full((22, 24, 3), (30, 40, 200), dtype=np.uint8)
+    patch_new[5:17, 6:18] = (30, 230, 240)
+    patch_new[8:14, 9:15] = (30, 40, 200)
+    v3 = iss._ocr_tile_digit(p, patch_new, "USSR", is_controlled=True, slot_key=(14, "USSR"))
+    assert v3 == 3 and calls["n"] == 2
+
+
+def test_read_latest_us_gamelog_skips_scroll_on_short_popup(monkeypatch):
+    """Short US Game Log popups (top_y > 0.74 and < 6 lines) must NOT perform a redundant
+    drag-scroll + second OCR pass, saving ~1.1s on every standard US AR."""
+    from scripts import play_ussr_vs_steam_ai as pussr
+
+    frame = np.zeros((900, 1600, 3), dtype=np.uint8)
+    drags: list[str] = []
+    monkeypatch.setattr(pussr, "_capture_raw", lambda _u: frame)
+    monkeypatch.setattr(pussr, "_req", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(pussr, "_drag_norm", lambda *_a, **kw: drags.append(str(kw.get("label", ""))) or True)
+    monkeypatch.setattr(pussr, "_ensure_gamelog_popups_closed", lambda *_a, **_kw: frame)
+    monkeypatch.setattr(pussr, "_find_opened_gamelog_popup_xspan", lambda _f, _tx: (0.40, 0.62))
+    monkeypatch.setattr(pussr, "_find_gamelog_popup_top_y", lambda _f, _x0, _x1: 0.80)
+    monkeypatch.setattr(pussr.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        pussr,
+        "ocr_roi",
+        lambda _p, _f, roi: (
+            [("Turn 2, US AR 1", 0.99, [0.51, 0.96])]
+            if roi[1] >= 0.90
+            else [("Marshall Plan*", 0.99, [0.51, 0.84]), ("Place Influence (4 Ops):", 0.99, [0.51, 0.87]), ("US +2 in France [2][0]", 0.99, [0.51, 0.90])]
+        ),
+    )
+
+    lines = pussr._read_latest_us_gamelog("http://hud", object(), frame, turn=2, ar=1)
+    assert any("France" in ln for ln in lines)
+    assert drags == [], f"Short popup should not drag-scroll, got drags={drags}"
+
 
 
 
