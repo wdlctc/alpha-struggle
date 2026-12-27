@@ -820,14 +820,17 @@ def _detect_modal_confirm_circle(frame: np.ndarray) -> tuple[tuple[float, float]
             else:
                 ussr_hit = True
         if us_hit:
-            score = blue_frac + white_frac
+            # Prefer wide right-edge (0.964, 0.420) over narrow (~0.796, 0.420) whenever wide already matched,
+            # since wide Coup Result Preview modals place red/gold Soviet '3' icons right at narrow_x!
+            # Bonus +2.5 exceeds max narrow score (<=2.0) so a narrow hit can NEVER beat a real wide circle.
+            score = blue_frac + white_frac + (2.5 if not is_narrow else 0.0)
             if score > best_score:
                 best_score = score
                 best_xy = (cx, cy)
         elif ussr_hit:
             # Prefer wide right-edge (0.964, 0.420) over narrow (0.766, 0.420) whenever wide already matched,
             # since wide Coup/War Preview modals can have crimson/gold art behind narrow_x!
-            score = warm_frac + max(bright_warm_frac, white_frac) + (1.0 if not is_narrow else 0.0)
+            score = warm_frac + max(bright_warm_frac, white_frac) + (2.5 if not is_narrow else 0.0)
             if score > best_score:
                 best_score = score
                 best_xy = (cx, cy)

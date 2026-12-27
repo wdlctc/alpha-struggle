@@ -8292,6 +8292,35 @@ def test_match20_abm_treaty_headline_coup_falls_through_and_defcon1_guard(monkey
     assert "Undo DEFCON-2 Battleground Coup" in ussr_src
 
 
+def test_match21_wide_us_modal_circle_beats_narrow_soviet_preview_icon():
+    """Match-21 T1 AR2 (CIA Created Coup North Korea) regression:
+    A wide Coup Result Preview modal has the real US blue Roll Die circle at (0.964, 0.420) AND
+    crimson/gold Soviet '3' outcome icons right at narrow_x (~0.796, 0.420). `_detect_modal_confirm_circle`
+    MUST prefer the wide right-edge US circle (0.964, 0.420) over a narrow crimson/gold hit!
+    """
+    import numpy as np
+    from alpha_struggle.steam_bridge.playdek_ui import find_modal_confirm_xy
+
+    # Build a 1280x2048 (16:10) synthetic dimmed modal frame:
+    # - Dimmed backdrop (gray ~50) so strong_backdrop_dimmed=True
+    # - Wide right-edge (0.964, 0.420): blue US circle + white die icon
+    # - Narrow (0.796, 0.420): bright red/gold Soviet '3' icon from Result Preview
+    h, w = 1280, 2048
+    frame = np.full((h, w, 3), 50, dtype=np.uint8)
+    # Paint bright red/gold Soviet icon at narrow_x (~0.796, 0.420)
+    nx_c, ny_c = int(0.796 * w), int(0.420 * h)
+    frame[ny_c - 65 : ny_c + 65, nx_c - 60 : nx_c + 60] = (20, 30, 210)  # BGR crimson
+    frame[ny_c - 30 : ny_c + 30, nx_c - 25 : nx_c + 25] = (30, 215, 245)  # BGR gold
+    # Paint US blue confirm circle + white center at wide right-edge (0.964, 0.420)
+    wx_c, wy_c = int(0.964 * w), int(0.420 * h)
+    frame[wy_c - 55 : wy_c + 55, wx_c - 55 : wx_c + 55] = (210, 120, 20)  # BGR blue
+    frame[wy_c - 22 : wy_c + 22, wx_c - 22 : wx_c + 22] = (240, 240, 240)  # BGR white
+
+    mx, my = find_modal_confirm_xy(frame)
+    assert mx >= 0.94 and abs(my - 0.420) < 0.01
+
+
+
 
 def test_perceptor_roi_cache_tolerates_jpeg_jitter_and_misses_on_digit_change():
     """ScreenPerceptor.ocr_roi & ocr_crop_cached must hit cache across minor JPEG/DirectX jitter
