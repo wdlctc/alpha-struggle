@@ -2359,10 +2359,23 @@ def _sync_active_effect_icons(
 
     slots = detect_active_effect_icon_slots(frame)
     cur_sigs = [s["sig"] for s in slots]
-    if cur_sigs == last_effect_sigs:
+    cur_eff = set((shadow or {}).get("active_effects") or [])
+    # Match-24 T4 AR1 regression: even when the live icon tray did NOT change (`cur_sigs == last_effect_sigs`),
+    # if shadow holds a phantom icon-backed turn effect (e.g. NUCLEAR_SUBS_ACTIVE from misread #34->#41)
+    # whose card ID is NOT in the live tray's cached icons, fall through and clear it immediately (0 clicks)!
+    _PHANTOM_ICON_FLAGS = {
+        "NUCLEAR_SUBS_ACTIVE": 41,
+        "QUAGMIRE_ACTIVE": 42,
+        "BEAR_TRAP_ACTIVE": 44,
+    }
+    _all_cur_cached = all(s in icon_cache for s in cur_sigs)
+    _cached_cids = {icon_cache[s] for s in cur_sigs} if _all_cur_cached else set()
+    _has_phantom_effect = _all_cur_cached and any(
+        flg in cur_eff and cid_req not in _cached_cids for flg, cid_req in _PHANTOM_ICON_FLAGS.items()
+    )
+    if cur_sigs == last_effect_sigs and not _has_phantom_effect:
         return last_effect_sigs
 
-    cur_eff = set((shadow or {}).get("active_effects") or [])
     recent_hist = (shadow or {}).get("history") or []
     # ts_engine semantics: CMC_ACTIVE_US = US played #40 Event (left icon, threatens USSR);
     # CMC_ACTIVE_USSR = USSR played #40 Event (right icon, threatens US)!

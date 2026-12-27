@@ -8607,6 +8607,56 @@ def test_match23_us_hardening_mirrors_and_sigterm_recorder_finalization():
     assert "_wait_limit = 240 if _is_opp_wait else 24" in us_src
 
 
+def test_match24_nuclear_test_ban_vs_nuclear_subs_and_phantom_effect_clearing(monkeypatch):
+    """Match-24 T4 AR1 DEFCON-1 regression:
+    1. Bare line-1 OCR 'NUCLEAR' from wrapped 'NUCLEAR\\nTEST BAN' (#34) MUST NOT match #41 Nuclear Subs;
+       2-line _match_card_from_ocr_boxes(['NUCLEAR', 'TEST BAN']) MUST resolve cleanly to #34 Nuclear Test Ban.
+    2. Even when live icon tray signatures haven't changed (`cur_sigs == last_effect_sigs`),
+       `_sync_active_effect_icons` MUST NOT short-circuit when shadow holds phantom `NUCLEAR_SUBS_ACTIVE`
+       while #41 is absent from the live tray — it must call `/sync_active_effects` to clear it immediately!
+    """
+    import numpy as np
+    from alpha_struggle.steam_bridge.perception import match_card_title
+    from scripts import play_vs_steam_ai as pvs
+
+    assert match_card_title("NUCLEAR", min_score=0.68) is None
+    assert match_card_title("LATIN AMERICAN", min_score=0.68) is None
+    m_ntb = pvs._match_card_from_ocr_boxes([("NUCLEAR", 0.95, [0.2, 0.3]), ("TEST BAN", 0.95, [0.2, 0.34])])
+    assert m_ntb is not None and m_ntb[0] == 34
+    m_ns = pvs._match_card_from_ocr_boxes([("NUCLEAR SUBS", 0.95, [0.2, 0.3])])
+    assert m_ns is not None and m_ns[0] == 41
+
+    synced_payloads: list[dict] = []
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda _f: False)
+    monkeypatch.setattr(pvs, "has_modal_confirm_circle", lambda _f: False)
+    monkeypatch.setattr(pvs, "_has_colored_continue_btn", lambda _f: False)
+    monkeypatch.setattr(pvs, "detect_active_effect_icon_slots", lambda _f: [])
+    monkeypatch.setattr(pvs, "ocr_roi", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        pvs,
+        "_req",
+        lambda url, payload=None, **_k: (
+            synced_payloads.append(payload) or {"added": [], "cleared": ["NUCLEAR_SUBS_ACTIVE"]}
+            if url.endswith("/sync_active_effects")
+            else {"ok": True}
+        ),
+    )
+
+    pvs._sync_active_effect_icons(
+        "http://hud",
+        "http://eng",
+        None,
+        np.zeros((200, 320, 3), dtype=np.uint8),
+        icon_cache={},
+        last_effect_sigs=[],
+        shadow={"active_effects": ["NUCLEAR_SUBS_ACTIVE"], "history": []},
+    )
+    assert len(synced_payloads) == 1
+    assert synced_payloads[0]["active_card_ids"] == []
+    assert synced_payloads[0]["clear_missing"] is True
+
+
+
 
 
 

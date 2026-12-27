@@ -133,6 +133,17 @@ def match_card_title(raw_text: str, min_score: float = 0.68) -> tuple[int, str, 
             continue
         if cid == 81 and ("cent" in flat or ("south" not in flat and "outh" not in flat and not flat.startswith("samerica") and "souamerica" not in flat)):
             continue
+        # Match-24 T4 AR1 regression: wrapped 'NUCLEAR\nTEST BAN' (#34) previously matched line 1 'NUCLEAR'
+        # to #41 Nuclear Subs (score 0.879!), turning on phantom NUCLEAR_SUBS_ACTIVE -> DEFCON-1 suicide!
+        # Similarly disambiguate wrapped 'LATIN AMERICAN\nDEATH SQUADS' (#69) vs 'DEBT CRISIS' (#95).
+        if cid == 41 and "sub" not in flat:
+            continue
+        if cid == 34 and not ("test" in flat or "ban" in flat):
+            continue
+        if cid == 69 and not ("death" in flat or "squad" in flat):
+            continue
+        if cid == 95 and not ("debt" in flat or "cris" in flat):
+            continue
         # Compare both spaced and space-stripped forms (critical for condensed card headers!)
         seq_spaced = SequenceMatcher(None, norm, cnorm).ratio()
         seq_flat = SequenceMatcher(None, flat, cflat).ratio()
