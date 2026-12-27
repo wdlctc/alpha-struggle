@@ -3845,29 +3845,22 @@ def run_ussr_vs_steam_ai(
                             waits = 0
                             continue
                     legal_c_bg = _req(f"{engine_url}/legal_actions")["actions"]
-                    safe_top = next(
+                    legal_non_bg_by_id = {
+                        int(a["flat_action_id"]): a
+                        for a in legal_c_bg
+                        if a.get("ui_intent") == "country"
+                        and a.get("target_country_id") is not None
+                        and not COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground")
+                    }
+                    ranked_cands = prop.get("top_candidates") or prop.get("top_actions") or []
+                    safe_act = next(
                         (
-                            a
-                            for a in (prop.get("top_actions") or [])
-                            if a.get("ui_intent") == "country"
-                            and a.get("target_country_id") is not None
-                            and not COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground")
+                            legal_non_bg_by_id[int(c.get("action_id") or c.get("flat_action_id"))]
+                            for c in ranked_cands
+                            if (c.get("action_id") or c.get("flat_action_id")) is not None
+                            and int(c.get("action_id") or c.get("flat_action_id")) in legal_non_bg_by_id
                         ),
-                        None,
-                    )
-                    safe_act = (
-                        next((a for a in legal_c_bg if a.get("flat_action_id") == safe_top.get("flat_action_id")), None)
-                        if safe_top is not None
-                        else next(
-                            (
-                                a
-                                for a in legal_c_bg
-                                if a.get("ui_intent") == "country"
-                                and a.get("target_country_id") is not None
-                                and not COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground")
-                            ),
-                            None,
-                        )
+                        next(iter(legal_non_bg_by_id.values()), None),
                     )
                     if safe_act is not None:
                         print(

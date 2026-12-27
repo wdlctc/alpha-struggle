@@ -8290,6 +8290,8 @@ def test_match20_abm_treaty_headline_coup_falls_through_and_defcon1_guard(monkey
     ussr_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
     assert "Undo DEFCON-2 Battleground Coup" in us_src
     assert "Undo DEFCON-2 Battleground Coup" in ussr_src
+    assert "_us_has_nuclear_subs" in us_src
+    assert "NUCLEAR_SUBS_ACTIVE" in us_src
 
 
 def test_match21_wide_us_modal_circle_beats_narrow_soviet_preview_icon():

@@ -6155,8 +6155,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 time.sleep(0.55)
                 continue
             # HARD DEFCON-1 SUICIDE GUARD: if Steam is on 'Select Coup Country' and DEFCON is <= 2
-            # (live Steam OR shadow), NEVER click a battleground country (100% deterministic instant loss)!
-            if "selectcoup" in top_flat and COUNTRIES_BY_ID.get(int(prop["target_country_id"]), {}).get("battleground"):
+            # (live Steam OR shadow), NEVER click a battleground country (100% deterministic instant loss)
+            # UNLESS Nuclear Subs (#41, NUCLEAR_SUBS_ACTIVE) is active for US (US coups do not degrade DEFCON!).
+            _us_has_nuclear_subs = "NUCLEAR_SUBS_ACTIVE" in {str(e).upper() for e in (shadow.get("active_effects") or [])}
+            if (
+                "selectcoup" in top_flat
+                and not _us_has_nuclear_subs
+                and COUNTRIES_BY_ID.get(int(prop["target_country_id"]), {}).get("battleground")
+            ):
                 live_d_bg = detect_defcon_from_top_bar(frame)
                 eff_d_bg = int(live_d_bg) if live_d_bg is not None else int(shadow.get("defcon", 5))
                 if live_d_bg is not None and int(live_d_bg) <= 2 and int(shadow.get("defcon", 5)) > 2:
@@ -6199,29 +6205,22 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             waits = 0
                             continue
                     legal_c_bg = _req(f"{engine_url}/legal_actions")["actions"]
-                    safe_top = next(
+                    legal_non_bg_by_id = {
+                        int(a["flat_action_id"]): a
+                        for a in legal_c_bg
+                        if a.get("ui_intent") == "country"
+                        and a.get("target_country_id") is not None
+                        and not COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground")
+                    }
+                    ranked_cands = prop.get("top_candidates") or prop.get("top_actions") or []
+                    safe_act = next(
                         (
-                            a
-                            for a in (prop.get("top_actions") or [])
-                            if a.get("ui_intent") == "country"
-                            and a.get("target_country_id") is not None
-                            and not COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground")
+                            legal_non_bg_by_id[int(c.get("action_id") or c.get("flat_action_id"))]
+                            for c in ranked_cands
+                            if (c.get("action_id") or c.get("flat_action_id")) is not None
+                            and int(c.get("action_id") or c.get("flat_action_id")) in legal_non_bg_by_id
                         ),
-                        None,
-                    )
-                    safe_act = (
-                        next((a for a in legal_c_bg if a.get("flat_action_id") == safe_top.get("flat_action_id")), None)
-                        if safe_top is not None
-                        else next(
-                            (
-                                a
-                                for a in legal_c_bg
-                                if a.get("ui_intent") == "country"
-                                and a.get("target_country_id") is not None
-                                and not COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground")
-                            ),
-                            None,
-                        )
+                        next(iter(legal_non_bg_by_id.values()), None),
                     )
                     if safe_act is not None:
                         print(
