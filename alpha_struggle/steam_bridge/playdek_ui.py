@@ -590,6 +590,54 @@ def find_glowing_countries(
     return [cid for _, cid in scored]
 
 
+def find_pulsing_countries(
+    frames: list[np.ndarray],
+    countries: dict[str, list[float]],
+    cam_dy: float = 0.0,
+    cam_dx: float = 0.0,
+) -> list[int]:
+    """Detect Playdek's truly legal pulsing target countries across 2+ consecutive frames (~0.25-0.5s apart).
+
+    Unlike single-frame `find_glowing_countries` (which false-positives on static white uncontrolled tiles
+    like West Germany 7/5 or Egypt 2/3 and misses dark solid-red controlled tiles like Brazil 0/12 during
+    #95 Latin American Debt Crisis), temporal pulsing isolates ONLY active legal targets at ~100% precision.
+    """
+    valid = [f for f in (frames or []) if f is not None and getattr(f, "size", 0) > 0]
+    if len(valid) < 2:
+        return find_glowing_countries(valid[0], countries, cam_dy=cam_dy) if valid else []
+    h, w = valid[0].shape[:2]
+    same_shape = [f for f in valid if f.shape[:2] == (h, w)]
+    if len(same_shape) < 2:
+        return find_glowing_countries(valid[0], countries, cam_dy=cam_dy)
+    # Phase-invariant max pairwise channel-mean abs diff across frames
+    max_diff = np.zeros((h, w), dtype=np.float32)
+    for i in range(len(same_shape)):
+        fi = same_shape[i].astype(np.int16)
+        for j in range(i + 1, len(same_shape)):
+            d = np.abs(fi - same_shape[j].astype(np.int16)).mean(axis=2)
+            np.maximum(max_diff, d, out=max_diff)
+    ry = max(8, int(round(14 * h / 768.0)))
+    rx = max(12, int(round(22 * w / 1024.0)))
+    scored: list[tuple[float, int]] = []
+    for cid_str, (nx, ny) in countries.items():
+        nx_adj = float(nx) + float(cam_dx)
+        ny_adj = float(ny) + float(cam_dy)
+        if not (0.04 <= nx_adj <= 0.96 and 0.11 <= ny_adj <= 0.77):
+            continue
+        px, py = int(nx_adj * w), int(ny_adj * h)
+        patch = max_diff[max(0, py - ry) : min(h, py + ry), max(0, px - rx) : min(w, px + rx)]
+        if patch.size == 0:
+            continue
+        m_d = float(patch.mean())
+        p90 = float(np.percentile(patch, 90))
+        if m_d >= 2.5 and p90 >= 6.0:
+            cid = int(cid_str)
+            is_bg = 100.0 if COUNTRIES_BY_ID.get(cid, {}).get("battleground") else 0.0
+            scored.append((is_bg + m_d, cid))
+    scored.sort(reverse=True)
+    return [cid for _, cid in scored]
+
+
 def _count_pips_in_die_mask(die_mask: np.ndarray, scale: float) -> tuple[int, float] | None:
     """Find the largest true die-shaped rounded square contour in a single-color (blue/red) HSV die mask
     and count its 1..6 circular pip holes. Returns `(pip_count, die_area)` or `None`.

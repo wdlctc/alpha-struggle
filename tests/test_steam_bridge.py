@@ -8613,6 +8613,36 @@ def test_match26_atomic_ar_scoring_confirm_and_event_burst_spacing():
     assert "elif burst > 0 and burst_rcid != 0:" in ussr_src
 
 
+def test_find_pulsing_countries_isolates_dark_controlled_target_and_ignores_static_white_tiles():
+    """Match 25 T9 AR3 (#95 Latin American Debt Crisis) video-audit regression:
+    Single-frame `find_glowing_countries` false-positives on static white uncontrolled tiles
+    (e.g. West Germany 7/5, Egypt 2/3) while missing solid-red pulsing controlled targets (Brazil 0/12).
+    Multi-frame `find_pulsing_countries` must detect ONLY the pulsing country (#79 Brazil) and ignore
+    all static white-tile countries."""
+    from alpha_struggle.steam_bridge.playdek_ui import find_pulsing_countries
+
+    h, w = 900, 1600
+    countries = {
+        "7": [0.438, 0.177],   # West Germany (static bright white uncontrolled tile — NOT legal!)
+        "79": [0.323, 0.622],  # Brazil (dark solid-red controlled tile pulsing — LEGAL!)
+    }
+    f1 = np.full((h, w, 3), (110, 110, 110), dtype=np.uint8)
+    # Paint static bright white tiles on West Germany (same in f1, f2, f3)
+    wx, wy = int(0.438 * w), int(0.177 * h)
+    f1[wy - 15 : wy + 15, wx - 25 : wx + 25] = (240, 240, 240)
+    # Paint solid dark red controlled tile on Brazil
+    bx, by = int(0.323 * w), int(0.622 * h)
+    f1[by - 15 : by + 15, bx - 25 : bx + 25] = (30, 40, 180)
+
+    f2 = f1.copy()
+    # Pulse Brazil's highlight brighter by +28 on f2 (West Germany stays static!)
+    f2[by - 15 : by + 15, bx - 25 : bx + 25] = (58, 70, 215)
+    f3 = f1.copy()
+
+    hits = find_pulsing_countries([f1, f2, f3], countries)
+    assert hits == [79], f"Expected ONLY pulsing Brazil (#79), got {hits}"
+
+
 def test_match23_us_hardening_mirrors_and_sigterm_recorder_finalization():
     """Verify US-side hardening mirrors + clean SIGTERM MP4 moov-atom finalization:
     1. launch_steam_ai.py installs a SIGTERM handler that raises KeyboardInterrupt so `recorder.stop()`

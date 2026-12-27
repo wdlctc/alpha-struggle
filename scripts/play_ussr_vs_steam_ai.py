@@ -45,6 +45,7 @@ from alpha_struggle.steam_bridge.playdek_ui import (
     find_floating_event_card_xy,
     find_modal_confirm_xy,
     find_open_gamelog_popups,
+    find_pulsing_countries,
     has_center_card_preview,
     has_modal_confirm_circle,
     has_olympic_choice_buttons,
@@ -99,6 +100,29 @@ def _match_card_id(text: str, excluded_ids: set[int] | None = None, min_score: f
     if res is None:
         return None
     return int(res[0]) if isinstance(res, tuple) else int(res)
+
+
+def _detect_live_pulsing_countries(
+    hud_url: str,
+    first_frame: np.ndarray,
+    countries: dict[str, list[float]],
+    cam_dy: float = 0.0,
+    cam_dx: float = 0.0,
+) -> list[int]:
+    """Capture 2 quick follow-up frames (0.25s apart) to isolate Playdek's truly legal pulsing target countries.
+
+    Falls back to single-frame `find_glowing_countries` only if no pulsing countries are detected.
+    """
+    frames = [first_frame]
+    for _ in range(2):
+        time.sleep(0.25)
+        f_next = _capture_raw(hud_url)
+        if f_next is not None:
+            frames.append(f_next)
+    pulsing = find_pulsing_countries(frames, countries, cam_dy=cam_dy, cam_dx=cam_dx)
+    if pulsing:
+        return pulsing
+    return find_glowing_countries(first_frame, countries, cam_dy=cam_dy)
 
 
 def _find_continue_banner_xy(perceptor: ScreenPerceptor, frame: np.ndarray) -> list[float] | None:
@@ -2548,7 +2572,7 @@ def run_ussr_vs_steam_ai(
                                 retry_cid = int(m_pn.group(1))
                                 break
                     c_dx, c_dy = detect_camera_offset(frame)
-                    glow_inf = find_glowing_countries(frame, countries, cam_dy=c_dy)
+                    glow_inf = _detect_live_pulsing_countries(hud_url, frame, countries, cam_dy=c_dy, cam_dx=c_dx)
                     if glow_inf and (retry_cid is None or retry_cid not in glow_inf):
                         # Prefer a glowing battleground country, else first glowing legal country
                         retry_cid = next(
@@ -3227,6 +3251,32 @@ def run_ussr_vs_steam_ai(
                             time.sleep(0.85)
                     waits = 0
                     continue
+            # Also recover any skipped non-coup Headline USSR map prompt (e.g. Decolonization, De-Stalinization,
+            # Debt Crisis) via phase-invariant pulsing target detection so Headline->AR1 never stalls!
+            if (
+                "waitingforopponent" not in top_flat
+                and waits >= 2
+                and "selectcoup" not in top_flat
+                and any(k in top_flat for k in ("doubleinfluence", "selectcountry", "selectacountry", "remove", "place", "add"))
+            ):
+                c_dx_hl, c_dy_hl = detect_camera_offset(frame)
+                pulse_hl = _detect_live_pulsing_countries(hud_url, frame, countries, cam_dy=c_dy_hl, cam_dx=c_dx_hl)
+                hl_pick = next((c for c in pulse_hl if str(c) in countries), None)
+                if hl_pick is not None:
+                    rx_h, ry_h = countries[str(hl_pick)]
+                    c_dy_hl, p_hl = _pan_map_for_country(hud_url, ry_h, c_dy_hl)
+                    rx_ha = max(0.02, min(0.98, float(rx_h) + c_dx_hl))
+                    ry_ha = max(0.08, min(0.77, float(ry_h) + c_dy_hl))
+                    print(
+                        f"[vs_ai_ussr] Recovering Headline USSR map prompt ({top_txt[:45]!r}) -> clicking pulsing #{hl_pick} ({COUNTRIES_BY_ID[hl_pick]['name']}) ({rx_ha:.3f}, {ry_ha:.3f})",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": rx_ha, "ny": ry_ha, "label": f"Recover Headline USSR Map #{hl_pick}"})
+                    if p_hl is not None:
+                        _restore_map_pan(hud_url, p_hl)
+                    waits = 0
+                    time.sleep(0.7)
+                    continue
             # Match-14 T9 Headline regression: if shadow skipped Headline (e.g. after a North Sea Oil AR8)
             # and is already in `ACTION_ROUND` while Steam explicitly shows `Select a Card to Headline`,
             # re-import live Steam Headline state so USSR selects its real Headline card instead of spinning!
@@ -3359,7 +3409,7 @@ def run_ussr_vs_steam_ai(
                 and any(k in top_flat for k in ("doubleinfluence", "selectcountry", "selectacountry", "remove", "place", "add"))
             ):
                 c_dx_ev, c_dy_ev = detect_camera_offset(frame)
-                glow_ev = find_glowing_countries(frame, countries, cam_dy=c_dy_ev)
+                glow_ev = _detect_live_pulsing_countries(hud_url, frame, countries, cam_dy=c_dy_ev, cam_dx=c_dx_ev)
                 ev_pick = next(
                     (c for c in glow_ev if COUNTRIES_BY_ID.get(c, {}).get("battleground") and str(c) in countries),
                     next((c for c in glow_ev if str(c) in countries), None),

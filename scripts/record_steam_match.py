@@ -121,7 +121,7 @@ class SteamWindowRecorder:
                 "-crf",
                 str(self.crf),
                 "-g",
-                str(max(10, int(round(self.fps * 2.0)))),
+                str(max(30, int(round(self.fps * 10.0)))),
                 "-pix_fmt",
                 "yuv420p",
                 "-movflags",
