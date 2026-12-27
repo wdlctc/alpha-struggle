@@ -357,6 +357,12 @@ def detect_camera_offset(
         return 0.0, 0.0
     best_y = (y0_px + peak_idx) / float(h)
     dy = best_y - reference_eu_flag_y
+    # Match 23 T3 AR1 regression: during DEFCON<=3 'Select Coup Country', Playdek dims the locked Europe
+    # banner so sm_max drops to ~0.16..0.27 and only its upper purple edge survives thresholding, shifting
+    # peak_idx up by ~17px (dy=-0.0189, dx=-0.0077) and missing small country hitboxes like Lebanon (#21).
+    # Reject dimmed-edge jitter (sm_max < 0.28 and |dy| < 0.035) while preserving real Nordics/South pans!
+    if sm_max < 0.28 and abs(dy) < 0.035:
+        return 0.0, 0.0
     if abs(dy) < 0.005 or not (-0.12 <= dy <= 0.13):
         dy = 0.0
     else:

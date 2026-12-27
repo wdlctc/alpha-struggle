@@ -2100,6 +2100,43 @@ def run_ussr_vs_steam_ai(
                 waits = 0
                 continue
             waits += 1
+            # Match 23 T3 AR1 regression: if USSR clicked a Coup/Realignment/War target and missed its hitbox
+            # (e.g. slight camera offset shifting off Lebanon #21) so Steam is STILL on 'Select Coup/War/Realign
+            # Country' with no Die Preview modal open, retry clicking the last USSR PointNode at its exact
+            # unshifted calibrated coords BEFORE ever timing out and committing a fake die=3!
+            if (
+                waits in (3, 7)
+                and rtype in ("COUP", "REALIGNMENT", "WAR_EVENT")
+                and any(k in top_flat for k in ("selectcoup", "selectrealign", "attemptrealignment", "selectwar"))
+            ):
+                retry_die_cid: int | None = None
+                for rec_d in reversed((shadow.get("history") or [])[-6:]):
+                    if rec_d.get("side") == "USSR":
+                        m_pn_d = re.search(r"PointNode #(\d+)", str(rec_d.get("action_name", "")))
+                        if m_pn_d:
+                            retry_die_cid = int(m_pn_d.group(1))
+                            break
+                live_dc_d = detect_defcon_from_top_bar(frame) or int(shadow.get("defcon", 5))
+                if (
+                    retry_die_cid is not None
+                    and str(retry_die_cid) in countries
+                    and not (
+                        rtype == "COUP"
+                        and live_dc_d <= 2
+                        and COUNTRIES_BY_ID.get(retry_die_cid, {}).get("battleground")
+                    )
+                ):
+                    rx_d, ry_d = countries[str(retry_die_cid)]
+                    ry_off = 0.006 if waits >= 7 else 0.0
+                    rx_click = max(0.02, min(0.98, float(rx_d)))
+                    ry_click = max(0.08, min(0.77, float(ry_d) + ry_off))
+                    print(
+                        f"[vs_ai_ussr] Missed USSR {rtype} target click ({top_txt[:40]!r}) -> re-clicking #{retry_die_cid} unshifted ({rx_click:.3f}, {ry_click:.3f})",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": rx_click, "ny": ry_click, "label": f"Retry USSR {rtype} #{retry_die_cid}"})
+                    time.sleep(0.65)
+                    continue
             if waits >= 12:
                 fb_die = 3
                 if rtype == "TRAP_ESCAPE":
@@ -2425,6 +2462,47 @@ def run_ussr_vs_steam_ai(
                     waits = 0
                     time.sleep(0.7)
                     continue
+
+                # Match 23 T3 AR1 regression: if shadow already moved to US (e.g. after a Coup die timeout on
+                # #26 CIA Created) while Steam is STILL on USSR's own AR asking 'Select Coup/War/Realign Country'
+                # with NO modal confirm circle open yet, re-click USSR's last PointNode at unshifted calibrated
+                # coords (with DEFCON<=2 battleground guard) instead of looping forever!
+                if (
+                    waits >= 2
+                    and shadow.get("phase") == "ACTION_ROUND"
+                    and hud.get("active_side") == "USSR"
+                    and any(k in top_flat for k in ("selectcoup", "selectwar", "selectrealign", "attemptrealignment"))
+                    and not has_modal_confirm_circle(frame)
+                ):
+                    hist_c = shadow.get("history") or []
+                    retry_cid_c: int | None = None
+                    for rec_h in reversed(hist_c[-8:]):
+                        if rec_h.get("side") == "USSR":
+                            m_pn = re.search(r"PointNode #(\d+)", str(rec_h.get("action_name", "")))
+                            if m_pn:
+                                retry_cid_c = int(m_pn.group(1))
+                                break
+                    live_dc_c = detect_defcon_from_top_bar(frame) or int(shadow.get("defcon", 5))
+                    if (
+                        retry_cid_c is not None
+                        and str(retry_cid_c) in countries
+                        and not (
+                            "selectcoup" in top_flat
+                            and live_dc_c <= 2
+                            and COUNTRIES_BY_ID.get(retry_cid_c, {}).get("battleground")
+                        )
+                    ):
+                        rx, ry = countries[str(retry_cid_c)]
+                        rx_adj = max(0.02, min(0.98, float(rx)))
+                        ry_adj = max(0.08, min(0.77, float(ry)))
+                        print(
+                            f"[vs_ai_ussr] Missed USSR Coup/Realign/War click ({top_txt[:40]!r}) -> re-clicking #{retry_cid_c} unshifted ({rx_adj:.3f}, {ry_adj:.3f})",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": rx_adj, "ny": ry_adj, "label": f"Retry Missed Coup/War #{retry_cid_c}"})
+                        waits = 0
+                        time.sleep(0.7)
+                        continue
 
                 # Self-heal missed USSR influence click: if shadow already moved to US while Steam is STILL on
                 # USSR's own AR asking `Place N More Influence` (e.g. a panned Argentina click missed by a few px),

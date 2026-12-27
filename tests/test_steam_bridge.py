@@ -8537,6 +8537,35 @@ def test_match22_us_fallback_avoids_five_year_plan_and_ussr_resyncs_missing_scor
     assert "missing_scoring = live_scoring - shadow_ussr_ids" in src
 
 
+def test_match23_dimmed_europe_coup_overlay_rejects_jitter_while_preserving_real_pan():
+    """Match 23 T3 AR1 regression: during DEFCON<=3 'Select Coup Country', Playdek dims the Europe
+    ribbon (sm_max ~0.16..0.24) so only its top purple edge survives thresholding, creating a bogus
+    dy=-0.0189 shift that missed Lebanon (#21) by 17px. detect_camera_offset must return (0.0, 0.0)
+    on dimmed small-offset jitter (sm_max < 0.28 and |dy| < 0.035) while still tracking real pans."""
+    from pathlib import Path
+    from alpha_struggle.steam_bridge.playdek_ui import detect_camera_offset
+
+    h, w = 900, 1600
+    # 1. Dimmed Europe ribbon shifted slightly up (y=0.201 vs ref 0.220 -> dy=-0.019, sm_max ~0.18)
+    frame_dim = np.full((h, w, 3), (120, 115, 110), dtype=np.uint8)
+    # Paint a thin, partially saturated bar (~20% of strip width) at y=0.201 so sm_max ~0.18 (<0.28)
+    y_dim = int(0.201 * h)
+    frame_dim[y_dim - 5 : y_dim + 6, int(0.320 * w) : int(0.340 * w)] = (170, 50, 90)
+    assert detect_camera_offset(frame_dim) == (0.0, 0.0)
+
+    # 2. Genuine Nordics pan (+0.085) even with dimmed ribbon (|dy| >= 0.035) -> STILL tracked!
+    frame_pan = np.full((h, w, 3), (120, 115, 110), dtype=np.uint8)
+    y_pan = int(0.305 * h)
+    frame_pan[y_pan - 5 : y_pan + 6, int(0.320 * w) : int(0.340 * w)] = (170, 50, 90)
+    _dx_p, dy_p = detect_camera_offset(frame_pan)
+    assert abs(dy_p - 0.085) < 0.015
+
+    # 3. Structural check: USSR missed Coup/Realign/War retry exists in both die-wait and Waiting-on-US-AI
+    src = (Path(__file__).resolve().parents[1] / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "Missed USSR {rtype} target click" in src
+    assert "Missed USSR Coup/Realign/War click" in src
+
+
 
 
 
