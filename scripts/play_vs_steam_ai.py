@@ -1094,7 +1094,8 @@ def _sync_ussr_from_gamelog_lines(
         if not (
             summary_hl.get("phase") == "HEADLINE"
             and summary_hl.get("decision_player") == "USSR"
-            and summary_hl.get("decision_type") in ("POINT_NODE", "CHOOSE_BRANCH")
+            and summary_hl.get("decision_type")
+            in ("POINT_NODE", "CHOOSE_BRANCH", "SELECT_OP_MODE", "SELECT_PLAY_MODE", "CHOOSE_DEFCON")
         ):
             return True
 
@@ -6153,10 +6154,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 waits += 1
                 time.sleep(0.55)
                 continue
-            # HARD DEFCON-1 SUICIDE GUARD: if Steam is on 'Select Coup Country' and live top-bar DEFCON is already 2
-            # while shadow still thinks DEFCON >= 3, NEVER click a battleground country! Sync DEFCON=2 and re-query!
+            # HARD DEFCON-1 SUICIDE GUARD: if Steam is on 'Select Coup Country' and DEFCON is <= 2
+            # (live Steam OR shadow), NEVER click a battleground country (100% deterministic instant loss)!
             if "selectcoup" in top_flat and COUNTRIES_BY_ID.get(int(prop["target_country_id"]), {}).get("battleground"):
                 live_d_bg = detect_defcon_from_top_bar(frame)
+                eff_d_bg = int(live_d_bg) if live_d_bg is not None else int(shadow.get("defcon", 5))
                 if live_d_bg is not None and int(live_d_bg) <= 2 and int(shadow.get("defcon", 5)) > 2:
                     print(
                         f"[vs_ai] Pre-Coup-Target DEFCON-1 guard blocked battleground #{prop['target_country_id']} "
@@ -6166,6 +6168,82 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     _req(f"{engine_url}/sync_scalars", {"defcon": int(live_d_bg)})
                     waits = 0
                     continue
+                if eff_d_bg <= 2:
+                    # Match-20 T4 AR1 regression: shadow already has DEFCON=2 (e.g. entered Coup Attempt under
+                    # stale DEFCON=3 before Top-HUD synced 3->2). Back out via Playdek's left-edge Undo arrow so
+                    # AlphaStruggle chooses Place Influence / Realign / Event at real DEFCON=2; if Undo does not
+                    # exit Select Coup (mandatory coup event), redirect to model's top legal non-BG target!
+                    if rcid == 0:
+                        print(
+                            f"[vs_ai] Pre-Coup-Target DEFCON-1 guard blocked suicide battleground #{prop['target_country_id']} "
+                            f"at DEFCON={eff_d_bg} -> clicking Undo arrow (0.032, 0.420) & re-importing live state!",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.032, "ny": 0.420, "label": "Undo DEFCON-2 Battleground Coup"})
+                        time.sleep(0.75)
+                        f_undo = _capture_raw(hud_url)
+                        top_undo = (
+                            re.sub(
+                                r"[^a-z]",
+                                "",
+                                " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_undo, [0.22, 0.06, 0.78, 0.14])),
+                            )
+                            if f_undo is not None
+                            else ""
+                        )
+                        if "selectcoup" not in top_undo:
+                            try:
+                                import_live_steam_state(hud_url, engine_url)
+                            except Exception as exc:
+                                print(f"[vs_ai] Post-Undo live re-import failed ({exc})", flush=True)
+                            waits = 0
+                            continue
+                    legal_c_bg = _req(f"{engine_url}/legal_actions")["actions"]
+                    safe_top = next(
+                        (
+                            a
+                            for a in (prop.get("top_actions") or [])
+                            if a.get("ui_intent") == "country"
+                            and a.get("target_country_id") is not None
+                            and not COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground")
+                        ),
+                        None,
+                    )
+                    safe_act = (
+                        next((a for a in legal_c_bg if a.get("flat_action_id") == safe_top.get("flat_action_id")), None)
+                        if safe_top is not None
+                        else next(
+                            (
+                                a
+                                for a in legal_c_bg
+                                if a.get("ui_intent") == "country"
+                                and a.get("target_country_id") is not None
+                                and not COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground")
+                            ),
+                            None,
+                        )
+                    )
+                    if safe_act is not None:
+                        print(
+                            f"[vs_ai] Pre-Coup-Target DEFCON-1 guard redirected suicide BG #{prop['target_country_id']} "
+                            f"-> model legal non-BG #{safe_act['target_country_id']} ({safe_act['action_name']})",
+                            flush=True,
+                        )
+                        prop = {
+                            **prop,
+                            "flat_action_id": safe_act["flat_action_id"],
+                            "action_name": safe_act["action_name"],
+                            "target_country_id": safe_act["target_country_id"],
+                        }
+                    else:
+                        print(
+                            f"[vs_ai] Pre-Coup-Target DEFCON-1 guard: zero safe non-BG targets at DEFCON={eff_d_bg} -> Undo (0.032, 0.420)",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.032, "ny": 0.420, "label": "Undo Zero-Safe DEFCON-2 Coup"})
+                        time.sleep(0.75)
+                        waits = 0
+                        continue
             # If Steam ALREADY moved past Headline (AR >= 1) while shadow is catching up on a pre-resolved Headline event
             # (e.g. Marshall Plan* resolved via _resolve_unexpected_map_prompt), commit in shadow only without clicking Steam!
             if prop.get("phase") == "HEADLINE" and ((hud.get("ar") or 0) >= 1 or "playyouraction" in top_flat):
@@ -6823,6 +6901,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             # and verify USSR's Cuban Missile Crisis (CMC_ACTIVE_USSR) is NOT active!
             if sem in ("play_mode_ops_coup", "op_mode_coup"):
                 live_d_guard = detect_defcon_from_top_bar(frame)
+                if live_d_guard is None and hud.get("defcon") is not None:
+                    live_d_guard = int(hud["defcon"])
                 if live_d_guard is not None and 2 <= int(live_d_guard) <= 5 and int(live_d_guard) != int(shadow.get("defcon", 5)):
                     print(
                         f"[vs_ai] Pre-Coup DEFCON guard caught drift (shadow={shadow.get('defcon')} vs Steam={live_d_guard}) -> syncing DEFCON & re-querying model!",

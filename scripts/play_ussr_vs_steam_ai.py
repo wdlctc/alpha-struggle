@@ -3803,9 +3803,12 @@ def run_ussr_vs_steam_ai(
                     time.sleep(0.85)
                     continue
 
-            # DEFCON-1 suicide guard
+            # HARD DEFCON-1 SUICIDE GUARD (mirrors US Match-20 T4 AR1 fix): never click a battleground
+            # coup target at DEFCON <= 2 (sync first; if already DEFCON <= 2, Undo + live re-import or
+            # redirect to model's top legal non-battleground target!).
             if "selectcoup" in top_flat and COUNTRIES_BY_ID.get(int(prop["target_country_id"]), {}).get("battleground"):
                 live_d = detect_defcon_from_top_bar(frame)
+                eff_d = int(live_d) if live_d is not None else int(shadow.get("defcon", 5))
                 if live_d is not None and int(live_d) <= 2 and int(shadow.get("defcon", 5)) > 2:
                     print(
                         f"[vs_ai_ussr] Pre-Coup DEFCON-1 guard blocked battleground #{prop['target_country_id']} -> syncing DEFCON={live_d}",
@@ -3813,6 +3816,75 @@ def run_ussr_vs_steam_ai(
                     )
                     _req(f"{engine_url}/sync_scalars", {"defcon": int(live_d)})
                     continue
+                if eff_d <= 2:
+                    if int(shadow.get("resolving_card_id") or 0) == 0:
+                        print(
+                            f"[vs_ai_ussr] Pre-Coup DEFCON-1 guard blocked suicide BG #{prop['target_country_id']} at DEFCON={eff_d} -> Undo (0.032, 0.420) & re-import!",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.032, "ny": 0.420, "label": "Undo DEFCON-2 Battleground Coup"})
+                        time.sleep(0.75)
+                        f_undo = _capture_raw(hud_url)
+                        top_undo = (
+                            re.sub(
+                                r"[^a-z]",
+                                "",
+                                " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_undo, [0.22, 0.06, 0.78, 0.14])),
+                            )
+                            if f_undo is not None
+                            else ""
+                        )
+                        if "selectcoup" not in top_undo:
+                            import_live_steam_state(
+                                hud_url,
+                                engine_url,
+                                allow_turn_regression=False,
+                                full_scan=False,
+                                my_side="USSR",
+                            )
+                            waits = 0
+                            continue
+                    legal_c_bg = _req(f"{engine_url}/legal_actions")["actions"]
+                    safe_top = next(
+                        (
+                            a
+                            for a in (prop.get("top_actions") or [])
+                            if a.get("ui_intent") == "country"
+                            and a.get("target_country_id") is not None
+                            and not COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground")
+                        ),
+                        None,
+                    )
+                    safe_act = (
+                        next((a for a in legal_c_bg if a.get("flat_action_id") == safe_top.get("flat_action_id")), None)
+                        if safe_top is not None
+                        else next(
+                            (
+                                a
+                                for a in legal_c_bg
+                                if a.get("ui_intent") == "country"
+                                and a.get("target_country_id") is not None
+                                and not COUNTRIES_BY_ID.get(int(a["target_country_id"]), {}).get("battleground")
+                            ),
+                            None,
+                        )
+                    )
+                    if safe_act is not None:
+                        print(
+                            f"[vs_ai_ussr] Pre-Coup DEFCON-1 guard redirected suicide BG #{prop['target_country_id']} -> model legal non-BG #{safe_act['target_country_id']}",
+                            flush=True,
+                        )
+                        prop = {
+                            **prop,
+                            "flat_action_id": safe_act["flat_action_id"],
+                            "action_name": safe_act["action_name"],
+                            "target_country_id": safe_act["target_country_id"],
+                        }
+                    else:
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.032, "ny": 0.420, "label": "Undo Zero-Safe DEFCON-2 Coup"})
+                        time.sleep(0.75)
+                        waits = 0
+                        continue
 
             # Cambridge Five (#104) region guard: works for BOTH US-triggered AND USSR-Headlined/played #104!
             # Populate `cambridge5_allowed_cids` from Playdek's live glowing countries (or Game Log revealed

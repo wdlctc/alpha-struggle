@@ -8196,6 +8196,103 @@ def test_match18_ussr_headline_confirm_and_retry_guards():
     assert "if gamelog_miss_waits >= 60:" in us_src
 
 
+def test_match20_abm_treaty_headline_coup_falls_through_and_defcon1_guard(monkeypatch):
+    """Match-20 T4 Headline & T4 AR1 DEFCON-1 suicide regression:
+    1. When USSR Headlines #57 ABM Treaty (which grants SELECT_OP_MODE) and US observes the
+       resulting coup_result modal (card=#57, country=#59 Angola, die=2), _sync_ussr_from_gamelog_lines
+       MUST fall through Case A -> Case B and commit Mode=coup, PointNode #59, and Roll COUP: 2
+       (dropping DEFCON 4 -> 3 instead of leaving shadow at DEFCON 4!).
+    2. Both US and USSR Pre-Coup-Target DEFCON-1 guards must block battleground coups whenever
+       DEFCON <= 2 (not only when shadow.defcon > 2) and Undo via (0.032, 0.420).
+    """
+    from pathlib import Path
+    from scripts import play_vs_steam_ai as pvs
+
+    state = {
+        "phase": "HEADLINE",
+        "turn": 4,
+        "ar": 0,
+        "decision_player": "USSR",
+        "decision_type": "SELECT_CARD",
+        "resolving_card_id": 0,
+        "defcon": 3,
+        "vp": 5,
+        "us_hand": [{"id": 63}],
+        "ussr_hand": [{"id": 57}],
+        "waiting_for_die": None,
+        "is_terminal": False,
+        "history": [{"side": "US", "action_name": "SelectCard #63 (Colonial Rear Guards)"}],
+    }
+    committed: list[str] = []
+
+    def fake_req(url: str, payload=None, **_kwargs):
+        if url.endswith("/summary"):
+            return dict(state)
+        if url.endswith("/ensure_card_in_hand"):
+            return {"ok": True}
+        if url.endswith("/legal_actions"):
+            dt = state["decision_type"]
+            if dt == "SELECT_CARD":
+                return {"actions": [{"flat_action_id": 100, "ui_intent": "select_card", "target_card_id": 57, "action_name": "SelectCard #57 (ABM Treaty)"}]}
+            if dt == "SELECT_OP_MODE":
+                return {
+                    "actions": [
+                        {"flat_action_id": 201, "ui_intent": "op_mode", "semantic_button": "op_mode_influence", "action_name": "OpMode: INFLUENCE"},
+                        {"flat_action_id": 202, "ui_intent": "op_mode", "semantic_button": "op_mode_coup", "action_name": "OpMode: COUP"},
+                    ]
+                }
+            if dt == "POINT_NODE":
+                return {"actions": [{"flat_action_id": 359, "ui_intent": "country", "target_country_id": 59, "action_name": "PointNode #59 (Angola)"}]}
+            return {"actions": []}
+        if url.endswith("/commit_action"):
+            fid = int(payload["flat_action_id"])
+            if fid == 100:
+                committed.append("SelectCard #57")
+                state["defcon"] = 4
+                state["decision_type"] = "SELECT_OP_MODE"
+                state["resolving_card_id"] = 57
+                return {"record": {"action_name": "SelectCard #57 (ABM Treaty)", "vp": 5, "defcon": 4}}
+            if fid == 202:
+                committed.append("OpMode: COUP")
+                state["decision_type"] = "POINT_NODE"
+                return {"record": {"action_name": "OpMode: COUP", "vp": 5, "defcon": 4}}
+            if fid == 359:
+                committed.append("PointNode #59 (Angola)")
+                state["decision_type"] = "WAIT_DIE"
+                state["waiting_for_die"] = {"actor": "USSR", "roll_type": "COUP", "needs_two_dice": False}
+                return {"record": {"action_name": "PointNode #59 (Angola)", "vp": 5, "defcon": 4}}
+        if url.endswith("/commit_die_roll"):
+            committed.append(f"Roll COUP: {payload['roller_die']}")
+            state["defcon"] = 3
+            state["waiting_for_die"] = None
+            state["decision_player"] = "US"
+            state["decision_type"] = "POINT_NODE"
+            state["resolving_card_id"] = 63
+            return {"record": {"action_name": f"Roll COUP: {payload['roller_die']}", "vp": 5, "defcon": 3}}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    ok = pvs._sync_ussr_from_gamelog_lines(
+        "http://fake",
+        ["Result Summary", "ABM Treaty", "Angola"],
+        dict(state),
+        modal_card_id=57,
+        modal_mode="coup",
+        modal_country_id=59,
+        modal_die=2,
+        live_defcon=3,
+    )
+    assert ok is True
+    assert committed == ["SelectCard #57", "OpMode: COUP", "PointNode #59 (Angola)", "Roll COUP: 2"]
+    assert state["defcon"] == 3
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    ussr_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "Undo DEFCON-2 Battleground Coup" in us_src
+    assert "Undo DEFCON-2 Battleground Coup" in ussr_src
+
+
+
 def test_perceptor_roi_cache_tolerates_jpeg_jitter_and_misses_on_digit_change():
     """ScreenPerceptor.ocr_roi & ocr_crop_cached must hit cache across minor JPEG/DirectX jitter
     (saving ~0.4-1.5s per loop on Windows DirectML) while immediately missing on real text changes."""
