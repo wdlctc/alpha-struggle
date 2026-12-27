@@ -1042,6 +1042,12 @@ def _sync_us_from_gamelog_lines(
                 lambda a, target=int(cid): a.get("ui_intent") == "select_card" and a.get("target_card_id") == target,
                 f"US SelectCard #{cid}",
             )
+            # Explicit recovery fallback only when Steam already moved past US's turn: NEVER prefer Scoring
+            # cards OR hand-mutating / trap / game-ending cards (#5 Five Year Plan randomly discards a USSR
+            # card from shadow — in Match 22 T4 Headline that evicted USSR's real #81 South America Scoring!).
+            _UNSAFE_US_FALLBACK_CARDS = frozenset(SCORING_CARD_IDS) | frozenset(
+                {5, 10, 26, 42, 44, 45, 49, 50, 62, 67, 87, 94, 98, 100}
+            )
             if committed is None:
                 if not allow_card_fallback:
                     print(
@@ -1049,11 +1055,19 @@ def _sync_us_from_gamelog_lines(
                         flush=True,
                     )
                     return False
-                _commit_legal(
-                    engine_url,
-                    lambda a: a.get("ui_intent") == "select_card" and a.get("target_card_id") not in SCORING_CARD_IDS,
-                    "US SelectCard NonScoring Fallback",
-                ) or _commit_legal(engine_url, lambda a: a.get("ui_intent") == "select_card", "US SelectCard Fallback")
+                (
+                    _commit_legal(
+                        engine_url,
+                        lambda a: a.get("ui_intent") == "select_card" and a.get("target_card_id") not in _UNSAFE_US_FALLBACK_CARDS,
+                        "US SelectCard Safe Fallback",
+                    )
+                    or _commit_legal(
+                        engine_url,
+                        lambda a: a.get("ui_intent") == "select_card" and a.get("target_card_id") not in SCORING_CARD_IDS,
+                        "US SelectCard NonScoring Fallback",
+                    )
+                    or _commit_legal(engine_url, lambda a: a.get("ui_intent") == "select_card", "US SelectCard Fallback")
+                )
         else:
             if not allow_card_fallback:
                 print(
@@ -1061,12 +1075,24 @@ def _sync_us_from_gamelog_lines(
                     flush=True,
                 )
                 return False
-            # Explicit recovery fallback only when Steam already moved past US's turn: NEVER prefer a Scoring card!
-            _commit_legal(
-                engine_url,
-                lambda a: a.get("ui_intent") == "select_card" and a.get("target_card_id") not in SCORING_CARD_IDS,
-                "US SelectCard NonScoring Fallback",
-            ) or _commit_legal(engine_url, lambda a: a.get("ui_intent") == "select_card", "US SelectCard Fallback")
+            _UNSAFE_US_FALLBACK_CARDS = frozenset(SCORING_CARD_IDS) | frozenset(
+                {5, 10, 26, 42, 44, 45, 49, 50, 62, 67, 87, 94, 98, 100}
+            )
+            # Explicit recovery fallback only when Steam already moved past US's turn: NEVER prefer Scoring
+            # or hand-destroying cards (#5 Five Year Plan)!
+            (
+                _commit_legal(
+                    engine_url,
+                    lambda a: a.get("ui_intent") == "select_card" and a.get("target_card_id") not in _UNSAFE_US_FALLBACK_CARDS,
+                    "US SelectCard Safe Fallback",
+                )
+                or _commit_legal(
+                    engine_url,
+                    lambda a: a.get("ui_intent") == "select_card" and a.get("target_card_id") not in SCORING_CARD_IDS,
+                    "US SelectCard NonScoring Fallback",
+                )
+                or _commit_legal(engine_url, lambda a: a.get("ui_intent") == "select_card", "US SelectCard Fallback")
+            )
 
     # 3. Determine Play Mode / Op Mode (handle Event-grants-Ops cards like #32 UN Intervention, #49 Missile Envy,
     #    #47 Junta, #57 ABM Treaty, #26 CIA Created, #67 Grain Sales, #107 Che BEFORE bare Ops!)
@@ -3289,6 +3315,23 @@ def run_ussr_vs_steam_ai(
             clean_cards = _dedup_cards(raw_cards)
             if is_opp_hand_pick:
                 clean_cards = _filter_revealed_opp_hand_cards(frame, clean_cards)
+            elif rcid == 0 and shadow.get("phase") == "ACTION_ROUND" and clean_cards:
+                # Match 22 T4 regression: if ANY real Scoring card is physically present in USSR's Steam tray
+                # but missing from shadow['ussr_hand'] (e.g. after a phantom discard), IMMEDIATELY re-sync
+                # USSR's live hand into shadow & re-query policy so USSR NEVER holds a Scoring card at EOT!
+                live_non_china = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
+                live_scoring = {c for c in live_non_china if c in SCORING_CARD_IDS}
+                shadow_ussr_ids = {int(c["id"]) for c in (shadow.get("ussr_hand") or [])}
+                missing_scoring = live_scoring - shadow_ussr_ids
+                if missing_scoring and waits < 3:
+                    print(
+                        f"[vs_ai_ussr] Live USSR tray holds Scoring card(s) {sorted(missing_scoring)} missing from shadow "
+                        f"-> re-syncing USSR hand ({len(live_non_china)} cards) before T{shadow['turn']} AR{shadow['ar']}!",
+                        flush=True,
+                    )
+                    _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": live_non_china})
+                    waits += 1
+                    continue
             if is_opp_hand_pick and clean_cards:
                 # Sync US's ACTUAL revealed hand cards to shadow (never USSR's hand and never floating #98!)
                 opp_cids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) not in (6, 98)]

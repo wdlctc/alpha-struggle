@@ -8500,6 +8500,43 @@ def test_match21_eot_us_gamelog_uses_retries_3():
     assert "_read_latest_us_gamelog(hud_url, perceptor, frame, eot_b_key[0], eot_b_key[1], retries=3)" in src
 
 
+def test_match22_us_fallback_avoids_five_year_plan_and_ussr_resyncs_missing_scoring(monkeypatch):
+    """Match 22 T4 regression:
+    1. `_sync_us_from_gamelog_lines` fallback MUST avoid #5 Five Year Plan (which randomly discards
+       a real Scoring card from USSR's shadow hand!) when safer non-scoring cards exist.
+    2. USSR SELECT_CARD must check for live Scoring cards missing from shadow['ussr_hand'] and re-sync."""
+    from pathlib import Path
+    from scripts import play_ussr_vs_steam_ai as pussr
+    from scripts import play_vs_steam_ai as pvs
+
+    committed: list[int] = []
+
+    def fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/legal_actions"):
+            return {
+                "actions": [
+                    {"flat_action_id": 5, "ui_intent": "select_card", "target_card_id": 5, "action_name": "SelectCard #5 (Five Year Plan)"},
+                    {"flat_action_id": 23, "ui_intent": "select_card", "target_card_id": 23, "action_name": "SelectCard #23 (Marshall Plan)"},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            committed.append(int(body["flat_action_id"]))
+            return {"record": {"action_name": f"SelectCard #{body['flat_action_id']}", "vp": -10, "defcon": 3}}
+        if url.endswith("/summary"):
+            dp = "USSR" if committed else "US"
+            return {"turn": 4, "ar": 0, "phase": "HEADLINE", "decision_player": dp, "decision_type": "SELECT_CARD", "resolving_card_id": 0}
+        raise AssertionError(url)
+
+    monkeypatch.setattr(pussr, "_req", fake_req)
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    sh = {"turn": 4, "ar": 0, "phase": "HEADLINE", "decision_player": "US", "decision_type": "SELECT_CARD", "resolving_card_id": 0, "ussr_hand": []}
+    pussr._sync_us_from_gamelog_lines("http://eng", ["unreadable"], sh, allow_card_fallback=True)
+    assert committed == [23], f"Expected safe fallback #23 (Marshall Plan), not #5 (Five Year Plan), got {committed}"
+
+    src = (Path(__file__).resolve().parents[1] / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "missing_scoring = live_scoring - shadow_ussr_ids" in src
+
+
 
 
 
