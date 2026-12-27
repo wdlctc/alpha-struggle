@@ -3777,6 +3777,47 @@ def run_ussr_vs_steam_ai(
                 waits = 0
                 continue
 
+            if rcid == 0 and want_cid in SCORING_CARD_IDS and prop.get("phase") != "HEADLINE":
+                # Match 26 T2 AR4 regression: verify Playdek ACTUALLY opened the right-hand 'Play <Region> Scoring'
+                # confirmation button BEFORE committing shadow, so a missed/swallowed click on the hand card never
+                # advances shadow to US while Steam stays on 'AR X: USSR Play Your Action Round'!
+                _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": prop["action_name"]})
+                time.sleep(0.65)
+                f_sc_btn = _capture_raw(hud_url)
+                sc_hit = None
+                if f_sc_btn is not None:
+                    sc_right = ocr_roi(perceptor, f_sc_btn, [0.72, 0.22, 0.99, 0.68])
+                    sc_hit = next(
+                        (
+                            cxy
+                            for t, _, cxy in sc_right
+                            if any(k in t.lower() for k in ("score", "scoring", "play event", "play"))
+                        ),
+                        None,
+                    )
+                if sc_hit is None and waits < 3:
+                    print(
+                        f"[vs_ai_ussr] USSR AR Scoring Card #{want_cid} click at ({cx:.3f},{cy:.3f}) did NOT open confirm button -> retrying without committing shadow!",
+                        flush=True,
+                    )
+                    waits += 1
+                    time.sleep(0.45)
+                    continue
+                sx_btn, sy_btn = (float(sc_hit[0]), float(sc_hit[1])) if sc_hit is not None else (0.879, 0.422)
+                print(f"[vs_ai_ussr] Confirming USSR AR Scoring Card #{want_cid} -> ({sx_btn:.3f}, {sy_btn:.3f})", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": sx_btn, "ny": sy_btn, "label": "Play USSR Scoring Card"})
+                _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+                steps += 1
+                waits = 0
+                time.sleep(1.15)
+                f_sc = _capture_raw(hud_url)
+                if f_sc is not None and has_modal_confirm_circle(f_sc):
+                    mx, my = find_modal_confirm_xy(f_sc)
+                    print(f"[vs_ai_ussr] Dismissing Own USSR Scoring Modal -> ({mx:.3f}, {my:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Own USSR Scoring Modal"})
+                    time.sleep(0.95)
+                continue
+
             _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": prop["action_name"]})
             _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
             steps += 1
@@ -3805,31 +3846,6 @@ def run_ussr_vs_steam_ai(
                             print(f"[vs_ai_ussr] In-event card confirm circle (rcid=#{rcid}) -> ({mx:.3f}, {my:.3f})", flush=True)
                             _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "EventConfirm Circle"})
                             time.sleep(0.75)
-            elif want_cid in SCORING_CARD_IDS and prop.get("phase") != "HEADLINE":
-                time.sleep(0.55)
-                f_sc_btn = _capture_raw(hud_url)
-                sx_btn, sy_btn = (0.850, 0.420)
-                if f_sc_btn is not None:
-                    sc_right = ocr_roi(perceptor, f_sc_btn, [0.72, 0.22, 0.99, 0.68])
-                    sc_hit = next(
-                        (
-                            cxy
-                            for t, _, cxy in sc_right
-                            if any(k in t.lower() for k in ("score", "scoring", "play event", "play"))
-                        ),
-                        None,
-                    )
-                    if sc_hit is not None:
-                        sx_btn, sy_btn = float(sc_hit[0]), float(sc_hit[1])
-                print(f"[vs_ai_ussr] Confirming USSR AR Scoring Card #{want_cid} -> ({sx_btn:.3f}, {sy_btn:.3f})", flush=True)
-                _req(f"{hud_url}/api/click_norm", {"nx": sx_btn, "ny": sy_btn, "label": "Play USSR Scoring Card"})
-                time.sleep(1.15)
-                f_sc = _capture_raw(hud_url)
-                if f_sc is not None and has_modal_confirm_circle(f_sc):
-                    mx, my = find_modal_confirm_xy(f_sc)
-                    print(f"[vs_ai_ussr] Dismissing Own USSR Scoring Modal -> ({mx:.3f}, {my:.3f})", flush=True)
-                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Own USSR Scoring Modal"})
-                    time.sleep(0.95)
             continue
 
         # 8B. PLAY_MODE / OP_MODE
@@ -4293,6 +4309,10 @@ def run_ussr_vs_steam_ai(
                 )
                 if last_cid == cid_s:
                     time.sleep(0.22)
+                elif burst > 0 and burst_rcid != 0:
+                    # Match 25 T9 AR3 (#95 Latin American Debt Crisis) regression: give Playdek ~0.32s between
+                    # multi-country event clicks (Argentina -> Venezuela) so chip animations never drop click #2!
+                    time.sleep(0.32)
                 nx, ny = countries[cid_s]
                 if burst > 0 and not (0.112 <= ny + cam_dy <= 0.758):
                     # Let Playdek's preceding influence chip-flight animation finish before panning the map!

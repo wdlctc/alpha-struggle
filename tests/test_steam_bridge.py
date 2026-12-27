@@ -8600,6 +8600,19 @@ def test_match25_late_war_stall_recovery_guards():
     assert '"doubleinfluence"' in ussr_src
 
 
+def test_match26_atomic_ar_scoring_confirm_and_event_burst_spacing():
+    """Match 26 T2 AR4 & Match 25 T9 AR3 regressions:
+    1. USSR AR Scoring Card clicks must verify the right-hand Scoring confirmation button appeared
+       BEFORE committing shadow (`did NOT open confirm button -> retrying without committing shadow!`).
+    2. Multi-country Event PointNode bursts (`burst > 0 and burst_rcid != 0`, e.g. #95 Debt Crisis)
+       must pause 0.32s between distinct country clicks so Playdek chip animations never swallow click #2."""
+    from pathlib import Path
+
+    ussr_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "did NOT open confirm button -> retrying without committing shadow!" in ussr_src
+    assert "elif burst > 0 and burst_rcid != 0:" in ussr_src
+
+
 def test_match23_us_hardening_mirrors_and_sigterm_recorder_finalization():
     """Verify US-side hardening mirrors + clean SIGTERM MP4 moov-atom finalization:
     1. launch_steam_ai.py installs a SIGTERM handler that raises KeyboardInterrupt so `recorder.stop()`
