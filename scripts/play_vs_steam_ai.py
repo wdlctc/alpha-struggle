@@ -7250,6 +7250,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     time.sleep(0.55)
                     continue
                 if waits >= 10:
+                    # Match-25 T9 AR3 regression: if opponent forfeited/timed out while US was waiting on
+                    # `SELECT_OP_MODE`, Playdek shows `GAME RESULTS:` (leaving `waits=576 >= 10`). Check
+                    # screen state BEFORE aborting so multi-round `--games N` exits cleanly with code 0!
+                    full_lines_pm = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])]
+                    scr_pm = classify_playdek_screen(full_lines_pm)
+                    if scr_pm in ("game_over", "offline_game_list", "online_menu"):
+                        print(
+                            f"[vs_ai] === STEAM GAME OVER DETECTED === T{shadow['turn']} AR{shadow['ar']} | "
+                            f"VP={hud.get('vp', shadow['vp'])} | DEFCON={hud.get('defcon', shadow['defcon'])} | screen={scr_pm} | lines={full_lines_pm[:10]}",
+                            flush=True,
+                        )
+                        game_completed = True
+                        break
                     print(f"[vs_ai] US Button '{sem}' not visible (saw {[t for t, _, _ in right_items]}). Pausing.", flush=True)
                     break
                 time.sleep(0.5)
@@ -7283,6 +7296,16 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     continue
                 waits += 1
                 if waits >= 8:
+                    full_lines_ec = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])]
+                    scr_ec = classify_playdek_screen(full_lines_ec)
+                    if scr_ec in ("game_over", "offline_game_list", "online_menu"):
+                        print(
+                            f"[vs_ai] === STEAM GAME OVER DETECTED === T{shadow['turn']} AR{shadow['ar']} | "
+                            f"VP={hud.get('vp', shadow['vp'])} | DEFCON={hud.get('defcon', shadow['defcon'])} | screen={scr_ec} | lines={full_lines_ec[:10]}",
+                            flush=True,
+                        )
+                        game_completed = True
+                        break
                     print(f"[vs_ai] Event choice '{sem}' not found (saw {[t for t, _, _ in choice_items[:12]]}). Pausing.", flush=True)
                     break
                 time.sleep(0.55)

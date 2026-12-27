@@ -8667,6 +8667,9 @@ def test_match25_summit_actor_none_two_dice_opp_die_guard():
     us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
     assert '{"roller_die": 1, "opp_die": 1 if w_die.get("needs_two_dice") else 0}' in us_src
     assert "int(a[\"target_card_id\"]) in (20, 45, 49, 103)" in us_src
+    # Match-25 T9 AR3 regression: check game_over before PlayMode/EventChoice abort breaks!
+    assert "scr_pm = classify_playdek_screen(full_lines_pm)" in us_src
+    assert "scr_ec = classify_playdek_screen(full_lines_ec)" in us_src
 
 
 
