@@ -8656,6 +8656,20 @@ def test_match24_nuclear_test_ban_vs_nuclear_subs_and_phantom_effect_clearing(mo
     assert synced_payloads[0]["clear_missing"] is True
 
 
+def test_match25_summit_actor_none_two_dice_opp_die_guard():
+    """Match-25 T6 Headline HTTP 500 regression:
+    When `waiting_for_die` has `actor == 'NONE'` AND `needs_two_dice == True` (e.g. `#45 Summit`),
+    `play_vs_steam_ai.py` must pass `opp_die = 1` (never `0` which throws HTTP 500 in ts_engine),
+    and `ModelAlign HEADLINE` must sort `#45 Summit` / `#20 Olympic Games` / `#49 Missile Envy` /
+    `#103 Defectors` behind harmless low-Ops cards."""
+    from pathlib import Path
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert '{"roller_die": 1, "opp_die": 1 if w_die.get("needs_two_dice") else 0}' in us_src
+    assert "int(a[\"target_card_id\"]) in (20, 45, 49, 103)" in us_src
+
+
+
 
 
 

@@ -2754,7 +2754,7 @@ def _align_shadow_to_us_event(
                 if hl_opts:
                     hl_opts.sort(
                         key=lambda a: (
-                            1 if int(a["target_card_id"]) in SCORING_CARD_IDS else 0,
+                            2 if int(a["target_card_id"]) in SCORING_CARD_IDS else (1 if int(a["target_card_id"]) in (20, 45, 49, 103) else 0),
                             int(CARDS_BY_ID.get(int(a["target_card_id"]), {}).get("ops", 4)),
                             int(a["target_card_id"]),
                         )
@@ -4813,7 +4813,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         # 3. Check if it is USSR's (Steam AI's) turn OR a USSR/TURN_CLEANUP die roll in our shadow engine!
         w_die = shadow.get("waiting_for_die")
         if w_die and (w_die.get("roll_type") == "TURN_CLEANUP" or w_die.get("actor") == "NONE"):
-            rec = _req(f"{engine_url}/commit_die_roll", {"roller_die": 1, "opp_die": 0})["record"]
+            # Match-25 T6 Headline regression: `#45 Summit` has `actor == "NONE"` AND `needs_two_dice == True`!
+            # Passing `opp_die=0` threw HTTP 500 in ts_engine; always pass `opp_die=1` when `needs_two_dice`!
+            rec = _req(
+                f"{engine_url}/commit_die_roll",
+                {"roller_die": 1, "opp_die": 1 if w_die.get("needs_two_dice") else 0},
+            )["record"]
             print(f"[vs_ai] Auto-advanced end-of-turn cleanup -> Turn {rec['turn']} (VP={rec['vp']}, DEFCON={rec['defcon']})", flush=True)
             waits = 0
             time.sleep(0.5)
