@@ -8585,6 +8585,28 @@ def test_marathon_hardening_fragmented_mp4_trap_escape_and_eot_gamelog():
     assert "not bear_trap_overlay_open" in ussr_src
 
 
+def test_match23_us_hardening_mirrors_and_sigterm_recorder_finalization():
+    """Verify US-side hardening mirrors + clean SIGTERM MP4 moov-atom finalization:
+    1. launch_steam_ai.py installs a SIGTERM handler that raises KeyboardInterrupt so `recorder.stop()`
+       always runs (preventing `moov atom not found` on paused recordings), and separates per-game logs
+       when `--games > 1`.
+    2. play_vs_steam_ai.py mirrors d717bdd missed US Coup/War/Realign target click retry, mirrors afff63d
+       missing US scoring card tray resync, and self-heals missing PlayMode buttons via live re-import.
+    """
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    launch_src = (root / "scripts" / "launch_steam_ai.py").read_text(encoding="utf-8")
+    assert "signal.signal(signal.SIGTERM, _on_sigterm)" in launch_src
+    assert 'f"{log_path.stem}_g{game_idx}{log_path.suffix}"' in launch_src
+
+    us_src = (root / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "Missed US {rtype} target click" in us_src
+    assert "missing_scoring_us = live_scoring_us - shadow_us_ids" in us_src
+    assert "self-healing via import_live_steam_state!" in us_src
+    assert "_wait_limit = 240 if _is_opp_wait else 24" in us_src
+
+
 
 
 

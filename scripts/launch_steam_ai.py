@@ -532,6 +532,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[launch] Auto-saving game log to {log_path}", flush=True)
     spawned: list[subprocess.Popen] = []
 
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt("SIGTERM")
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except Exception:
+        prev_sigterm = None
+
     try:
         spawned, engine_url, hud_url = _ensure_daemons(
             py_exe=py_exe,
@@ -611,13 +620,18 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     raise
                 _ensure_recorder_started()
+                cur_log_path = (
+                    log_path.with_name(f"{log_path.stem}_g{game_idx}{log_path.suffix}")
+                    if (log_path is not None and target_games > 1)
+                    else log_path
+                )
                 rc = _run_driver(
                     py_exe,
                     hud_url,
                     engine_url,
                     args.max_steps,
                     args.profile,
-                    log_path,
+                    cur_log_path,
                     side=args.side.upper(),
                 )
             finally:
@@ -641,9 +655,14 @@ def main(argv: list[str] | None = None) -> int:
             return rc
         return 0
     except KeyboardInterrupt:
-        print("\n[launch] Interrupted by user (Ctrl+C). Stopping cleanly.", flush=True)
+        print("\n[launch] Interrupted (SIGINT/SIGTERM). Finalizing video & stopping cleanly.", flush=True)
         return 130
     finally:
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except Exception:
+                pass
         if spawned and not args.keep_daemons:
             print(f"[launch] Stopping {len(spawned)} spawned background service(s)...", flush=True)
             for proc in reversed(spawned):

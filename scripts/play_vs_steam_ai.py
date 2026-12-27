@@ -5785,8 +5785,49 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 time.sleep(0.85)
                 continue
 
+            # Match 23 mirror (d717bdd): if US clicked a Coup/Realignment/War target and missed its hitbox
+            # so Steam is STILL on 'Select Coup/War/Realign Country' with no Die Preview modal open, retry
+            # clicking the last US PointNode at its exact unshifted calibrated coords BEFORE committing a
+            # fallback die!
+            _still_target_prompt = rtype in ("COUP", "REALIGNMENT", "WAR_EVENT") and any(
+                k in top_flat for k in ("selectcoup", "selectrealign", "attemptrealignment", "selectwar")
+            )
+            if _still_target_prompt and waits in (2, 5):
+                retry_die_cid: int | None = None
+                for rec_d in reversed((shadow.get("history") or [])[-6:]):
+                    if rec_d.get("side") == "US":
+                        m_pn_d = re.search(r"PointNode #(\d+)", str(rec_d.get("action_name", "")))
+                        if m_pn_d:
+                            retry_die_cid = int(m_pn_d.group(1))
+                            break
+                live_dc_d = detect_defcon_from_top_bar(frame) or int(shadow.get("defcon", 5))
+                _has_nuke_subs_d = "NUCLEAR_SUBS_ACTIVE" in {str(e).upper() for e in (shadow.get("active_effects") or [])}
+                if (
+                    retry_die_cid is not None
+                    and str(retry_die_cid) in countries
+                    and not (
+                        rtype == "COUP"
+                        and live_dc_d <= 2
+                        and not _has_nuke_subs_d
+                        and COUNTRIES_BY_ID.get(retry_die_cid, {}).get("battleground")
+                    )
+                ):
+                    rx_d, ry_d = countries[str(retry_die_cid)]
+                    ry_off = 0.006 if waits >= 5 else 0.0
+                    rx_click = max(0.02, min(0.98, float(rx_d)))
+                    ry_click = max(0.08, min(0.77, float(ry_d) + ry_off))
+                    print(
+                        f"[vs_ai] Missed US {rtype} target click ({top_txt[:40]!r}) -> re-clicking #{retry_die_cid} unshifted ({rx_click:.3f}, {ry_click:.3f})",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": rx_click, "ny": ry_click, "label": f"Retry US {rtype} #{retry_die_cid}"})
+                    waits += 1
+                    time.sleep(0.65)
+                    continue
+
             # If Steam already moved past the die modal without showing it (e.g. fast auto-resolved event)
-            if waits >= 3:
+            _die_fb_limit = 8 if _still_target_prompt else 3
+            if waits >= _die_fb_limit:
                 d1_fb = 3
                 d2_fb = 3 if needs_two else 0
                 if rtype == "TRAP_ESCAPE":
@@ -6537,7 +6578,18 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         or hud.get("active_side") == "USSR"
                         or any(k in top_flat for k in ("waitingfor", "opponent", "todecide", "decide"))
                     )
-                    _wait_limit = 120 if _is_opp_wait else 16
+                    if _is_opp_wait and waits % 20 == 0:
+                        full_lines_cp = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])]
+                        scr_cp = classify_playdek_screen(full_lines_cp)
+                        if scr_cp in ("game_over", "offline_game_list", "online_menu"):
+                            print(
+                                f"[vs_ai] === STEAM GAME OVER DETECTED === T{shadow['turn']} AR{shadow['ar']} | "
+                                f"VP={hud.get('vp', shadow['vp'])} | DEFCON={hud.get('defcon', shadow['defcon'])} | screen={scr_cp}",
+                                flush=True,
+                            )
+                            game_completed = True
+                            break
+                    _wait_limit = 240 if _is_opp_wait else 24
                     if waits >= _wait_limit:
                         print(f"[vs_ai] Timed out waiting for US card prompt (top='{top_txt}'). Stopping.", flush=True)
                         break
@@ -6564,6 +6616,22 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             raw_cards = [c.to_dict() for c in perceptor.detect_hand_cards(frame, card_scan_roi)]
             clean_cards = _dedup_cards(raw_cards)
             visible_ids = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
+            # Match-22 mirror (afff63d): if ANY real Scoring card is physically present in US's Steam tray
+            # during ACTION_ROUND but missing from shadow['us_hand'] (e.g. after a phantom discard), IMMEDIATELY
+            # re-sync US's live hand into shadow & re-query policy so US NEVER holds a Scoring card at EOT!
+            if rcid == 0 and shadow.get("phase") == "ACTION_ROUND" and visible_ids:
+                live_scoring_us = {c for c in visible_ids if c in SCORING_CARD_IDS}
+                shadow_us_ids = {int(c["id"]) for c in (shadow.get("us_hand") or [])}
+                missing_scoring_us = live_scoring_us - shadow_us_ids
+                if missing_scoring_us and waits < 3:
+                    print(
+                        f"[vs_ai] Live US tray holds Scoring card(s) {sorted(missing_scoring_us)} missing from shadow "
+                        f"-> re-syncing US hand ({len(visible_ids)} cards) before T{shadow['turn']} AR{shadow['ar']}!",
+                        flush=True,
+                    )
+                    _req(f"{engine_url}/sync_observed_hand", {"side": "US", "card_ids": visible_ids})
+                    waits += 1
+                    continue
             # During Turn-start HEADLINE, wait for the card-dealing animation to finish (>= 6 cards visible)
             # before syncing or picking a Headline card — NEVER overwrite Turn hand with 1 leftover held card!
             if prop.get("phase") == "HEADLINE" and rcid == 0 and int(shadow.get("synced_turns", {}).get("US", 0)) < turn and len(visible_ids) < 6:
@@ -7152,7 +7220,18 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     time.sleep(0.60)
                     continue
                 waits += 1
-                if waits >= 4:
+                if waits == 4 and shadow.get("phase") in ("ACTION_ROUND", "HEADLINE"):
+                    print(
+                        f"[vs_ai] US Button '{sem}' missing for 4 polls (saw {[t for t, _, _ in right_items]}) -> self-healing via import_live_steam_state!",
+                        flush=True,
+                    )
+                    try:
+                        import_live_steam_state(hud_url, engine_url)
+                    except Exception as exc:
+                        print(f"[vs_ai] PlayMode live re-import failed ({exc})", flush=True)
+                    time.sleep(0.55)
+                    continue
+                if waits >= 10:
                     print(f"[vs_ai] US Button '{sem}' not visible (saw {[t for t, _, _ in right_items]}). Pausing.", flush=True)
                     break
                 time.sleep(0.5)
@@ -7185,7 +7264,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     time.sleep(0.60)
                     continue
                 waits += 1
-                if waits >= 4:
+                if waits >= 8:
                     print(f"[vs_ai] Event choice '{sem}' not found (saw {[t for t, _, _ in choice_items[:12]]}). Pausing.", flush=True)
                     break
                 time.sleep(0.55)
