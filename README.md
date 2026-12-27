@@ -59,10 +59,14 @@
 ## Sample Efficiency & Training Progression
 
 <div align="center">
+  <img src="assets/elo_scaling.png" alt="AlphaStruggle vs DeepStruggle Log-Scale Elo Scaling (32x Sample Efficiency)" width="88%" />
+</div>
+
+<div align="center">
   <img src="assets/training_progression.png" alt="AlphaStruggle v3 to v7 Training Progression and Sample Efficiency" width="100%" />
 </div>
 
-- **`v7` started 100% from random initialization** (zero warm-start), surpassed 20B-step **`Ames` (~1,636 Elo)** in just **`~0.83B` decisions (~24× fewer steps)**, and was still climbing at `u=36,000..40,000` (`5.06B` steps) — making the sharper 21-checkpoint tail SWA (`u=36k..40k`, **`1,860.7 Elo`**) decisively stronger than wider windows (`u=20k..40k`, `1,827.0 Elo`).
+- **Log-scale Iso-Elo Sample Efficiency (`32×`):** Starting 100% from scratch, **`AlphaStruggle v7`** reaches DeepStruggle `Ames`'s `1,636 Elo` in **`~0.62B` decisions** (binned eval average; `~0.83B` on EMA-smoothed curve) vs `Ames`'s **`20.0B` decisions**, and climbs to **`1,860.7 Elo`** by `5.06B` steps via 21-checkpoint tail SWA (`u=36k..40k`).
 - Complete per-update `metrics.jsonl`, `resolved_config.yaml`, and `train.log` for `v1`, `v2`, `v3`, `v6`, and `v7` are publicly archived on [Hugging Face](https://huggingface.co/wdlctc/alpha-struggle).
 
 ---
