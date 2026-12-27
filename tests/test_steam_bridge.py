@@ -8443,6 +8443,63 @@ def test_read_latest_us_gamelog_skips_scroll_on_short_popup(monkeypatch):
     assert drags == [], f"Short popup should not drag-scroll, got drags={drags}"
 
 
+def test_match21_inspect_modal_prioritizes_left_card_title_over_right_war_or_coup_target(monkeypatch):
+    """Match 21 T1 AR2 (#26 CIA Created couping North Korea -> false #11 Korean War) &
+    T6 AR2 (#36 Brush War targeting Pakistan -> false #24 Indo-Pakistani War) regression:
+    _inspect_modal must scan the left card panel (cx <= 0.56) first and reject target country
+    names on war_result modals as well as coup_result modals."""
+    from scripts import play_ussr_vs_steam_ai as pussr
+
+    frame = np.zeros((900, 1600, 3), dtype=np.uint8)
+    monkeypatch.setattr(pussr, "count_playdek_die_pips", lambda _f, **kw: 6)
+
+    # 1. T6 AR2: #36 Brush War targeting Pakistan (right panel has 'Pakistan' BEFORE left card 'Brush War')
+    monkeypatch.setattr(
+        pussr,
+        "ocr_roi",
+        lambda _p, _f, _roi: [
+            ("Result Summary", 0.98, (0.72, 0.22)),
+            ("Pakistan", 0.98, (0.72, 0.28)),
+            ("VICTORY", 0.98, (0.72, 0.42)),
+            ("MID WAR", 0.95, (0.36, 0.20)),
+            ("BRUSH WAR", 0.99, (0.36, 0.36)),
+        ],
+    )
+    kind, _lns, cid, country_id, d1, _d2 = pussr._inspect_modal(object(), frame, turn=6, extra_excluded_ids=set())
+    assert kind == "war_result"
+    assert cid == 36
+    assert country_id == 32
+    assert d1 == 6
+
+    # 2. T1 AR2: #26 CIA Created couping North Korea (right panel has 'North Korea' BEFORE left card 'CIA CREATED*')
+    monkeypatch.setattr(
+        pussr,
+        "ocr_roi",
+        lambda _p, _f, _roi: [
+            ("Result Summary", 0.98, (0.72, 0.22)),
+            ("Military Coup", 0.98, (0.72, 0.27)),
+            ("North Korea", 0.98, (0.72, 0.33)),
+            ("SUCCESS", 0.98, (0.72, 0.45)),
+            ("EARLY WAR", 0.95, (0.36, 0.20)),
+            ("CIA CREATED*", 0.99, (0.36, 0.36)),
+        ],
+    )
+    kind2, _lns2, cid2, country_id2, d1_2, _d2_2 = pussr._inspect_modal(object(), frame, turn=1, extra_excluded_ids=set())
+    assert kind2 == "coup_result"
+    assert cid2 == 26
+    assert country_id2 == 43
+    assert d1_2 == 6
+
+
+def test_match21_eot_us_gamelog_uses_retries_3():
+    """Match 21 T1-T4 AR6/AR7 regression: End-of-Turn Banner Continue must call _read_latest_us_gamelog
+    with retries>=3 so the bottom Game Log bar scrolls right to expose US AR6/AR7 before collapsing."""
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[1] / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "_read_latest_us_gamelog(hud_url, perceptor, frame, eot_b_key[0], eot_b_key[1], retries=3)" in src
+
+
 
 
 

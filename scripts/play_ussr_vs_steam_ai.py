@@ -241,11 +241,16 @@ def _inspect_modal(
                         break
 
     def _is_target_country_line(text_ln: str) -> bool:
-        """On coup/realign modals, never fuzzy-match the target country name (e.g. 'North Korea',
-        'Vietnam', 'Panama') into a War/Event card like #11 Korean War or #9 Vietnam Revolts!"""
-        if kind not in ("coup_result", "realign_result"):
+        """On coup/realign/war modals, never fuzzy-match the target country name (e.g. 'North Korea',
+        'Pakistan', 'Vietnam', 'Panama') into a War/Event card like #11 Korean War or #24 Indo-Pakistani War!"""
+        if kind not in ("coup_result", "realign_result", "war_result"):
             return False
-        s_clean = re.sub(r"^(?:target|coup\s+attempt\s+in|coup\s+in|realignment\s+in)\s*[:\s]*", "", text_ln.strip(), flags=re.IGNORECASE)
+        s_clean = re.sub(
+            r"^(?:target|coup\s+attempt\s+in|coup\s+in|realignment\s+in|war\s+in|invades?)\s*[:\s]*",
+            "",
+            text_ln.strip(),
+            flags=re.IGNORECASE,
+        )
         s_clean = re.sub(r"\s+[1-5]$", "", s_clean).strip()
         if not s_clean:
             return False
@@ -253,19 +258,32 @@ def _inspect_modal(
         return cm_chk is not None and (country_id is None or cm_chk == country_id)
 
     excl_modal_cards = excl | ({42, 44} if kind == "trap_result" else set())
-    for idx, ln in enumerate(lines):
-        if cid is None and kind != "scoring_result":
+    # Match 21 T1 AR2 (#26 CIA Created vs 'North Korea' -> #11 Korean War) & T6 AR2 (#36 Brush War vs 'Pakistan'
+    # -> #24 Indo-Pakistani War) regression: Playdek renders the played Card Title on the LEFT half (cx <= 0.56)
+    # and the Result Summary / Target Country on the RIGHT half (cx > 0.56). Scan left-half lines FIRST!
+    left_modal_lines = [t for t, _, cxy in items if float(cxy[0]) <= 0.56]
+    scan_passes = (
+        (left_modal_lines, lines)
+        if kind in ("coup_result", "realign_result", "war_result", "space_result") and left_modal_lines
+        else (lines,)
+    )
+    for cand_lines in scan_passes:
+        if cid is not None or kind == "scoring_result":
+            break
+        for idx, ln in enumerate(cand_lines):
+            if cid is not None:
+                break
             if _is_target_country_line(ln):
                 continue
             c_hit = _match_card_id(ln, excluded_ids=excl_modal_cards, min_score=0.78)
             if c_hit is not None:
                 cid = c_hit
-            elif idx + 1 < len(lines) and not _is_target_country_line(lines[idx + 1]):
-                c_hit2 = _match_card_id(f"{ln} {lines[idx+1]}", excluded_ids=excl_modal_cards, min_score=0.80)
+            elif idx + 1 < len(cand_lines) and not _is_target_country_line(cand_lines[idx + 1]):
+                c_hit2 = _match_card_id(f"{ln} {cand_lines[idx+1]}", excluded_ids=excl_modal_cards, min_score=0.80)
                 if c_hit2 is not None:
                     cid = c_hit2
-                elif idx + 2 < len(lines) and not _is_target_country_line(lines[idx + 2]):
-                    c_hit3 = _match_card_id(" ".join(lines[idx : idx + 3]), excluded_ids=excl_modal_cards, min_score=0.80)
+                elif idx + 2 < len(cand_lines) and not _is_target_country_line(cand_lines[idx + 2]):
+                    c_hit3 = _match_card_id(" ".join(cand_lines[idx : idx + 3]), excluded_ids=excl_modal_cards, min_score=0.80)
                     if c_hit3 is not None:
                         cid = c_hit3
     die1: int | None = None
@@ -1732,7 +1750,9 @@ def run_ussr_vs_steam_ai(
                     )
                     if "endofturn" in top_b_flat:
                         last_eot_gamelog_key = eot_b_key
-                        gl_eot_b = _read_latest_us_gamelog(hud_url, perceptor, frame, eot_b_key[0], eot_b_key[1], retries=1)
+                        # Match 21 T1-T4 AR6/AR7 regression: retries=1 never scrolled the bottom Game Log bar
+                        # right, so Turn T's US AR6/AR7 tab (always off-screen right) was skipped every turn!
+                        gl_eot_b = _read_latest_us_gamelog(hud_url, perceptor, frame, eot_b_key[0], eot_b_key[1], retries=3)
                         if gl_eot_b:
                             _sync_us_from_gamelog_lines(
                                 engine_url, gl_eot_b, shadow, live_defcon=detect_defcon_from_top_bar(frame), allow_card_fallback=False
