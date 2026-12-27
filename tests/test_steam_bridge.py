@@ -8585,6 +8585,21 @@ def test_marathon_hardening_fragmented_mp4_trap_escape_and_eot_gamelog():
     assert "not bear_trap_overlay_open" in ussr_src
 
 
+def test_match25_late_war_stall_recovery_guards():
+    """Match 25 T4 AR2 / T9 Headline / T9 AR3 regressions:
+    1. Missed USSR influence click must switch to a glowing legal country when `retry_cid` is not glowing.
+    2. Headline->AR1 transition guard must recover Headline #98 Aldrich Ames (`Discard a Card from Opponent Hand`).
+    3. US-AR wait guard before USSR SELECT_CARD must recover #95 Latin American Debt Crisis (`doubleinfluence`)
+       and other non-coup US-triggered USSR map prompts via glowing country click."""
+    from pathlib import Path
+
+    ussr_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "if glow_inf and (retry_cid is None or retry_cid not in glow_inf):" in ussr_src
+    assert "Recovering Headline Aldrich Ames (#98) discard" in ussr_src
+    assert "Recovering US-AR USSR map prompt" in ussr_src
+    assert '"doubleinfluence"' in ussr_src
+
+
 def test_match23_us_hardening_mirrors_and_sigterm_recorder_finalization():
     """Verify US-side hardening mirrors + clean SIGTERM MP4 moov-atom finalization:
     1. launch_steam_ai.py installs a SIGTERM handler that raises KeyboardInterrupt so `recorder.stop()`

@@ -2530,8 +2530,9 @@ def run_ussr_vs_steam_ai(
                         continue
 
                 # Self-heal missed USSR influence click: if shadow already moved to US while Steam is STILL on
-                # USSR's own AR asking `Place N More Influence` (e.g. a panned Argentina click missed by a few px),
-                # re-click the last USSR PointNode from history (or click a safe owned country) so Steam reaches Commit!
+                # USSR's own AR asking `Place N More Influence` (e.g. a panned Argentina click missed by a few px,
+                # OR Match 25 T4 AR2 where #81 Chile was US-controlled/2-cost/unadjacent with 1 Op left!),
+                # verify `retry_cid` is actually glowing on Steam; otherwise pick a glowing legal country!
                 if (
                     waits >= 2
                     and shadow.get("phase") == "ACTION_ROUND"
@@ -2546,14 +2547,21 @@ def run_ussr_vs_steam_ai(
                             if m_pn:
                                 retry_cid = int(m_pn.group(1))
                                 break
+                    c_dx, c_dy = detect_camera_offset(frame)
+                    glow_inf = find_glowing_countries(frame, countries, cam_dy=c_dy)
+                    if glow_inf and (retry_cid is None or retry_cid not in glow_inf):
+                        # Prefer a glowing battleground country, else first glowing legal country
+                        retry_cid = next(
+                            (c for c in glow_inf if COUNTRIES_BY_ID.get(c, {}).get("battleground") and str(c) in countries),
+                            next((c for c in glow_inf if str(c) in countries), retry_cid),
+                        )
                     if retry_cid is not None and str(retry_cid) in countries:
                         rx, ry = countries[str(retry_cid)]
-                        c_dx, c_dy = detect_camera_offset(frame)
                         c_dy, p_d = _pan_map_for_country(hud_url, ry, c_dy)
                         rx_adj = max(0.02, min(0.98, rx + c_dx))
                         ry_adj = max(0.08, min(0.77, ry + c_dy))
                         print(
-                            f"[vs_ai_ussr] Missed USSR influence click ({top_txt[:40]!r}) -> re-clicking #{retry_cid} ({rx_adj:.3f}, {ry_adj:.3f})",
+                            f"[vs_ai_ussr] Missed USSR influence click ({top_txt[:40]!r}) -> clicking #{retry_cid} ({COUNTRIES_BY_ID.get(retry_cid, {}).get('name', '?')}) ({rx_adj:.3f}, {ry_adj:.3f})",
                             flush=True,
                         )
                         _req(f"{hud_url}/api/click_norm", {"nx": rx_adj, "ny": ry_adj, "label": f"Retry Missed #{retry_cid}"})
@@ -3186,6 +3194,39 @@ def run_ussr_vs_steam_ai(
                         _restore_map_pan(hud_url, p_dh)
                     time.sleep(0.75)
                     continue
+            # Match-25 T9 Headline regression: if Steam is waiting on USSR to discard from US's revealed hand
+            # (`Discard a Card from Opponent Hand` for Headline #98 Aldrich Ames) while shadow already transitioned
+            # past Headline, click a verified white-face revealed US card and confirm `Discard` directly!
+            if "waitingforopponent" not in top_flat and ("opponenthand" in top_flat or "fromopponent" in top_flat):
+                raw_hl_aa = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.12, 0.48, 0.88, 0.69])]
+                hl_aa_cards = _filter_revealed_opp_hand_cards(frame, _dedup_cards(raw_hl_aa))
+                if hl_aa_cards:
+                    hl_aa_cards.sort(key=lambda c: int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)), reverse=True)
+                    aa_pick = hl_aa_cards[0]
+                    ax, ay = float(aa_pick["click_norm"][0]), float(aa_pick["click_norm"][1])
+                    print(
+                        f"[vs_ai_ussr] Recovering Headline Aldrich Ames (#98) discard -> clicking #{aa_pick['card_id']} ({aa_pick['name']}) ({ax:.3f}, {ay:.3f})",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": ax, "ny": ay, "label": f"Headline AldrichAmes #{aa_pick['card_id']}"})
+                    time.sleep(0.65)
+                    f_hl_aa = _capture_raw(hud_url)
+                    if f_hl_aa is not None:
+                        aa_right = [
+                            it
+                            for it in ocr_roi(perceptor, f_hl_aa, [0.65, 0.22, 0.99, 0.65])
+                            if "do not" not in it[0].lower() and "donot" not in re.sub(r"[^a-z]", "", it[0].lower())
+                        ]
+                        aa_btn = match_event_choice_button(aa_right, "event_confirm_card")
+                        if aa_btn is not None:
+                            print(f"[vs_ai_ussr] Headline Aldrich Ames confirm -> '{aa_btn[0]}' {aa_btn[1]}", flush=True)
+                            _req(
+                                f"{hud_url}/api/click_norm",
+                                {"nx": float(aa_btn[1][0]), "ny": float(aa_btn[1][1]), "label": f"Headline AldrichAmes Confirm {aa_btn[0]}"},
+                            )
+                            time.sleep(0.85)
+                    waits = 0
+                    continue
             # Match-14 T9 Headline regression: if shadow skipped Headline (e.g. after a North Sea Oil AR8)
             # and is already in `ACTION_ROUND` while Steam explicitly shows `Select a Card to Headline`,
             # re-import live Steam Headline state so USSR selects its real Headline card instead of spinning!
@@ -3306,6 +3347,37 @@ def run_ussr_vs_steam_ai(
                             )
                             time.sleep(0.85)
                     waits = 0
+                    continue
+            # Match-25 T9 AR3 regression: if Steam is waiting on USSR for ANY US-triggered USSR map event
+            # (e.g. #95 Latin American Debt Crisis `Select Country to Double Influence`, #91 Ortega, #53 South African
+            # Unrest, #30 Decolonization, #33 De-Stalinization) while shadow already moved to USSR SELECT_CARD,
+            # pick a glowing legal target country directly (NEVER during selectcoup so zero DEFCON-1 risk)!
+            if (
+                "waitingforopponent" not in top_flat
+                and waits >= 2
+                and "selectcoup" not in top_flat
+                and any(k in top_flat for k in ("doubleinfluence", "selectcountry", "selectacountry", "remove", "place", "add"))
+            ):
+                c_dx_ev, c_dy_ev = detect_camera_offset(frame)
+                glow_ev = find_glowing_countries(frame, countries, cam_dy=c_dy_ev)
+                ev_pick = next(
+                    (c for c in glow_ev if COUNTRIES_BY_ID.get(c, {}).get("battleground") and str(c) in countries),
+                    next((c for c in glow_ev if str(c) in countries), None),
+                )
+                if ev_pick is not None:
+                    rx_e, ry_e = countries[str(ev_pick)]
+                    c_dy_ev, p_de = _pan_map_for_country(hud_url, ry_e, c_dy_ev)
+                    rx_ea = max(0.02, min(0.98, float(rx_e) + c_dx_ev))
+                    ry_ea = max(0.08, min(0.77, float(ry_e) + c_dy_ev))
+                    print(
+                        f"[vs_ai_ussr] Recovering US-AR USSR map prompt ({top_txt[:45]!r}) -> clicking glowing #{ev_pick} ({COUNTRIES_BY_ID[ev_pick]['name']}) ({rx_ea:.3f}, {ry_ea:.3f})",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": rx_ea, "ny": ry_ea, "label": f"Recover US-AR USSR Map #{ev_pick}"})
+                    if p_de is not None:
+                        _restore_map_pan(hud_url, p_de)
+                    waits = 0
+                    time.sleep(0.7)
                     continue
             print(f"[vs_ai_ussr] Waiting for Steam US AR to finish before USSR SELECT_CARD ({top_txt[:50]!r})...", flush=True)
             waits += 1
