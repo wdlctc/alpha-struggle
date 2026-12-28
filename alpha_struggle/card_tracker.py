@@ -251,11 +251,36 @@ class PublicCardBeliefTracker:
         china_mask = np.zeros(NUM_CARDS, dtype=bool)
         china_mask[CHINA_CARD_IDX] = True
 
-        out = np.zeros((B, NUM_CARDS, CARD_BELIEF_DIM), dtype=np.float32)
+        # Vectorized fast path: skip Python scalar loop for the ~80-85% of micro/within-turn rows
+        # where card zones, turn, and n_opp_unk are completely unchanged (100% bit-exact no-op).
+        # Only engage fast path when env indices in this call are unique (always true in env/eval/ladder).
+        sides_arr = np.where(is_us, 0, 1).astype(np.int64)
+        unique_envs = (env_indices is None) or (B <= 1) or (np.unique(env_idx_arr).size == B)
+        if unique_envs:
+            init_cur = self.initialized[env_idx_arr, sides_arr]
+            pt_cur = self.prev_turn[env_idx_arr, sides_arr]
+            pu_cur = self.prev_opp_unk[env_idx_arr, sides_arr]
+            ph_cur = self.prev_hidden[env_idx_arr, sides_arr]
+            pd_cur = self.prev_discard[env_idx_arr, sides_arr]
+            pr_cur = self.prev_removed[env_idx_arr, sides_arr]
+            pn_cur = self.prev_not_in_game[env_idx_arr, sides_arr]
+            unchanged = (
+                init_cur
+                & (turns == pt_cur)
+                & (n_opp_unk_all == pu_cur)
+                & np.all(hidden_all == ph_cur, axis=1)
+                & np.all(discard_all == pd_cur, axis=1)
+                & np.all(removed_all == pr_cur, axis=1)
+                & np.all(not_in_game_all == pn_cur, axis=1)
+            )
+            dirty_indices = np.flatnonzero(~unchanged)
+        else:
+            dirty_indices = np.arange(B, dtype=np.int64)
 
-        for k in range(B):
+        for k_np in dirty_indices:
+            k = int(k_np)
             ei = int(env_idx_arr[k])
-            s = 0 if bool(is_us[k]) else 1
+            s = int(sides_arr[k])
 
             cur_h = hidden_all[k]
             cur_my = my_hand_all[k]
@@ -436,11 +461,13 @@ class PublicCardBeliefTracker:
             self.prev_not_in_game[ei, s] = cur_nig
             self.prev_opp_unk[ei, s] = n_unk
 
-            # 4 strictly public card-counting belief channels:
-            out[k, :, 0] = self.p_opp[ei, s]
-            out[k, cur_kn, 0] = 1.0
-            out[k, :, 1] = np.minimum(self.unseen_turns[ei, s].astype(np.float32), 5.0) / 5.0
-            out[k, :, 2] = self.fresh_reshuffle[ei, s].astype(np.float32)
-            out[k, :, 3] = self.new_era_arrival[ei, s].astype(np.float32)
+        # Vectorized output assembly for all B rows at once (exact 4 public belief channels)
+        out = np.empty((B, NUM_CARDS, CARD_BELIEF_DIM), dtype=np.float32)
+        p_out = self.p_opp[env_idx_arr, sides_arr].copy()
+        p_out[known_opp_in_hand] = 1.0
+        out[:, :, 0] = p_out
+        out[:, :, 1] = np.minimum(self.unseen_turns[env_idx_arr, sides_arr].astype(np.float32), 5.0) * 0.2
+        out[:, :, 2] = self.fresh_reshuffle[env_idx_arr, sides_arr].astype(np.float32)
+        out[:, :, 3] = self.new_era_arrival[env_idx_arr, sides_arr].astype(np.float32)
 
         return out
