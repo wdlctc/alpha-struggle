@@ -8804,6 +8804,18 @@ def test_match25_26_us_recording_bug_fixes(monkeypatch):
     assert "drag_x = 0.08" in imp_src
 
 
+def test_us_quagmire_modal_accepts_playdek_bear_trap_title():
+    """Playdek renders 'BEAR TRAP' in the header of US's interactive Quagmire modal
+    ('BEAR TRAP' + 'Drag card to target field to attempt to break trap. Scoring cards ignore trap.').
+    play_vs_steam_ai.py must NOT reject `is_trap_modal` when 'beartrap' appears in `trap_hdr`!"""
+    from pathlib import Path
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert '"beartrap" not in trap_hdr' not in us_src
+    assert '("breaktrap", "dragcardtotarget", "scoringcardsignore", "quagmire")' in us_src
+
+
+
 
 
 

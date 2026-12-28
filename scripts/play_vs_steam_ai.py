@@ -6599,11 +6599,18 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     "",
                     " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.16, 0.16, 0.84, 0.34])),
                 )
-                if any(k in trap_hdr for k in ("breaktrap", "dragcardtotarget", "quagmire")) and "beartrap" not in trap_hdr:
+                # Playdek UI quirk: US's interactive Quagmire modal literally renders "BEAR TRAP" in the title bar
+                # above "Drag card to target field to attempt to break trap. Scoring cards ignore trap." (with the
+                # QUAGMIRE* card at left!). NEVER exclude `"beartrap"` when `"dragcardtotarget"` / `"breaktrap"` /
+                # `"scoringcardsignore"` is present — USSR's Bear Trap result modal NEVER shows drag instructions!
+                if any(
+                    k in trap_hdr
+                    for k in ("breaktrap", "dragcardtotarget", "scoringcardsignore", "quagmire")
+                ):
                     is_trap_modal = True
                     if "QUAGMIRE_ACTIVE" not in (shadow.get("active_effects") or []):
                         _req(f"{engine_url}/sync_active_effects", {"active_card_ids": [42], "clear_missing": False})
-                        print("[vs_ai] Quagmire trap modal detected -> synced QUAGMIRE_ACTIVE so 1573 Elo model picks discard!", flush=True)
+                        print("[vs_ai] Quagmire trap modal detected -> synced QUAGMIRE_ACTIVE so AlphaStruggle picks discard!", flush=True)
                         prop = _req(f"{engine_url}/propose_action")["proposal"]
                         if prop is None or prop.get("target_card_id") is None:
                             continue
