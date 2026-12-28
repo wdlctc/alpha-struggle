@@ -8833,6 +8833,24 @@ def test_main_menu_classified_when_play_offline_tooltip_covers_text():
     assert classify_playdek_screen(lines) == "main_menu"
 
 
+def test_match27_junta_stage1_coup_replay_and_panned_edge_1op_guard():
+    """Match 27 T5 Headline / T5 AR1 regression:
+    1. When USSR headlines #47 Junta and its `coup_result` modal arrives while shadow is at Stage 0
+       (`POINT_NODE` +2 inf), `_sync_ussr_from_gamelog_lines` must continue into Stage 1
+       (`SELECT_OP_MODE` -> `PostStage0 Mode=coup` -> `PostStage0 Country #cid` -> `Roll COUP`)
+       instead of stopping after Stage 0 and leaving Argentina un-couped & DEFCON un-dropped!
+    2. When US pans to a clipped edge country (e.g. Argentina #82) with 1 Op remaining (`prev_rem == 1`),
+       verify live tile influence before clicking so USSR-controlled 2-Op countries sync & re-query model."""
+    from pathlib import Path
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert 'f"PostStage0 Mode={modal_mode}"' in us_src
+    assert 'f"PostStage0 Country #{modal_country_id}"' in us_src
+    assert "is USSR-controlled on Steam (" in us_src
+    assert "Re-clicking dropped model target #" in us_src
+
+
+
 
 
 

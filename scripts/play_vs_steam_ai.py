@@ -1463,6 +1463,30 @@ def _sync_ussr_from_gamelog_lines(
                 break
             _commit_legal(engine_url, lambda a, target=cid: a.get("target_country_id") == target, f"Country #{cid}")
 
+    # 3b. Two-stage events that place influence in Stage 0 and then enter a free Coup/Realignment in Stage 1
+    # (e.g. Match 27 T5 Headline #47 Junta: Stage 0 `PointNode #82 (Argentina)` -> Stage 1 `SELECT_OP_MODE`
+    # COUP -> `PointNode #82` -> `Roll COUP: 6`). Without this step, Junta's coup_result modal only consumed
+    # Stage 0 (+2 inf) and dropped the actual Coup & DEFCON drop!
+    summary = _req(f"{engine_url}/summary")
+    if (
+        modal_mode in ("coup", "realign")
+        and modal_country_id is not None
+        and summary["decision_player"] == "USSR"
+        and summary["decision_type"] == "SELECT_OP_MODE"
+    ):
+        _commit_legal(
+            engine_url,
+            lambda a, m=modal_mode: m in str(a.get("semantic_button", "")).lower(),
+            f"PostStage0 Mode={modal_mode}",
+        )
+        summary = _req(f"{engine_url}/summary")
+        if summary["decision_player"] == "USSR" and summary["decision_type"] == "POINT_NODE":
+            _commit_legal(
+                engine_url,
+                lambda a, target=int(modal_country_id): a.get("target_country_id") == target,
+                f"PostStage0 Country #{modal_country_id}",
+            )
+
     # 4. Branch / DEFCON / Region choices if USSR event prompted one
     summary = _req(f"{engine_url}/summary")
     if summary["decision_player"] == "USSR" and summary["decision_type"] == "CHOOSE_BRANCH":
@@ -5296,6 +5320,35 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     waits = 0
                     continue
                 if hud.get("active_side") == "US":
+                    # First: if Steam simply dropped/swallowed our click on AlphaStruggle's exact chosen country
+                    # (`retry_cid` from recent US PointNode history) and that exact country IS glowing on Steam,
+                    # re-click that exact model-chosen target once (never a blind heuristic country!).
+                    if waits == 1 and re.search(r"place\d+moreinfluence", top_flat):
+                        retry_exact_cid: int | None = None
+                        for rec_ex in reversed((shadow.get("history") or [])[-6:]):
+                            if rec_ex.get("side") == "US":
+                                m_ex = re.search(r"PointNode #(\d+)", str(rec_ex.get("action_name", "")))
+                                if m_ex:
+                                    retry_exact_cid = int(m_ex.group(1))
+                                    break
+                        if retry_exact_cid is not None and str(retry_exact_cid) in countries:
+                            ex_dx, ex_dy = detect_camera_offset(frame)
+                            ex_glow = _find_glowing_countries_compat(frame, countries, cam_dy=ex_dy)
+                            if retry_exact_cid in ex_glow:
+                                rx_ex, ry_ex = countries[str(retry_exact_cid)]
+                                ex_dy, p_ex = _pan_map_for_country(hud_url, ry_ex, ex_dy)
+                                rx_ea = max(0.02, min(0.98, float(rx_ex) + ex_dx))
+                                ry_ea = max(0.08, min(0.77, float(ry_ex) + ex_dy))
+                                print(
+                                    f"[vs_ai] Re-clicking dropped model target #{retry_exact_cid} ({COUNTRIES_BY_ID.get(retry_exact_cid, {}).get('name', '?')}) ({rx_ea:.3f}, {ry_ea:.3f})",
+                                    flush=True,
+                                )
+                                _req(f"{hud_url}/api/click_norm", {"nx": rx_ea, "ny": ry_ea, "label": f"Retry Model Target #{retry_exact_cid}"})
+                                if p_ex is not None:
+                                    _restore_map_pan(hud_url, p_ex)
+                                waits += 1
+                                time.sleep(0.65)
+                                continue
                     # NEVER blindly click hardcoded fallback countries when US's own AR Ops/China Card still
                     # has remaining points on Steam due to board drift (strictly no heuristic fallback)!
                     waits += 1
@@ -6459,6 +6512,23 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     last_pan_dir = p_dir
                 nx_adj = max(0.02, min(0.98, nx + cam_dx))
                 ny_adj = max(0.09, min(0.768, ny + cam_dy))
+                # Pre-click legality guard for panned off-screen edge countries (e.g. Argentina #82, Uruguay #83,
+                # Nordics) during 1-Op remaining Place Influence (Match 27 T5 AR1 regression): centered board sync
+                # cannot see clipped edge tiles, so if USSR actually controls the panned country (costs 2 Ops > 1 left),
+                # sync its real live influence into shadow & let AlphaStruggle choose a legal 1-Op country!
+                if p_dir is not None and burst_rcid == 0 and prev_rem == 1 and prop.get("phase") == "ACTION_ROUND":
+                    f_edge = _capture_raw(hud_url)
+                    if f_edge is not None:
+                        u_ed, r_ed = read_single_country_tile(perceptor, f_edge, nx_adj, ny_adj, int(cid))
+                        stab_ed = int((COUNTRIES_BY_ID.get(int(cid)) or {}).get("stability", 2))
+                        if r_ed >= u_ed + stab_ed:
+                            print(
+                                f"[vs_ai] Panned edge target #{cid} ({prop['target_country_name']}) is USSR-controlled on Steam ({u_ed}/{r_ed}, cost 2 > 1 Op left) -> syncing & re-querying model!",
+                                flush=True,
+                            )
+                            _req(f"{engine_url}/sync_board_countries", {"countries": {cid: [u_ed, r_ed]}})
+                            waits = 0
+                            break
                 # Pre-click legality guard for #66 Puppet Governments (requires US==0 && USSR==0):
                 # verify on the live (post-pan) Steam frame that the target country truly has NO influence chip!
                 # If Steam already has US or USSR influence there (e.g. off-screen Argentina 0/2), sync that
