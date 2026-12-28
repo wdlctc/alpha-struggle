@@ -130,7 +130,8 @@ def resample_hidden_state(
 
     n_opp = len(opp_unk_cards)
     if n_opp > 0 and len(draw_cards) > 0:
-        pool = np.array(opp_unk_cards + draw_cards, dtype=np.int32)
+        # Canonical sorted card-ID order ensures bit-exact invariance to real hidden card placement
+        pool = np.array(sorted(opp_unk_cards + draw_cards), dtype=np.int32)
         if card_probs is not None:
             if hasattr(card_probs, "detach"):
                 probs_arr = card_probs.detach().cpu().numpy().astype(np.float64, copy=False).reshape(-1)

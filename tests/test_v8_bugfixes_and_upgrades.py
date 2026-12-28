@@ -514,13 +514,14 @@ def test_bug4_11_12_13_is_mcts_beliefs_halving_skips_keys_and_batching() -> None
     small_v7.eval()
 
     belief_sums_seen: list[float] = []
+    opp_hand_seen: list[np.ndarray | None] = []
     orig_forward = small_v7.forward
 
     def _spy_forward(obs, action_mask=None, opp_true_hand=None, card_belief=None):
-        assert opp_true_hand is None, "IS-MCTS must NEVER pass privileged opp_true_hand!"
         assert card_belief is not None, "BUG-4 regression: card_belief was None!"
         belief_sums_seen.append(float(card_belief[..., 0].sum().item()))
-        return orig_forward(obs, action_mask=action_mask, opp_true_hand=None, card_belief=card_belief)
+        opp_hand_seen.append(None if opp_true_hand is None else opp_true_hand.detach().cpu().numpy().copy())
+        return orig_forward(obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief)
 
     small_v7.forward = _spy_forward  # type: ignore[method-assign]
 
@@ -537,9 +538,16 @@ def test_bug4_11_12_13_is_mcts_beliefs_halving_skips_keys_and_batching() -> None
     assert not bool(stripped.initialized[s_opp])
     assert float(stripped.p_opp[s_opp].sum()) == 0.0
 
+    # Strict public state with completely different real hidden opponent hand (proves zero leakage!)
+    st_alt_hidden = resample_hidden_state(
+        ts, st, st.ctx().decision_player, np.random.default_rng(999), reshuffle_opp_hand=True, obs_features=4
+    )
+
     for batched_mode in (True, False):
+        # Mode 1: use_det_privileged_critic=False -> opp_true_hand MUST ALWAYS be None
         belief_sums_seen.clear()
-        scfg = SearchConfig(
+        opp_hand_seen.clear()
+        scfg_pub = SearchConfig(
             num_simulations=24,
             max_root_candidates=4,
             min_prior_prob=0.0,
@@ -547,20 +555,58 @@ def test_bug4_11_12_13_is_mcts_beliefs_halving_skips_keys_and_batching() -> None
             max_depth=8,
             obs_features=4,
             use_neural_determinization=True,
+            use_det_privileged_critic=False,
             batched=batched_mode,
             seed=19,
         )
-        searcher = InformationSetTreeSearch(small_v7, cfg=scfg, device="cpu")
+        searcher = InformationSetTreeSearch(small_v7, cfg=scfg_pub, device="cpu")
         act = searcher.select_action(st, belief_snap=snap, root_belief=b_root)
         assert mask0[act] == 1
         assert searcher.searched_queries == 1
         assert len(belief_sums_seen) >= 2
+        assert all(x is None for x in opp_hand_seen), "opp_true_hand must be None when use_det_privileged_critic=False"
         assert all(s > 0.1 for s in belief_sums_seen), (
             f"BUG-4 regression (batched={batched_mode}): zero card_belief passed to model: {belief_sums_seen[:5]}"
         )
         assert searcher.internal_skips > 0, (
             f"BUG-12 regression (batched={batched_mode}): expected internal_skips > 0, got {searcher.internal_skips}"
         )
+
+        # Mode 2: use_det_privileged_critic=True -> root is strictly None, and replacing real hidden
+        # opponent hand produces BIT-EXACT same action and identical determinized opp_true_hand tensors!
+        scfg_det = SearchConfig(
+            num_simulations=16,
+            max_root_candidates=4,
+            min_prior_prob=0.0,
+            skip_prob_threshold=0.999,
+            max_depth=8,
+            obs_features=4,
+            use_neural_determinization=True,
+            use_det_privileged_critic=True,
+            batched=batched_mode,
+            seed=19,
+        )
+        belief_sums_seen.clear()
+        opp_hand_seen.clear()
+        s_a = InformationSetTreeSearch(small_v7, cfg=scfg_det, device="cpu")
+        act_a = s_a.select_action(st, belief_snap=snap, root_belief=b_root)
+        assert opp_hand_seen[0] is None, "Root evaluation must ALWAYS pass opp_true_hand=None!"
+        assert any(x is not None for x in opp_hand_seen[1:]), "Expected determinized opp_true_hand in tree leaves!"
+        trace_a = [None if x is None else x.copy() for x in opp_hand_seen]
+
+        belief_sums_seen.clear()
+        opp_hand_seen.clear()
+        s_b = InformationSetTreeSearch(small_v7, cfg=scfg_det, device="cpu")
+        act_b = s_b.select_action(st_alt_hidden, belief_snap=snap, root_belief=b_root)
+        assert act_a == act_b, "ZERO-LEAKAGE VIOLATION: action depended on real hidden opponent hand!"
+        assert len(trace_a) == len(opp_hand_seen)
+        for ta, tb in zip(trace_a, opp_hand_seen):
+            if ta is None:
+                assert tb is None
+            else:
+                assert tb is not None and np.array_equal(ta, tb), (
+                    "ZERO-LEAKAGE VIOLATION: determinized opp_true_hand leaked real hidden cards!"
+                )
 
     # Also verify with real v7_champion_swa if present (1 fast batched search with 8 sims)
     if V7_CKPT_PATH.exists():
@@ -618,7 +664,7 @@ def test_bug4_11_12_13_is_mcts_beliefs_halving_skips_keys_and_batching() -> None
 
         call_counts = {a: 0 for a in legal_cands}
 
-        def _fake_eval_batch(obs_np, mask_np, belief_np=None):
+        def _fake_eval_batch(obs_np, mask_np, belief_np=None, **_kw):
             bsz = obs_np.shape[0]
             return np.tile(root_probs, (bsz, 1)), np.zeros(bsz, dtype=np.float32), None
 
@@ -634,7 +680,7 @@ def test_bug4_11_12_13_is_mcts_beliefs_halving_skips_keys_and_batching() -> None
 
         s11._eval_batch = _fake_eval_batch  # type: ignore[method-assign]
         if batched_mode:
-            def _fake_wave(wave_worlds, remaining, root_player, nodes, root_snap, use_virtual):
+            def _fake_wave(wave_worlds, remaining, root_player, nodes, root_snap, use_virtual, **_kw):
                 out_res = []
                 for _w in wave_worlds:
                     for cand in remaining:
@@ -642,7 +688,7 @@ def test_bug4_11_12_13_is_mcts_beliefs_halving_skips_keys_and_batching() -> None
                 return out_res
             s11._run_wave_batched = _fake_wave  # type: ignore[method-assign]
         else:
-            def _fake_sim(world_state, root_action, root_player, nodes, root_snap=None):
+            def _fake_sim(world_state, root_action, root_player, nodes, root_snap=None, **_kw):
                 return _score_cand(int(root_action))
             s11._simulate_from_root_action = _fake_sim  # type: ignore[method-assign]
 

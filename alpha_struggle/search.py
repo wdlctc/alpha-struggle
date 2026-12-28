@@ -53,7 +53,7 @@ from .features import (
     get_obs_width,
 )
 from .model import AlphaStruggleNet
-from .practice import resample_hidden_state
+from .practice import _has_space4_reveal, resample_hidden_state
 
 
 @dataclass
@@ -62,16 +62,21 @@ class SearchConfig:
     max_root_candidates: int = 4
     min_prior_prob: float = 0.02
     skip_prob_threshold: float = 0.90
-    beta: float = 0.06
+    beta: float = 0.16
     min_visits: int = 2
     max_depth: int = 16
     c_puct: float = 1.25
+    fpu_reduction: float = 0.25
+    auto_step_prob_threshold: float = 0.85
+    max_auto_chain: int = 4
     obs_features: int = 0
     reshuffle_opp_hand: bool = True
     seed: int = 12345
     use_neural_determinization: bool = True
     neural_det_weight: float = 0.7
     neural_det_temp: float = 1.0
+    use_det_privileged_critic: bool = True
+    simultaneous_headline_crn: bool = True
     batched: bool = True
     use_card_belief: bool | None = None
 
@@ -98,7 +103,9 @@ class _SimBranch:
     state: Any
     path: list[tuple[_TreeNode, int]]
     parent_key: tuple[Any, ...]
+    world_id: int = 0
     depth: int = 0
+    auto_chain: int = 0
     done: bool = False
     leaf_value_for_root: float = 0.0
 
@@ -237,6 +244,8 @@ class InformationSetTreeSearch:
 
         self.tracker_version = 2 if int(getattr(getattr(model, "cfg", None), "feature_version", 1)) >= 2 else 1
         self.own_known = bool(self.obs_features & OBS_FEAT_OWN_KNOWN)
+        self._model_uses_priv_critic = bool(getattr(getattr(model, "cfg", None), "use_privileged_critic", False))
+        self._det_priv_enabled = bool(self.cfg.use_det_privileged_critic) and self._model_uses_priv_critic
 
         # Stats for diagnostics & verification
         self.total_queries = 0
@@ -245,6 +254,61 @@ class InformationSetTreeSearch:
         self.nn_evals = 0
         self.nn_batches = 0
         self.internal_skips = 0
+
+    def _extract_det_opp_hand(self, state: Any, dec_player: Any) -> np.ndarray:
+        """Extract determinized opponent hand from a resampled public simulation world (zero leakage)."""
+        arr = np.zeros(110, dtype=np.float32)
+        if dec_player == self.ts.Player.US:
+            loc_u = self.ts.CardLocation.HAND_USSR_UNKNOWN
+            loc_k = self.ts.CardLocation.HAND_USSR_KNOWN
+        else:
+            loc_u = self.ts.CardLocation.HAND_US_UNKNOWN
+            loc_k = self.ts.CardLocation.HAND_US_KNOWN
+        get_loc = state.get_card_location
+        for cid in range(1, 111):
+            loc = get_loc(cid)
+            if loc == loc_u or loc == loc_k:
+                arr[cid - 1] = 1.0
+        return arr
+
+    def _is_simultaneous_opp_headline(self, state: Any, dec_player: Any, root_player: int) -> bool:
+        """True when `dec_player` is opponent picking a simultaneous unseen Stage-0 Headline."""
+        if not self.cfg.simultaneous_headline_crn:
+            return False
+        if int(dec_player) == int(root_player):
+            return False
+        if state.current_phase != self.ts.Phase.HEADLINE or int(state.headline_stage) != 0:
+            return False
+        if state.ctx().decision_type != self.ts.DecisionType.SELECT_CARD:
+            return False
+        # If opponent legally has Space-4 reveal, they ARE allowed to see our headline and react!
+        if bool(self.obs_features & int(getattr(self.ts, "OBS_FEATURE_HEADLINE_REVEAL", 4))):
+            if _has_space4_reveal(self.ts, state, dec_player):
+                return False
+        return True
+
+    def _sample_simultaneous_hl_action(
+        self,
+        world_id: int,
+        legal: np.ndarray,
+        probs: np.ndarray,
+        world_hl_cache: dict[int, int],
+    ) -> int:
+        """Sample ONE shared opponent headline per CRN world_id independent of root candidate."""
+        cached = world_hl_cache.get(world_id)
+        if cached is not None and cached in legal:
+            return cached
+        p = np.maximum(probs[legal].astype(np.float64), 0.0)
+        s = float(p.sum())
+        if s <= 0.0:
+            act = int(legal[0])
+        else:
+            p = p / s
+            # Deterministic per-world sampler so identical world_id always picks the same opp headline
+            w_rng = np.random.default_rng((int(self.cfg.seed) * 1000003 + int(world_id) * 9176 + 17) & 0x7FFFFFFF)
+            act = int(w_rng.choice(legal, p=p))
+        world_hl_cache[world_id] = act
+        return act
 
     def _model_input_dtype(self) -> torch.dtype:
         try:
@@ -273,8 +337,9 @@ class InformationSetTreeSearch:
         obs_np: np.ndarray,
         mask_np: np.ndarray,
         belief_np: np.ndarray | None = None,
+        opp_hand_np: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        """Single batched GPU/CPU forward pass with strictly public observations (`opp_true_hand=None`)."""
+        """Single batched GPU/CPU forward pass (`opp_hand_np` is strictly None at root, optional determinized hand in tree)."""
         bsz = int(obs_np.shape[0])
         self.nn_evals += bsz
         self.nn_batches += 1
@@ -287,7 +352,12 @@ class InformationSetTreeSearch:
             if belief_np is not None
             else None
         )
-        out = self.model(obs_t, action_mask=mask_t, opp_true_hand=None, card_belief=belief_t)
+        opp_t = (
+            torch.from_numpy(np.ascontiguousarray(opp_hand_np)).to(device=self.device, dtype=in_dtype)
+            if opp_hand_np is not None
+            else None
+        )
+        out = self.model(obs_t, action_mask=mask_t, opp_true_hand=opp_t, card_belief=belief_t)
         probs = F.softmax(out["logits"].float(), dim=-1).cpu().numpy()
         vals = out["value"].float().cpu().numpy().reshape(-1)
         opp_logits = out["opp_hand_logits"].float().cpu().numpy() if "opp_hand_logits" in out else None
@@ -300,8 +370,9 @@ class InformationSetTreeSearch:
         card_belief: np.ndarray | None = None,
         obs_np: np.ndarray | None = None,
         mask_np: np.ndarray | None = None,
+        use_det_priv: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, float]:
-        """Single-state public forward pass (kept backward compatible for callers/tests)."""
+        """Single-state forward pass (kept backward compatible for callers/tests)."""
         player = state.ctx().decision_player
         obs_arr = obs_np if obs_np is not None else self._extract_obs(state, player)
         mask_arr = mask_np if mask_np is not None else self._extract_mask(state)
@@ -309,7 +380,14 @@ class InformationSetTreeSearch:
         if card_belief is not None:
             b_arr = np.asarray(card_belief, dtype=np.float32)
             b_batch = b_arr[None, ...] if b_arr.ndim == 2 else b_arr
-        probs_b, vals_b, _ = self._eval_batch(obs_arr[None, :], mask_arr[None, :], belief_np=b_batch)
+        oh_batch = (
+            self._extract_det_opp_hand(state, player)[None, :]
+            if (use_det_priv and self._det_priv_enabled)
+            else None
+        )
+        probs_b, vals_b, _ = self._eval_batch(
+            obs_arr[None, :], mask_arr[None, :], belief_np=b_batch, opp_hand_np=oh_batch
+        )
         return probs_b[0], mask_arr, float(vals_b[0])
 
     def _prepare_root_belief(
@@ -406,14 +484,12 @@ class InformationSetTreeSearch:
             a = int(a_np)
             node.avail_visits[a] = node.avail_visits.get(a, 0) + 1
 
-        # Normalize known Q values to [0, 1] inside the node (AlphaDefect Appendix A.2)
+        # Fixed win-probability scaling Q in [-1, 1] -> [0, 1] with KataGo/AlphaZero FPU reduction.
+        # Avoids min-max 100x noise amplification when visited Q values are close and prevents
+        # exploring low-prior catastrophic children (e.g. DEFCON suicide) that pollute root Q.
         visited_qs = [node.q_value(int(a)) for a in legal_actions if node.visits.get(int(a), 0) > 0]
-        if visited_qs:
-            q_min, q_max = min(visited_qs), max(visited_qs)
-            span = max(q_max - q_min, 1e-4)
-            default_q = float(np.mean(visited_qs))
-        else:
-            q_min, span, default_q = -1.0, 2.0, 0.0
+        base_q = float(np.mean(visited_qs)) if visited_qs else 0.0
+        fpu_q = max(-1.0, base_q - float(self.cfg.fpu_reduction))
 
         # Renormalize cached priors across currently legal actions (handles merged opponent hands)
         raw_priors = [max(node.prior.get(int(a), 1e-4), 1e-6) for a in legal_actions]
@@ -429,8 +505,8 @@ class InformationSetTreeSearch:
             virt_a = node.virtual_visits.get(a, 0)
             avail_a = max(node.avail_visits.get(a, 1), 1)
             p_a = raw_p / p_sum
-            q_raw = node.q_value(a, default=default_q)
-            q_norm = (q_raw - q_min) / span if visited_qs else 0.5
+            q_raw = node.q_value(a, default=fpu_q)
+            q_norm = min(1.0, max(0.0, 0.5 * (q_raw + 1.0)))
             if virt_a > 0:
                 q_norm = (q_norm * max(n_a, 1)) / float(max(n_a, 1) + virt_a)
             score = q_norm + self.cfg.c_puct * p_a * math.sqrt(avail_a) / (1.0 + n_a + virt_a)
@@ -466,10 +542,13 @@ class InformationSetTreeSearch:
         root_player: int,
         nodes: dict[tuple[Any, ...], _TreeNode],
         root_snap: SideBeliefSnapshot | None = None,
+        world_id: int = 0,
+        world_hl_cache: dict[int, int] | None = None,
     ) -> float:
         """Sequential single-branch simulation (used when `batched=False`)."""
         st = world_state.clone()
         self.ts.Engine.step_flat(st, int(root_action), auto_advance=True)
+        hl_cache = world_hl_cache if world_hl_cache is not None else {}
 
         branch_tracker: PublicCardBeliefTracker | None = None
         if self.use_card_belief:
@@ -485,7 +564,9 @@ class InformationSetTreeSearch:
             state=st,
             path=[],
             parent_key=("root", int(root_action)),
+            world_id=int(world_id),
             depth=0,
+            auto_chain=0,
         )
 
         while True:
@@ -510,21 +591,52 @@ class InformationSetTreeSearch:
                 obs_np = self._extract_obs(st, dec_player)
                 belief_np = branch_tracker.update_and_get(obs_np[None, :])[0]
 
+            # Simultaneous unseen Stage-0 Headline: sample ONE opponent headline per CRN world_id
+            # independent of root candidate so opponent cannot counter-pick (e.g. Defectors).
+            if legal.size > 0 and self._is_simultaneous_opp_headline(st, dec_player, root_player):
+                if br.world_id in hl_cache and hl_cache[br.world_id] in legal:
+                    act = hl_cache[br.world_id]
+                else:
+                    probs, _mask, _v = self._eval_state(
+                        st, card_belief=belief_np, obs_np=obs_np, mask_np=mask, use_det_priv=True
+                    )
+                    act = self._sample_simultaneous_hl_action(br.world_id, legal, probs, hl_cache)
+                self.ts.Engine.step_flat(st, act, auto_advance=True)
+                br.depth += 1
+                continue
+
             node_key = (br.parent_key, _public_state_key(self.ts, st, mask, root_player=root_player))
 
             if br.depth >= self.cfg.max_depth or legal.size == 0:
-                _probs, _mask, val_cur = self._eval_state(st, card_belief=belief_np, obs_np=obs_np, mask_np=mask)
+                _probs, _mask, val_cur = self._eval_state(
+                    st, card_belief=belief_np, obs_np=obs_np, mask_np=mask, use_det_priv=True
+                )
                 br.leaf_value_for_root = val_cur if cur_p == root_player else -val_cur
                 break
 
             node = nodes.get(node_key)
             if node is None:
-                probs, _mask, val_cur = self._eval_state(st, card_belief=belief_np, obs_np=obs_np, mask_np=mask)
+                probs, _mask, val_cur = self._eval_state(
+                    st, card_belief=belief_np, obs_np=obs_np, mask_np=mask, use_det_priv=True
+                )
                 node = _TreeNode(
                     player=cur_p,
                     prior={int(a): float(probs[int(a)]) for a in legal},
                 )
                 nodes[node_key] = node
+                best_a = int(legal[np.argmax(probs[legal])])
+                if (
+                    br.auto_chain < int(self.cfg.max_auto_chain)
+                    and br.depth + 1 < int(self.cfg.max_depth)
+                    and (legal.size == 1 or float(probs[best_a]) >= float(self.cfg.auto_step_prob_threshold))
+                ):
+                    node.avail_visits[best_a] = node.avail_visits.get(best_a, 0) + 1
+                    br.path.append((node, best_a))
+                    br.parent_key = (node_key, best_a)
+                    self.ts.Engine.step_flat(st, best_a, auto_advance=True)
+                    br.depth += 1
+                    br.auto_chain += 1
+                    continue
                 br.leaf_value_for_root = val_cur if cur_p == root_player else -val_cur
                 break
 
@@ -536,7 +648,9 @@ class InformationSetTreeSearch:
             else:
                 missing = [int(a) for a in legal if int(a) not in node.prior]
                 if missing:
-                    probs, _mask, _val_cur = self._eval_state(st, card_belief=belief_np, obs_np=obs_np, mask_np=mask)
+                    probs, _mask, _val_cur = self._eval_state(
+                        st, card_belief=belief_np, obs_np=obs_np, mask_np=mask, use_det_priv=True
+                    )
                     for a in missing:
                         node.prior[a] = float(probs[a])
                 else:
@@ -553,17 +667,19 @@ class InformationSetTreeSearch:
 
     def _run_wave_batched(
         self,
-        wave_worlds: list[Any],
+        wave_worlds: list[tuple[int, Any]],
         remaining: list[int],
         root_player: int,
         nodes: dict[tuple[Any, ...], _TreeNode],
         root_snap: SideBeliefSnapshot | None,
         use_virtual: bool,
+        world_hl_cache: dict[int, int] | None = None,
     ) -> list[tuple[int, float]]:
         """Run all `(world, candidate)` branches in `wave_worlds x remaining` in lockstep by depth ply."""
+        hl_cache = world_hl_cache if world_hl_cache is not None else {}
         branches: list[_SimBranch] = []
         bid = 0
-        for w in wave_worlds:
+        for wid, w in wave_worlds:
             for cand in remaining:
                 st = w.clone()
                 self.ts.Engine.step_flat(st, int(cand), auto_advance=True)
@@ -574,7 +690,9 @@ class InformationSetTreeSearch:
                         state=st,
                         path=[],
                         parent_key=("root", int(cand)),
+                        world_id=int(wid),
                         depth=0,
+                        auto_chain=0,
                     )
                 )
                 bid += 1
@@ -632,13 +750,22 @@ class InformationSetTreeSearch:
                     env_ids[idx] = br.branch_id
                 belief_batch = branch_tracker.update_and_get(obs_arr, env_indices=env_ids)
 
-            # 3. Classify into NN-needing leaves/lazy-priors vs zero-NN fast internal hits
+            # 3. Classify into NN-needing leaves/lazy-priors/sim-hl vs zero-NN fast internal hits
             # Each NN item tuple: (kind, local_idx, node_key, node_or_none)
-            # kind in {"cutoff", "expand", "lazy_prior"}
+            # kind in {"cutoff", "expand", "lazy_prior", "sim_hl"}
             nn_items: list[tuple[str, int, tuple[Any, ...], _TreeNode | None]] = []
             fast_internals: list[tuple[int, tuple[Any, ...], _TreeNode]] = []
+            fast_sim_hl: list[tuple[int, int]] = []
 
-            for idx, (br, mask, legal) in enumerate(zip(still_active, masks, legals)):
+            for idx, (br, dp, mask, legal) in enumerate(zip(still_active, dec_players, masks, legals)):
+                if legal.size > 0 and self._is_simultaneous_opp_headline(br.state, dp, root_player):
+                    cached = hl_cache.get(br.world_id)
+                    if cached is not None and cached in legal:
+                        fast_sim_hl.append((idx, cached))
+                    else:
+                        nn_items.append(("sim_hl", idx, (), None))
+                    continue
+
                 node_key = (br.parent_key, _public_state_key(self.ts, br.state, mask, root_player=root_player))
                 if br.depth >= self.cfg.max_depth or legal.size == 0:
                     nn_items.append(("cutoff", idx, node_key, None))
@@ -658,6 +785,12 @@ class InformationSetTreeSearch:
 
             next_active: list[_SimBranch] = []
 
+            for idx, cached_act in fast_sim_hl:
+                br = still_active[idx]
+                self.ts.Engine.step_flat(br.state, cached_act, auto_advance=True)
+                br.depth += 1
+                next_active.append(br)
+
             # 4. Run ONE batched GPU/CPU forward pass for all NN-requiring branches at this ply
             if nn_items:
                 k_nn = len(nn_items)
@@ -668,6 +801,11 @@ class InformationSetTreeSearch:
                     if belief_batch is not None
                     else None
                 )
+                nn_opp_hands = (
+                    np.empty((k_nn, 110), dtype=np.float32)
+                    if self._det_priv_enabled
+                    else None
+                )
                 for row_i, (_kind, idx, _nk, _nd) in enumerate(nn_items):
                     o = obs_list[idx]
                     if o is None:
@@ -676,8 +814,14 @@ class InformationSetTreeSearch:
                     nn_masks[row_i] = masks[idx]
                     if nn_beliefs is not None and belief_batch is not None:
                         nn_beliefs[row_i] = belief_batch[idx]
+                    if nn_opp_hands is not None:
+                        nn_opp_hands[row_i] = self._extract_det_opp_hand(
+                            still_active[idx].state, dec_players[idx]
+                        )
 
-                probs_b, vals_b, _ = self._eval_batch(nn_obs, nn_masks, belief_np=nn_beliefs)
+                probs_b, vals_b, _ = self._eval_batch(
+                    nn_obs, nn_masks, belief_np=nn_beliefs, opp_hand_np=nn_opp_hands
+                )
 
                 for row_i, (kind, idx, node_key, node_opt) in enumerate(nn_items):
                     br = still_active[idx]
@@ -686,25 +830,48 @@ class InformationSetTreeSearch:
                     probs = probs_b[row_i]
                     val_cur = float(vals_b[row_i])
 
-                    if kind == "cutoff":
+                    if kind == "sim_hl":
+                        act = self._sample_simultaneous_hl_action(br.world_id, legal, probs, hl_cache)
+                        self.ts.Engine.step_flat(br.state, act, auto_advance=True)
+                        br.depth += 1
+                        next_active.append(br)
+                    elif kind == "cutoff":
                         br.leaf_value_for_root = val_cur if cur_p == root_player else -val_cur
                         br.done = True
                         self._backprop_branch(br, root_player=root_player, release_virtual=use_virtual)
                     elif kind == "expand":
                         existing = nodes.get(node_key)
                         if existing is None:
-                            nodes[node_key] = _TreeNode(
+                            node_created = _TreeNode(
                                 player=cur_p,
                                 prior={int(a): float(probs[int(a)]) for a in legal},
                             )
+                            nodes[node_key] = node_created
                         else:
+                            node_created = existing
                             for a in legal:
                                 ai = int(a)
                                 if ai not in existing.prior:
                                     existing.prior[ai] = float(probs[ai])
-                        br.leaf_value_for_root = val_cur if cur_p == root_player else -val_cur
-                        br.done = True
-                        self._backprop_branch(br, root_player=root_player, release_virtual=use_virtual)
+                        best_a = int(legal[np.argmax(probs[legal])])
+                        if (
+                            br.auto_chain < int(self.cfg.max_auto_chain)
+                            and br.depth + 1 < int(self.cfg.max_depth)
+                            and (legal.size == 1 or float(probs[best_a]) >= float(self.cfg.auto_step_prob_threshold))
+                        ):
+                            node_created.avail_visits[best_a] = node_created.avail_visits.get(best_a, 0) + 1
+                            if use_virtual:
+                                node_created.virtual_visits[best_a] = node_created.virtual_visits.get(best_a, 0) + 1
+                            br.path.append((node_created, best_a))
+                            br.parent_key = (node_key, best_a)
+                            self.ts.Engine.step_flat(br.state, best_a, auto_advance=True)
+                            br.depth += 1
+                            br.auto_chain += 1
+                            next_active.append(br)
+                        else:
+                            br.leaf_value_for_root = val_cur if cur_p == root_player else -val_cur
+                            br.done = True
+                            self._backprop_branch(br, root_player=root_player, release_virtual=use_virtual)
                     else:
                         # lazy_prior: populate newly observed opponent cards and continue descending
                         assert node_opt is not None
@@ -812,6 +979,8 @@ class InformationSetTreeSearch:
         remaining = list(candidates)
         budget_left = int(self.cfg.num_simulations)
         n_rounds = 2 if len(remaining) > 2 else 1
+        next_world_id = 0
+        world_hl_cache: dict[int, int] = {}
 
         for r_idx in range(n_rounds):
             if budget_left <= 0 or not remaining:
@@ -821,8 +990,9 @@ class InformationSetTreeSearch:
 
             # Sample `sims_per_cand` hidden worlds SHARED by all candidates in this round (CRN)
             # BUG-3 fix + Tier 2A: forward obs_features and neural/Bayesian card_probs
-            worlds = [
-                resample_hidden_state(
+            worlds: list[tuple[int, Any]] = []
+            for _ in range(sims_per_cand):
+                w = resample_hidden_state(
                     self.ts,
                     state,
                     perspective=root_player_enum,
@@ -832,8 +1002,8 @@ class InformationSetTreeSearch:
                     card_probs=det_card_probs,
                     temperature=1.0,
                 )
-                for _ in range(sims_per_cand)
-            ]
+                worlds.append((next_world_id, w))
+                next_world_id += 1
 
             if self.cfg.batched:
                 # Warm top 2 plies 1 world at a time on Round 0 (batch size = len(remaining)),
@@ -849,6 +1019,7 @@ class InformationSetTreeSearch:
                             nodes=nodes,
                             root_snap=clean_root_snap,
                             use_virtual=False,
+                            world_hl_cache=world_hl_cache,
                         )
                         for cand, v in results:
                             root_visits[cand] += 1
@@ -866,6 +1037,7 @@ class InformationSetTreeSearch:
                         nodes=nodes,
                         root_snap=clean_root_snap,
                         use_virtual=(len(chunk) > 1),
+                        world_hl_cache=world_hl_cache,
                     )
                     for cand, v in results:
                         root_visits[cand] += 1
@@ -873,10 +1045,16 @@ class InformationSetTreeSearch:
                         budget_left -= 1
                     w_pos += len(chunk)
             else:
-                for w in worlds:
+                for wid, w in worlds:
                     for cand in remaining:
                         v = self._simulate_from_root_action(
-                            w, cand, root_player, nodes, root_snap=clean_root_snap
+                            w,
+                            cand,
+                            root_player,
+                            nodes,
+                            root_snap=clean_root_snap,
+                            world_id=wid,
+                            world_hl_cache=world_hl_cache,
                         )
                         root_visits[cand] += 1
                         root_val_sum[cand] += v
