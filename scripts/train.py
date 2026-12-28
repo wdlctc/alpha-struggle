@@ -213,8 +213,12 @@ def main() -> None:
     eval_ddp_shard = bool(train_cfg.get("eval_ddp_shard", True))
     eval_extra_anchors = list(train_cfg.get("eval_extra_anchors", []))
     save_every = int(train_cfg.get("save_every", 50))
-    # AlphaDefect plateau schedule: halve LR and double decisions_per_update at listed updates
+    # AlphaDefect plateau schedule: decay LR and double decisions_per_update at listed updates
     lr_halve_updates = set(int(u) for u in train_cfg.get("lr_halve_updates", []))
+    lr_decay_factor = float(train_cfg.get("lr_decay_factor", 0.5))
+    override_ema_decay_on_resume = bool(train_cfg.get("override_ema_decay_on_resume", False))
+    override_lr_on_resume = bool(train_cfg.get("override_lr_on_resume", False))
+    pfsp_seed_dir_cfg = train_cfg.get("pfsp_seed_dir", None)
     max_decisions_per_update = int(train_cfg.get("max_decisions_per_update", 131_072))
 
     model_cfg = ModelConfig(**cfg.get("model", {}))
@@ -252,15 +256,21 @@ def main() -> None:
 
     if args.resume:
         learner.load_checkpoint(args.resume, load_optimizer=True, load_ema=True, restore_counters=True)
+        if override_ema_decay_on_resume:
+            learner.ema.decay = float(ppo_cfg.ema_decay)
+        if override_lr_on_resume:
+            learner.optimizer.set_lrs(ppo_cfg.adam_lr, ppo_cfg.muon_lr)
         # Fast-forward batch doubling schedule for any halving updates already passed before resume
         for u_h in sorted(lr_halve_updates):
             if u_h <= learner.update_count:
                 decisions_per_update = min(max_decisions_per_update, decisions_per_update * 2)
         local_decisions = max(1, decisions_per_update // world_size)
         if is_main:
+            cur_adam, cur_muon = learner.optimizer.get_lrs()
             print(
                 f"[train] Resumed from {args.resume} at update={learner.update_count} "
                 f"(decisions_per_update={decisions_per_update:,}, "
+                f"adam_lr={cur_adam:.2e}, muon_lr={cur_muon:.2e}, ema_decay={learner.ema.decay:.6f}, "
                 f"late_war_scenario_ratio={late_war_scenario_ratio:.2f})"
             )
     elif args.init_weights:
@@ -328,8 +338,13 @@ def main() -> None:
     )
     # BUG-18: On --resume, re-seed PFSP strictly with checkpoints <= learner.update_count in recent window
     if args.resume:
+        seed_ckpt_dir = (
+            (Path(str(pfsp_seed_dir_cfg)) if Path(str(pfsp_seed_dir_cfg)).is_absolute() else ROOT / str(pfsp_seed_dir_cfg))
+            if pfsp_seed_dir_cfg
+            else (run_dir / "checkpoints")
+        )
         hist_ckpts = _select_resume_pfsp_checkpoints(
-            run_dir / "checkpoints",
+            seed_ckpt_dir,
             cur_update=learner.update_count,
             pool_max_size=pool_max_size,
             pool_add_every=pool_add_every,
@@ -351,7 +366,7 @@ def main() -> None:
             if is_main:
                 print(
                     f"[train] Re-seeded PFSP pool with {seeded} historical checkpoints "
-                    f"(<= u={learner.update_count}) from {run_dir / 'checkpoints'}"
+                    f"(<= u={learner.update_count}) from {seed_ckpt_dir}"
                 )
     # Seed PFSP pool with current weights
     pool.add_checkpoint(learner.raw_model.state_dict(), update_step=learner.update_count)
@@ -383,14 +398,15 @@ def main() -> None:
 
         u = learner.update_count
 
-        # AlphaDefect plateau schedule: halve LR + double batch size (up to cap)
+        # AlphaDefect plateau schedule: decay LR + double batch size (up to cap)
         if u in lr_halve_updates:
-            new_adam, new_muon = learner.optimizer.scale_lr(0.5)
+            new_adam, new_muon = learner.optimizer.scale_lr(lr_decay_factor)
             decisions_per_update = min(max_decisions_per_update, decisions_per_update * 2)
             local_decisions = max(1, decisions_per_update // world_size)
             if is_main:
                 print(
-                    f"[schedule] update={u}: halved LR (adam={new_adam:.2e}, muon={new_muon:.2e}) "
+                    f"[schedule] update={u}: scaled LR by {lr_decay_factor:g} "
+                    f"(adam={new_adam:.2e}, muon={new_muon:.2e}) "
                     f"& doubled batch -> {decisions_per_update:,} decisions/update"
                 )
 

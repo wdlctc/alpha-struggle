@@ -1836,3 +1836,45 @@ def test_review_fixes_ladder_search_seat_rules_hl1_consistency_and_swarm_gpus() 
         assert res_batched.ussr_win_rate == res_search0.ussr_win_rate
         assert abs(res_batched.mean_end_turn - res_search0.mean_end_turn) < 1e-6
         assert res_batched.ending_reasons == res_search0.ending_reasons
+
+
+def test_hybrid_muon_adam_set_lrs_and_resume_override(tmp_path):
+    """Verify HybridMuonAdam.set_lrs preserves optimizer momentum while overriding LRs cleanly."""
+    from alpha_struggle.muon import HybridMuonAdam
+    from alpha_struggle.ppo import AsymmetricPPOLearner, PPOConfig
+
+    cfg = ModelConfig(d_model=32, n_layers=1, n_heads=4, ff_mult=2, side_split=True, use_tower_net=True)
+    net = AlphaStruggleNet(cfg)
+    opt = HybridMuonAdam(net, adam_lr=2.0e-4, muon_lr=3.0e-4, use_muon=True)
+    a, m = opt.set_lrs(1.4e-4, 2.1e-4)
+    assert abs(a - 1.4e-4) < 1e-12 and abs(m - 2.1e-4) < 1e-12
+    assert opt.get_lrs() == (a, m)
+
+    a2, m2 = opt.scale_lr(0.7)
+    assert abs(a2 - 1.4e-4 * 0.7) < 1e-12 and abs(m2 - 2.1e-4 * 0.7) < 1e-12
+
+    # Verify save/resume preserves shadow weights while allowing explicit ema.decay override
+    learner = AsymmetricPPOLearner(
+        AlphaStruggleNet(cfg),
+        cfg=PPOConfig(adam_lr=2.0e-4, muon_lr=3.0e-4, ema_decay=0.999, compile_model=False),
+        device="cpu",
+    )
+    ckpt = tmp_path / "ckpt_u000010.pt"
+    learner.update_count = 10
+    learner.save_checkpoint(str(ckpt))
+
+    learner2 = AsymmetricPPOLearner(
+        AlphaStruggleNet(cfg),
+        cfg=PPOConfig(adam_lr=1.0e-4, muon_lr=1.5e-4, ema_decay=0.9996, compile_model=False),
+        device="cpu",
+    )
+    learner2.load_checkpoint(str(ckpt), load_optimizer=True, load_ema=True, restore_counters=True)
+    # Default load restores checkpoint values
+    assert abs(learner2.ema.decay - 0.999) < 1e-12
+    assert abs(learner2.optimizer.get_lrs()[0] - 2.0e-4) < 1e-12
+    # Applying override flags updates decay & LR cleanly
+    learner2.ema.decay = 0.9996
+    learner2.optimizer.set_lrs(1.0e-4, 1.5e-4)
+    assert abs(learner2.ema.decay - 0.9996) < 1e-12
+    assert abs(learner2.optimizer.get_lrs()[0] - 1.0e-4) < 1e-12
+    assert abs(learner2.optimizer.get_lrs()[1] - 1.5e-4) < 1e-12

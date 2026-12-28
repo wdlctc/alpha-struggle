@@ -228,6 +228,16 @@ class HybridMuonAdam:
             muon_lr = self.muon.lr
         return adam_lr, muon_lr
 
+    def set_lrs(self, adam_lr: float, muon_lr: float) -> tuple[float, float]:
+        for g in self.adam.param_groups:
+            g["lr"] = float(adam_lr)
+        out_adam = float(self.adam.param_groups[0]["lr"])
+        out_muon = 0.0
+        if self.muon is not None:
+            self.muon.set_lr(float(muon_lr))
+            out_muon = self.muon.lr
+        return out_adam, out_muon
+
     def get_lrs(self) -> tuple[float, float]:
         adam_lr = float(self.adam.param_groups[0]["lr"])
         muon_lr = self.muon.lr if self.muon is not None else 0.0
