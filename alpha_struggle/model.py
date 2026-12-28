@@ -62,6 +62,7 @@ from .features import (
     OBS_FEAT_LAST_PLAY,
     OBS_FEAT_OPS_BUDGET,
     OBS_FEAT_OWN_KNOWN,
+    OBS_FEAT_RELATIVE_EFFECTS,
     OPS_BUDGET_DIM,
     POOLED_CARD_SLOTS,
     REGION_FEAT_DIM,
@@ -349,8 +350,18 @@ class AlphaStruggleNet(nn.Module):
         self.glob_feat_proj = nn.Linear(GLOBAL_FEAT_DIM, d)
 
         # Optional v8 appended observation projections (OPS_BUDGET / LAST_PLAY)
+        # Precompute static boolean flags so PyTorch 2.5 torch.compile(dynamic=True)
+        # never wraps self.cfg.obs_features as a SymInt inside bitwise `&` operations.
         has_ops_budget = bool(self.cfg.obs_features & OBS_FEAT_OPS_BUDGET)
         has_last_play = bool(self.cfg.obs_features & OBS_FEAT_LAST_PLAY)
+        self._has_ops_budget = has_ops_budget
+        self._has_last_play = has_last_play
+        self._has_extra_obs = has_ops_budget or has_last_play
+        self._has_own_known = bool(self.cfg.obs_features & OBS_FEAT_OWN_KNOWN)
+        self._has_relative_effects = bool(self.cfg.obs_features & OBS_FEAT_RELATIVE_EFFECTS)
+        self._expected_obs_width = get_obs_width(self.cfg.obs_features)
+        self._feature_version_ge2 = int(self.cfg.feature_version) >= 2
+        self._static_all_cards = self._feature_version_ge2 and (int(self.cfg.max_attended_cards) >= NUM_CARDS)
         self._glob_extra_dim = (OPS_BUDGET_DIM if has_ops_budget else 0) + (
             LAST_PLAY_GLOB_DIM if has_last_play else 0
         )
@@ -643,19 +654,18 @@ class AlphaStruggleNet(nn.Module):
         B = obs.shape[0]
         device = obs.device
         dtype = obs.dtype
-        fv = self.cfg.feature_version
-        obs_feat = self.cfg.obs_features
-        own_known = bool(obs_feat & OBS_FEAT_OWN_KNOWN)
+        fv = 2 if self._feature_version_ge2 else 1
+        own_known = self._has_own_known
 
-        has_extra_obs = bool(obs_feat & (OBS_FEAT_OPS_BUDGET | OBS_FEAT_LAST_PLAY))
-        if has_extra_obs:
-            expected_w = get_obs_width(obs_feat)
-            if obs.shape[-1] < expected_w:
+        if self._has_extra_obs:
+            if obs.shape[-1] < self._expected_obs_width:
                 raise ValueError(
-                    f"Observation width {obs.shape[-1]} < required {expected_w} for obs_features={obs_feat}"
+                    f"Observation width {obs.shape[-1]} < required {self._expected_obs_width} for obs_features={self.cfg.obs_features}"
                 )
             board, cards, glob, ops_budget, last_play_country, last_play_glob = split_obs_with_extras(
-                obs, obs_features=obs_feat
+                obs,
+                has_ops_budget=self._has_ops_budget,
+                has_last_play=self._has_last_play,
             )
         else:
             board, cards, glob = split_raw_obs(obs)  # (B, 84, 26), (B, 110, 14), (B, 100)
@@ -721,7 +731,7 @@ class AlphaStruggleNet(nn.Module):
                 self.card_side,
                 self.card_is_scoring,
                 feature_version=fv,
-                obs_features=obs_feat,
+                has_relative_effects=self._has_relative_effects,
             )
             card_e = card_e + self.card_event_status_proj(card_event_status)
         card_belief_t: torch.Tensor | None = None
@@ -780,7 +790,7 @@ class AlphaStruggleNet(nn.Module):
                 self.card_is_scoring.to(dtype),
                 self.card_defcon_static.to(dtype),
                 self.card_side,
-                obs_features=obs_feat,
+                has_relative_effects=self._has_relative_effects,
             )
             glob_vec = glob_vec + self.ar_slack_proj(ar_slack)
         glob_e = glob_vec.unsqueeze(1)  # (B, 1, d)
@@ -794,7 +804,7 @@ class AlphaStruggleNet(nn.Module):
         # 6. Select up to max_attended_cards salient cards to enter Transformer attention
         fixed_len = 1 + NUM_REGIONS + NUM_COUNTRIES + NUM_CARD_POOLS
         d_model = card_e.shape[-1]
-        static_all_cards = (fv >= 2) and (self.cfg.max_attended_cards >= NUM_CARDS)
+        static_all_cards = self._static_all_cards
         if static_all_cards:
             sal_card_e = card_e  # (B, 110, d)
             pad_mask: torch.Tensor | None = None

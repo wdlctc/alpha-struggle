@@ -142,6 +142,9 @@ def split_raw_obs(obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.
 def split_obs_with_extras(
     obs: torch.Tensor,
     obs_features: int = 0,
+    *,
+    has_ops_budget: bool | None = None,
+    has_last_play: bool | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -166,14 +169,17 @@ def split_obs_with_extras(
     board, cards, glob = split_raw_obs(obs)
     at = BASE_OBS_SIZE
 
+    use_ops_budget = bool(obs_features & OBS_FEAT_OPS_BUDGET) if has_ops_budget is None else bool(has_ops_budget)
+    use_last_play = bool(obs_features & OBS_FEAT_LAST_PLAY) if has_last_play is None else bool(has_last_play)
+
     ops_budget: torch.Tensor | None = None
-    if obs_features & OBS_FEAT_OPS_BUDGET:
+    if use_ops_budget:
         ops_budget = obs[..., at : at + OPS_BUDGET_DIM]
         at += OPS_BUDGET_DIM
 
     last_play_country: torch.Tensor | None = None
     last_play_glob: torch.Tensor | None = None
-    if obs_features & OBS_FEAT_LAST_PLAY:
+    if use_last_play:
         lp = obs[..., at : at + LAST_PLAY_WIDTH]
         opp_delta = lp[..., 0:NUM_COUNTRIES]
         my_delta = lp[..., NUM_COUNTRIES : 2 * NUM_COUNTRIES]
@@ -601,6 +607,8 @@ def compute_card_event_status(
     card_is_scoring: torch.Tensor,
     feature_version: int = 1,
     obs_features: int = 0,
+    *,
+    has_relative_effects: bool | None = None,
 ) -> torch.Tensor:
     """Compute exact 4-dim per-card event cancellation & prerequisite status `(B, 110, 4)` from public state.
 
@@ -646,7 +654,12 @@ def compute_card_event_status(
     marshall_played = eff(3)
     warsaw_played = eff(4)
     # Under RELATIVE_EFFECTS, pair {14: QUAGMIRE_ACTIVE, 15: BEAR_TRAP_ACTIVE} is swapped for USSR
-    if obs_features & OBS_FEAT_RELATIVE_EFFECTS:
+    use_rel_eff = (
+        bool(obs_features & OBS_FEAT_RELATIVE_EFFECTS)
+        if has_relative_effects is None
+        else bool(has_relative_effects)
+    )
+    if use_rel_eff:
         quagmire_active = torch.where(i_am_us, eff(14), eff(15))
     else:
         quagmire_active = eff(14)
@@ -757,6 +770,8 @@ def compute_ar_slack_globals(
     card_defcon_static: torch.Tensor,
     card_side: torch.Tensor,
     obs_features: int = 0,
+    *,
+    has_relative_effects: bool | None = None,
 ) -> torch.Tensor:
     """Compute 6 explicit public hand-budget & AR-slack scalars `(B, 6)` (Tier 1C).
 
@@ -830,7 +845,12 @@ def compute_ar_slack_globals(
     has_space_attempt = (my_space_int < 7.5) & (space_used < max_attempts - 0.5)
 
     # Effective Ops for Space Race (Containment/Brezhnev +1 capped at 4, Red Scare/Purge -1 floored at 1)
-    if obs_features & OBS_FEAT_RELATIVE_EFFECTS:
+    use_rel_eff = (
+        bool(obs_features & OBS_FEAT_RELATIVE_EFFECTS)
+        if has_relative_effects is None
+        else bool(has_relative_effects)
+    )
+    if use_rel_eff:
         my_raise = glob[:, 12 + 6] > 0.5
         my_purge = glob[:, 12 + 7] > 0.5
     else:
