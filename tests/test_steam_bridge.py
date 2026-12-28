@@ -8815,6 +8815,25 @@ def test_us_quagmire_modal_accepts_playdek_bear_trap_title():
     assert '("breaktrap", "dragcardtotarget", "scoringcardsignore", "quagmire")' in us_src
 
 
+def test_main_menu_classified_when_play_offline_tooltip_covers_text():
+    """Hovering PLAY OFFLINE on Main Menu pops up 'Play an offline game against the computer.'
+    over the word OFFLINE ('PLAY OF...'). classify_playdek_screen must still return 'main_menu'."""
+    from alpha_struggle.steam_bridge.playdek_menu import classify_playdek_screen
+
+    lines = [
+        "TWILIGHT STRUGGLE",
+        "The Cold War, 1945 - 1989",
+        "PLAY OF",
+        "Play an offline game against the computer.",
+        "PLAY ONLINE",
+        "SETTINGS",
+        "PLAYDEK NEWSLETTER",
+        "EXIT",
+    ]
+    assert classify_playdek_screen(lines) == "main_menu"
+
+
+
 
 
 

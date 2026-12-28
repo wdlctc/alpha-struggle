@@ -123,7 +123,10 @@ def classify_playdek_screen(lines: list[str]) -> str:
         return "online_menu"
     if "creategame" in flat and "rating" not in flat and ("offlinegamelist" in flat or ("gamelist" in flat and "online" not in flat) or "tutorial" in flat):
         return "offline_game_list"
-    if "playoffline" in flat and ("playonline" in flat or "options" in flat or "credits" in flat):
+    if (
+        "playoffline" in flat
+        or ("playonline" in flat and ("settings" in flat or "playdeknewsletter" in flat or "playanofflinegame" in flat))
+    ) and ("playonline" in flat or "options" in flat or "credits" in flat or "settings" in flat):
         return "main_menu"
     # Card preview text (e.g. Formosan Resolution*, Wargames, Red Scare) mentions "Final Scoring" / "Victory"
     # while still live in-game with PLAYER HAND / NEXT PROJECT / Game Log / Waiting for Opponent visible!
@@ -354,7 +357,7 @@ def create_new_offline_game(
         log_fn(f"[menu:create {step+1}/{max_steps}] screen={screen}")
 
         if screen == "main_menu":
-            xy = _find_text_xy(items, ("play offline",)) or (0.180, 0.620)
+            xy = _find_text_xy(items, ("play offline", "play an offline", "play of")) or (0.180, 0.710)
             _click(hud_url, xy[0], xy[1], "Main Menu -> PLAY OFFLINE")
             time.sleep(1.0)
             continue
