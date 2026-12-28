@@ -81,7 +81,7 @@ train:
   pfsp_uniform_mix: 0.05
   pfsp_seat_aware: true
   pfsp_per_game_pin: true
-  pfsp_active_slots: 4
+  pfsp_active_slots: 2
   pfsp_opp_temp: 1.0
   obs_features: 4
   gamma: 1.0
