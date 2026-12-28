@@ -103,6 +103,17 @@ def invite_friend_and_create_online_game(
             time.sleep(1.8)
             continue
 
+        # 2B. Playdek ONLINE LOGIN screen (credentials pre-filled with Remember Password) -> click LOGIN
+        if "onlinelogin" in all_flat and "rememberpassword" in all_flat:
+            login_btn = next(
+                (cxy for t, _, cxy in items if _flat(t) == "login" and float(cxy[0]) >= 0.65 and float(cxy[1]) >= 0.85),
+                [0.840, 0.930],
+            )
+            print(f"[online_invite] Online Login screen -> clicking LOGIN {login_btn}", flush=True)
+            _req(f"{hud_url}/api/click_norm", {"nx": float(login_btn[0]), "ny": float(login_btn[1]), "label": "Playdek Online Login"})
+            time.sleep(2.5)
+            continue
+
         # 3. Online Create Game screen -> select side, invite friend, click CREATE GAME!
         if "onlinecreategame" in all_flat or ("creategame" in all_flat and "choosesides" in all_flat):
             # 3A. Ensure our side is selected (USSR = right bear slot, US = left eagle slot)
