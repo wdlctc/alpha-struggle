@@ -100,6 +100,6 @@ train:
   eval_rotate_stride: 0
   eval_ddp_shard: true
   eval_opponents: ["e8_300m", "e8_1b", "e8_13b_1539", "e81_b6_1573", "e9_20b_1636"]
-  save_every: 500
-  lr_halve_updates: [1001, 2200]
+  save_every: 200
+  lr_halve_updates: [1001, 2000]
   max_decisions_per_update: 131072
