@@ -781,7 +781,8 @@ class AlphaStruggleNet(nn.Module):
             else:
                 glob_extra = ops_budget if ops_budget is not None else last_play_glob
             assert glob_extra is not None
-            glob_vec = glob_vec + self.glob_extra_proj(glob_extra)
+            # Explicit dtype cast avoids PyTorch 2.5 Inductor fusing Float32 + BF16 Linear into invalid addmm
+            glob_vec = glob_vec + self.glob_extra_proj(glob_extra).to(glob_vec.dtype)
         if self.cfg.use_ar_slack_globals:
             ar_slack = compute_ar_slack_globals(
                 cards,
@@ -792,7 +793,7 @@ class AlphaStruggleNet(nn.Module):
                 self.card_side,
                 has_relative_effects=self._has_relative_effects,
             )
-            glob_vec = glob_vec + self.ar_slack_proj(ar_slack)
+            glob_vec = glob_vec + self.ar_slack_proj(ar_slack).to(glob_vec.dtype)
         glob_e = glob_vec.unsqueeze(1)  # (B, 1, d)
 
         # Optional recycling delta injection (second pass)
