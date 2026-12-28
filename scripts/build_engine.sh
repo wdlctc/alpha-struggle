@@ -18,6 +18,12 @@ if [[ -d "${ROOT_DIR}/.venv/bin" ]]; then
     export PATH="${ROOT_DIR}/.venv/bin:${PATH}"
 fi
 
+SET_STATE_PATCH="${ROOT_DIR}/patches/deepstruggle_set_state_refresh.patch"
+if [[ -f "${SET_STATE_PATCH}" ]] && git -C "${DS_DIR}" apply --check "${SET_STATE_PATCH}" >/dev/null 2>&1; then
+    echo "[build_engine] Applying set_state refresh patch..."
+    git -C "${DS_DIR}" apply "${SET_STATE_PATCH}"
+fi
+
 OS_NAME="$(uname -s)"
 EXTRA_CMAKE_ARGS=()
 if [[ "${OS_NAME}" == "Darwin" ]]; then

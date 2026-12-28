@@ -20,12 +20,15 @@ import torch.nn as nn
 def select_muon_params(
     net: nn.Module,
     min_dim: int = 64,
+    exclude_glob_proj: bool = False,
 ) -> list[tuple[str, nn.Parameter, int]]:
     """Select hidden 2D weight matrices for Muon: `[(name, param, n_chunks)]`.
 
     Excludes:
       - Final linear layer of any `nn.Sequential` head or `_CandidateScorer.out`
       - Embeddings, LayerNorms, biases, 1D parameters, and projections with `min(shape) < min_dim`
+      - When `exclude_glob_proj=True`, modules whose name ends with `glob_feat_proj` or
+        `glob_extra_proj` (routing heterogeneous raw global input projections to AdamW)
     Splits `nn.MultiheadAttention.in_proj_weight` into 3 equal Q/K/V chunks along dim 0.
     """
     excluded_modules: set[str] = set()
@@ -36,6 +39,8 @@ def select_muon_params(
                 excluded_modules.add(lins[-1])
         if hasattr(m, "out") and isinstance(getattr(m, "out"), nn.Linear):
             excluded_modules.add(f"{mn}.out" if mn else "out")
+        if exclude_glob_proj and mn.endswith(("glob_feat_proj", "glob_extra_proj")):
+            excluded_modules.add(mn)
 
     selected: list[tuple[str, nn.Parameter, int]] = []
     seen: set[int] = set()
@@ -110,19 +115,26 @@ class Muon:
             if not active:
                 continue
             chunks = []
+            has_grads: list[torch.Tensor] = []
             for name, p, k in active:
                 g = torch.nan_to_num(p.grad.float(), nan=0.0, posinf=0.0, neginf=0.0)
+                # Purely on-device zero-grad guard (zero host sync): skip momentum/weight updates
+                # when a parameter's gradient is identically zero (e.g. `zero_touch` on single-side batch).
+                has_grad = g.abs().amax() > 0
+                has_grads.append(has_grad)
                 buf = self.buf[name]
-                buf.lerp_(g, 1.0 - mu)
+                new_buf = torch.where(has_grad, buf.lerp(g, 1.0 - mu), buf)
+                buf.copy_(new_buf)
                 u = g.lerp(buf, mu) if self.nesterov else buf
                 chunks.append(u.view(k, m, n))
             orth = newton_schulz_orthogonalize(torch.cat(chunks, dim=0), steps=self.ns_steps)
             step_scale = -self.lr * self.rms * (max(m, n) ** 0.5)
             off = 0
-            for _name, p, k in active:
+            for (_name, p, k), has_grad in zip(active, has_grads):
+                has_grad_f = has_grad.to(p.dtype)
                 if self.weight_decay > 0.0:
-                    p.mul_(1.0 - self.lr * self.weight_decay)
-                update = orth[off : off + k].reshape(p.shape).to(p.dtype)
+                    p.mul_(1.0 - has_grad_f * (self.lr * self.weight_decay))
+                update = orth[off : off + k].reshape(p.shape).to(p.dtype) * has_grad_f
                 p.add_(update, alpha=step_scale)
                 off += k
 
@@ -163,13 +175,28 @@ class HybridMuonAdam:
         adam_eps: float = 1e-5,
         weight_decay: float = 0.0,
         muon_momentum: float = 0.95,
+        exclude_glob_proj: bool = False,
     ):
         self.use_muon = bool(use_muon)
-        muon_items = select_muon_params(net) if self.use_muon else []
+        self.exclude_glob_proj = bool(exclude_glob_proj)
+        muon_items = (
+            select_muon_params(net, exclude_glob_proj=self.exclude_glob_proj)
+            if self.use_muon
+            else []
+        )
         muon_ids = {id(p) for _, p, _ in muon_items}
         adam_params = [p for p in net.parameters() if p.requires_grad and id(p) not in muon_ids]
 
-        self.muon = Muon(muon_items, lr=muon_lr, momentum=muon_momentum) if muon_items else None
+        self.muon = (
+            Muon(
+                muon_items,
+                lr=muon_lr,
+                momentum=muon_momentum,
+                weight_decay=weight_decay,
+            )
+            if muon_items
+            else None
+        )
         use_fused = bool(adam_params) and all(p.is_cuda for p in adam_params)
         self.adam = torch.optim.AdamW(
             adam_params,

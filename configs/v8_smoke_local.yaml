@@ -1,0 +1,105 @@
+# AlphaStruggle v8 Local Smoke Test (MacBook M3 Pro MPS / CPU)
+# Exercises ALL v8 architecture, observation, belief-v2, PFSP-pin, Practice-v2, and PPO-v8 code paths in 4 updates.
+seed: 2042
+device: auto
+
+model:
+  d_model: 64
+  n_layers: 2
+  n_heads: 4
+  ff_mult: 2
+  max_attended_cards: 32
+  separate_macro_micro: true
+  use_consequences: true
+  use_entity_identities: true
+  use_privileged_critic: true
+  priv_dropout: 0.25
+  use_hl_gauss: true
+  hl_bins: 64
+  hl_min: -1.5
+  hl_max: 1.5
+  hl_detach_trunk: false
+  use_opp_hand_aux: true
+  recycle: false
+  side_split: true
+  use_card_defcon_features: true
+  use_card_event_status: true
+  use_card_belief: true
+  use_per_card_opp_hand_head: true
+  # v8 upgrades
+  feature_version: 2
+  obs_features: 63494
+  use_tower_net: true
+  use_graph_attn_bias: true
+  use_ar_slack_globals: true
+  use_unattended_card_norm: true
+  use_public_critic_head: true
+  use_belief_recycling: false
+
+ppo:
+  clip_eps: 0.2
+  ppo_epochs: 2
+  minibatch_size: 128
+  grad_accum_steps: 2
+  target_kl: 0.03
+  value_loss_coef: 0.5
+  hl_value_loss_coef: 0.25
+  opp_hand_aux_coef: 0.25
+  pub_critic_distill_coef: 0.25
+  ent_coef_macro: 0.025
+  ent_coef_micro: 0.008
+  ent_anneal_start_update: 1
+  ent_anneal_end_update: 4
+  ent_min_scale: 0.40
+  ent_min_scale_us: 0.50
+  ent_min_scale_ussr: 0.40
+  max_grad_norm: 1.0
+  separate_adv_norm: true
+  per_side_adv_norm: true
+  per_side_grad_clip: true
+  adam_lr: 2.0e-4
+  muon_lr: 3.0e-4
+  use_muon: true
+  muon_exclude_glob_proj: true
+  weight_decay: 1.0e-4
+  ema_decay: 0.99
+  ema_warmup_steps: 5
+  ema_per_opt_step: true
+  ema_smooth_warmup: true
+  drop_incomplete_accum_chunks: true
+  use_bf16: false
+  compile_model: false
+
+train:
+  total_updates: 4
+  decisions_per_update: 512
+  num_envs_per_rank: 16
+  self_play_ratio: 0.50
+  pfsp_uniform_mix: 0.05
+  pfsp_seat_aware: true
+  pfsp_per_game_pin: true
+  pfsp_active_slots: 4
+  pfsp_opp_temp: 1.0
+  obs_features: 63494
+  gamma: 1.0
+  gae_lambda: 0.95
+  two_timescale_gae: true
+  macro_lambda: 0.95
+  cut_micro_at_macro: true
+  smdp_ar_aligned: true
+  practice_ratio: 0.25
+  practice_capacity: 64
+  practice_v2: true
+  late_war_scenario_ratio: 0.0
+  pool_add_every: 2
+  pool_max_size: 8
+  eval_every: 4
+  eval_seed_pairs: 2
+  eval_batch_envs: 4
+  eval_seed_offset: 920000
+  eval_rotate_stride: 0
+  eval_ddp_shard: true
+  eval_opponents: ["heuristic"]
+  save_every: 4
+  lr_halve_updates: []
+  max_decisions_per_update: 1024

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -93,6 +93,31 @@ class StaticContentTables:
     card_feature_names: tuple[str, ...]
     card_defcon_static: np.ndarray   # (110, 2) float32
     card_defcon_static_names: tuple[str, ...] = CARD_DEFCON_STATIC_NAMES
+    true_adjacency: np.ndarray = field(
+        default_factory=lambda: np.zeros((NUM_COUNTRIES, NUM_COUNTRIES), dtype=np.float32)
+    )
+    country_hop_dist: np.ndarray = field(
+        default_factory=lambda: np.full((NUM_COUNTRIES, NUM_COUNTRIES), 3, dtype=np.int64)
+    )
+
+
+def _all_pairs_clipped_hops(adj_lists: list[list[int]], n: int, max_hop: int = 3) -> np.ndarray:
+    """Compute exact all-pairs shortest-path hop distance matrix `(n, n)` int64 clipped to `[0..max_hop]`."""
+    dist = np.full((n, n), max_hop, dtype=np.int64)
+    for src in range(n):
+        dist[src, src] = 0
+        q: deque[int] = deque([src])
+        while q:
+            u = q.popleft()
+            du = int(dist[src, u])
+            if du >= max_hop - 1:
+                continue
+            nd = du + 1
+            for v in adj_lists[u]:
+                if dist[src, v] > nd:
+                    dist[src, v] = nd
+                    q.append(v)
+    return dist
 
 
 def _shortest_hops(adj: list[list[int]], seeds: list[int], n: int) -> np.ndarray:
@@ -110,8 +135,21 @@ def _shortest_hops(adj: list[list[int]], seeds: list[int], n: int) -> np.ndarray
     return dist
 
 
-def build_static_content_tables(rules_dir: Path | None = None) -> StaticContentTables:
-    """Build deterministic static content tables from `rules/map.json` and `rules/cards.json`."""
+def build_static_content_tables(
+    rules_dir: Path | None = None,
+    use_fixed_adjacency: bool = False,
+) -> StaticContentTables:
+    """Build deterministic static content tables from `rules/map.json` and `rules/cards.json`.
+
+    Args:
+        rules_dir: Optional directory containing `map.json` and `cards.json`.
+        use_fixed_adjacency: When False (default, v1-v7 backward compatibility), preserves legacy
+            `neighbors` key behavior so v1-v7 static `country_table` stays bit-exact. When True
+            (v8 / `feature_version >= 2`), reads `neighbours` (restoring all 224 directed borders,
+            `degree_norm`, `bg_neighbors_norm`, `us_hop_inv`, and `ussr_hop_inv`).
+            Regardless of this flag, `true_adjacency` (224 nonzeros) and `country_hop_dist`
+            `(84, 84) int64` clipped to `{0, 1, 2, 3}` are always computed from the true map graph.
+    """
     rdir = rules_dir or (DEEPSTRUGGLE_ROOT / "rules")
     with (rdir / "map.json").open("r", encoding="utf-8") as f:
         map_data = json.load(f)
@@ -136,6 +174,8 @@ def build_static_content_tables(rules_dir: Path | None = None) -> StaticContentT
 
     adj_mat = np.zeros((NUM_COUNTRIES, NUM_COUNTRIES), dtype=np.float32)
     adj_lists: list[list[int]] = [[] for _ in range(NUM_COUNTRIES)]
+    true_adj_mat = np.zeros((NUM_COUNTRIES, NUM_COUNTRIES), dtype=np.float32)
+    true_adj_lists: list[list[int]] = [[] for _ in range(NUM_COUNTRIES)]
     us_adj_ids: list[int] = []
     ussr_adj_ids: list[int] = []
     country_region = np.zeros(NUM_COUNTRIES, dtype=np.int64)
@@ -149,26 +189,52 @@ def build_static_content_tables(rules_dir: Path | None = None) -> StaticContentT
         reg = c["region"]
         country_region[cid] = int(reg) if isinstance(reg, int) else REGION_NAME_TO_ID[reg]
         sp_adj = str(c.get("superpower_adjacent") or "").upper()
-        for nb in c.get("neighbors", []):
+
+        # Always populate true adjacency from 'neighbours' (or 'neighbors')
+        for nb in (c.get("neighbours") or c.get("neighbors") or []):
             if isinstance(nb, int):
                 if 0 <= nb < NUM_COUNTRIES:
-                    adj_mat[cid, nb] = 1.0
-                    adj_lists[cid].append(nb)
+                    true_adj_mat[cid, nb] = 1.0
+                    true_adj_lists[cid].append(nb)
             else:
                 if nb in name_to_id:
                     nid = name_to_id[nb]
-                    adj_mat[cid, nid] = 1.0
-                    adj_lists[cid].append(nid)
-                elif nb.upper() in ("USA", "US"):
+                    true_adj_mat[cid, nid] = 1.0
+                    true_adj_lists[cid].append(nid)
+                elif use_fixed_adjacency and nb.upper() in ("USA", "US"):
                     sp_adj = "USA"
-                elif nb.upper() == "USSR":
+                elif use_fixed_adjacency and nb.upper() == "USSR":
                     sp_adj = "USSR"
+
+        if use_fixed_adjacency:
+            adj_mat[cid] = true_adj_mat[cid]
+        else:
+            for nb in c.get("neighbors", []):
+                if isinstance(nb, int):
+                    if 0 <= nb < NUM_COUNTRIES:
+                        adj_mat[cid, nb] = 1.0
+                        adj_lists[cid].append(nb)
+                else:
+                    if nb in name_to_id:
+                        nid = name_to_id[nb]
+                        adj_mat[cid, nid] = 1.0
+                        adj_lists[cid].append(nid)
+                    elif nb.upper() in ("USA", "US"):
+                        sp_adj = "USA"
+                    elif nb.upper() == "USSR":
+                        sp_adj = "USSR"
+
         if sp_adj in ("USA", "US"):
             us_adj_ids.append(cid)
         elif sp_adj == "USSR":
             ussr_adj_ids.append(cid)
 
-    # Ensure symmetry
+    # Ensure symmetry for both true_adjacency and active adjacency
+    true_adj_mat = np.maximum(true_adj_mat, true_adj_mat.T)
+    for i in range(NUM_COUNTRIES):
+        true_adj_lists[i] = np.flatnonzero(true_adj_mat[i] > 0).tolist()
+    country_hop_dist = _all_pairs_clipped_hops(true_adj_lists, NUM_COUNTRIES, max_hop=3)
+
     adj_mat = np.maximum(adj_mat, adj_mat.T)
     for i in range(NUM_COUNTRIES):
         adj_lists[i] = np.flatnonzero(adj_mat[i] > 0).tolist()
@@ -323,4 +389,6 @@ def build_static_content_tables(rules_dir: Path | None = None) -> StaticContentT
         country_feature_names=country_feature_names,
         card_feature_names=card_feature_names,
         card_defcon_static=card_defcon_static,
+        true_adjacency=true_adj_mat,
+        country_hop_dist=country_hop_dist,
     )

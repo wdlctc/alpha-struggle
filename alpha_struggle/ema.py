@@ -12,9 +12,16 @@ import torch.nn as nn
 class ModelEMA:
     """Maintains an exponential moving average of model parameters (decay = 0.999 in AlphaDefect)."""
 
-    def __init__(self, model: nn.Module, decay: float = 0.999, warmup_steps: int = 0):
+    def __init__(
+        self,
+        model: nn.Module,
+        decay: float = 0.999,
+        warmup_steps: int = 0,
+        smooth_warmup: bool = False,
+    ):
         self.decay = float(decay)
         self.warmup_steps = int(warmup_steps)
+        self.smooth_warmup = bool(smooth_warmup)
         self.updates = 0
         self.shadow: dict[str, torch.Tensor] = {
             k: v.detach().float().clone()
@@ -25,7 +32,9 @@ class ModelEMA:
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         self.updates += 1
-        if self.warmup_steps > 0 and self.updates < self.warmup_steps:
+        if self.smooth_warmup:
+            eff_decay = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+        elif self.warmup_steps > 0 and self.updates < self.warmup_steps:
             eff_decay = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
         else:
             eff_decay = self.decay
@@ -61,6 +70,7 @@ class ModelEMA:
         return {
             "decay": self.decay,
             "warmup_steps": self.warmup_steps,
+            "smooth_warmup": self.smooth_warmup,
             "updates": self.updates,
             "shadow": {k: v.detach().cpu() for k, v in self.shadow.items()},
         }
@@ -68,6 +78,7 @@ class ModelEMA:
     def load_state_dict(self, state: dict) -> None:
         self.decay = float(state.get("decay", self.decay))
         self.warmup_steps = int(state.get("warmup_steps", self.warmup_steps))
+        self.smooth_warmup = bool(state.get("smooth_warmup", self.smooth_warmup))
         self.updates = int(state.get("updates", 0))
         for k, v in (state.get("shadow") or {}).items():
             if k in self.shadow:

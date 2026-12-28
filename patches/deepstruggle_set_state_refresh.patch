@@ -1,0 +1,12 @@
+diff --git a/bindings/ts_bindings.cpp b/bindings/ts_bindings.cpp
+index b3e898d..9492f19 100644
+--- a/bindings/ts_bindings.cpp
++++ b/bindings/ts_bindings.cpp
+@@ -3030,6 +3030,7 @@ NB_MODULE(ts_engine, m) {
+             if (idx >= self.num_envs) throw nb::index_error("env index out of range");
+             self.slots[idx] = ts::CachedState(s);
+             self.seat(idx);   // the position's seats are this env's models, whoever saved it
++            self.refresh_single(idx);
+         }, nb::arg("idx"), nb::arg("state"))
+         .def("compute_useful_actions_potentials", [](VectorizedBatchRunner& self, const std::vector<int8_t>& acting_players) {
+             size_t n = self.num_envs;

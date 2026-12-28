@@ -1,0 +1,108 @@
+# AlphaStruggle v8 Ablation Step +1 (4x H100 80GB | 8,000 updates | Tier 1A: Pinned Seat-Aware PFSP + US Entropy Floor)
+# Diff vs v8_0_base:
+#   + train.pfsp_per_game_pin: true
+#   + train.pfsp_seat_aware: true
+#   + train.pfsp_active_slots: 4
+#   + ppo.ent_min_scale_us: 0.50, ppo.ent_min_scale_ussr: 0.40
+seed: 2080
+device: cuda
+
+model:
+  d_model: 384
+  n_layers: 8
+  n_heads: 6
+  ff_mult: 4
+  max_attended_cards: 40
+  separate_macro_micro: true
+  use_consequences: true
+  use_entity_identities: true
+  use_privileged_critic: true
+  priv_dropout: 0.1
+  use_hl_gauss: true
+  hl_bins: 128
+  hl_min: -1.5
+  hl_max: 1.5
+  hl_detach_trunk: false
+  use_opp_hand_aux: true
+  recycle: false
+  side_split: true
+  use_card_defcon_features: true
+  use_card_event_status: true
+  use_card_belief: true
+  use_per_card_opp_hand_head: true
+  feature_version: 2
+  obs_features: 4
+  use_tower_net: true
+  use_graph_attn_bias: false
+  use_ar_slack_globals: false
+  use_unattended_card_norm: false
+  use_public_critic_head: false
+  use_belief_recycling: false
+
+ppo:
+  clip_eps: 0.2
+  ppo_epochs: 2
+  minibatch_size: 1024
+  grad_accum_steps: 2
+  target_kl: 0.03
+  value_loss_coef: 0.5
+  hl_value_loss_coef: 0.25
+  opp_hand_aux_coef: 0.25
+  pub_critic_distill_coef: 0.25
+  ent_coef_macro: 0.025
+  ent_coef_micro: 0.008
+  ent_anneal_start_update: 4000
+  ent_anneal_end_update: 8000
+  ent_min_scale: 0.40
+  ent_min_scale_us: 0.50
+  ent_min_scale_ussr: 0.40
+  max_grad_norm: 1.0
+  separate_adv_norm: true
+  per_side_adv_norm: false
+  per_side_grad_clip: false
+  adam_lr: 2.0e-4
+  muon_lr: 3.0e-4
+  use_muon: true
+  muon_exclude_glob_proj: false
+  weight_decay: 0.0
+  ema_decay: 0.999
+  ema_warmup_steps: 100
+  ema_per_opt_step: false
+  ema_smooth_warmup: false
+  drop_incomplete_accum_chunks: true
+  use_bf16: true
+  compile_model: true
+
+train:
+  total_updates: 8000
+  decisions_per_update: 65536
+  num_envs_per_rank: 512
+  self_play_ratio: 0.70
+  pfsp_uniform_mix: 0.05
+  pfsp_seat_aware: true
+  pfsp_per_game_pin: true
+  pfsp_active_slots: 4
+  pfsp_opp_temp: 1.0
+  obs_features: 4
+  gamma: 1.0
+  gae_lambda: 0.95
+  two_timescale_gae: true
+  macro_lambda: 0.95
+  cut_micro_at_macro: true
+  smdp_ar_aligned: false
+  practice_ratio: 0.25
+  practice_capacity: 512
+  practice_v2: false
+  late_war_scenario_ratio: 0.0
+  pool_add_every: 120
+  pool_max_size: 64
+  eval_every: 400
+  eval_seed_pairs: 100
+  eval_batch_envs: 50
+  eval_seed_offset: 920000
+  eval_rotate_stride: 50
+  eval_ddp_shard: true
+  eval_opponents: ["e8_13b_1539", "e81_b6_1573", "e9_20b_1636"]
+  save_every: 400
+  lr_halve_updates: [4000]
+  max_decisions_per_update: 131072

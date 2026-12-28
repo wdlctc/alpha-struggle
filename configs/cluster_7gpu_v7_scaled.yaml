@@ -1,8 +1,8 @@
-# AlphaStruggle v7 (7x H100 80GB | Scaled 37M Side-Split + Public Bayesian Card-Counting + Anti-Plateau Schedule):
+# AlphaStruggle v7 (7x H100 80GB | Scaled 41.4M Side-Split + Public Bayesian Card-Counting + Anti-Plateau Schedule):
 #   Designed directly to break ALL 4 empirical bottlenecks diagnosed from v6 (1,825.9 Elo):
 #     1. Model Capacity Scale-Up (2.4x v6):
 #          d_model=384, n_layers=8, n_heads=6 (64/head), ff_mult=4 (1536), max_attended_cards=40
-#          -> ~18.5M/tower x 2 (US + USSR side_split) = ~37.0M total params, breaking v6's vf_loss=0.0271 wall!
+#          -> ~20.69M/tower x 2 (US + USSR side_split) = ~41.4M total params, breaking v6's vf_loss=0.0271 wall!
 #     2. Reshuffle- & Era-Aware Public Card Counting + Upgraded Per-Card Opponent-Hand Head:
 #          - use_card_belief=true: 4-dim strictly-public Bayesian tracker (p_opp_bayes, unseen_turns_norm,
 #            is_fresh_reshuffle, is_new_era_arrival), aligned with DeepStruggle C++ reveal_both_hands()

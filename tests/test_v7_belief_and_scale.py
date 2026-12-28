@@ -3,6 +3,8 @@ scaled 37M architecture, entropy annealing, and full PPO + Saved-State Practice 
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import torch
 import yaml
@@ -76,7 +78,8 @@ def test_public_card_tracker_era_transition_and_reshuffle():
 
 
 def test_v7_model_per_card_opp_hand_and_scaled_config():
-    with open("configs/cluster_7gpu_v7_scaled.yaml", "r", encoding="utf-8") as f:
+    cfg_path = Path(__file__).resolve().parent.parent / "configs" / "cluster_7gpu_v7_scaled.yaml"
+    with open(cfg_path, "r", encoding="utf-8") as f:
         raw = yaml.safe_load(f)
     mcfg = ModelConfig(**raw["model"])
     net = AlphaStruggleNet(mcfg)

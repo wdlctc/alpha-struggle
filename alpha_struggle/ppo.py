@@ -13,6 +13,7 @@ Features:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,7 +24,7 @@ import torch.nn.functional as F
 
 from .ema import ModelEMA
 from .env import RolloutBatch
-from .features import SLOT_DECK_OR_HIDDEN, split_raw_obs
+from .features import BASE_ACTION_SIZE, GLOBAL_SLICE, SLOT_DECK_OR_HIDDEN, split_raw_obs
 from .model import AlphaStruggleNet, hl_gauss_targets
 from .muon import HybridMuonAdam
 
@@ -54,6 +55,23 @@ class PPOConfig:
     ema_warmup_steps: int = 50
     use_bf16: bool = True
     compile_model: bool = False
+    # BUG-15: Drop incomplete remainder chunks so every grad-accum group has exact size mb_size * accum
+    drop_incomplete_accum_chunks: bool = False
+    # BUG-16: 4-bucket (US/USSR x Macro/Micro) global-DDP advantage standardization when side_split=True
+    per_side_adv_norm: bool = False
+    # BUG-16: Independent US vs USSR tower gradient norm clipping when side_split=True
+    per_side_grad_clip: bool = False
+    # BUG-17: Update EMA at every optimizer step instead of once per PPO update
+    ema_per_opt_step: bool = False
+    # BUG-17: Forward smooth_warmup to ModelEMA (removes discontinuous warmup_steps cliff)
+    ema_smooth_warmup: bool = False
+    # Tier 1A: Optional per-side late-stage entropy floor (defaults to ent_min_scale when None)
+    ent_min_scale_us: float | None = None
+    ent_min_scale_ussr: float | None = None
+    # Tier 1C: Exclude glob_feat_proj / glob_extra_proj from Muon (route raw global projections to AdamW)
+    muon_exclude_glob_proj: bool = False
+    # Tier 1F: Stop-grad distillation MSE weight for public critic head when use_public_critic_head=True
+    pub_critic_distill_coef: float = 0.25
 
 
 def _standardize_advantages(
@@ -70,6 +88,50 @@ def _standardize_advantages(
         if int(m.sum().item()) > 1:
             sub = out[m]
             out[m] = (sub - sub.mean()) / (sub.std(unbiased=False) + 1e-8)
+    return out
+
+
+def _standardize_advantages_per_side(
+    adv: torch.Tensor,
+    is_macro: torch.Tensor,
+    is_us: torch.Tensor,
+    separate: bool,
+    device: torch.device,
+    ddp: bool,
+) -> torch.Tensor:
+    """Standardize advantages across global-DDP `(US/USSR x Macro/Micro)` buckets (BUG-16)."""
+    out = adv.clone()
+    stat_dtype = torch.float32 if device.type == "mps" else torch.float64
+    if separate:
+        masks = [
+            is_us & is_macro,
+            is_us & (~is_macro),
+            (~is_us) & is_macro,
+            (~is_us) & (~is_macro),
+        ]
+    else:
+        masks = [is_us, ~is_us]
+
+    stats = torch.zeros((len(masks), 3), device=device, dtype=stat_dtype)
+    for bi, m in enumerate(masks):
+        cnt = int(m.sum().item())
+        if cnt > 0:
+            sub = out[m].to(device=device, dtype=stat_dtype)
+            stats[bi, 0] = sub.sum()
+            stats[bi, 1] = (sub * sub).sum()
+            stats[bi, 2] = float(cnt)
+
+    if ddp and dist.is_initialized():
+        dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+
+    stats_cpu = stats.detach().cpu()
+    for bi, m in enumerate(masks):
+        cnt = float(stats_cpu[bi, 2].item())
+        if cnt > 1.0:
+            mean = float(stats_cpu[bi, 0].item()) / cnt
+            var = max(0.0, float(stats_cpu[bi, 1].item()) / cnt - mean * mean)
+            std = math.sqrt(var)
+            out[m] = (out[m] - mean) / (std + 1e-8)
     return out
 
 
@@ -111,12 +173,25 @@ class AsymmetricPPOLearner:
             muon_lr=self.cfg.muon_lr,
             use_muon=self.cfg.use_muon,
             weight_decay=self.cfg.weight_decay,
+            exclude_glob_proj=self.cfg.muon_exclude_glob_proj,
         )
         self.ema = ModelEMA(
             self.raw_model,
             decay=self.cfg.ema_decay,
             warmup_steps=self.cfg.ema_warmup_steps,
+            smooth_warmup=self.cfg.ema_smooth_warmup,
         )
+        # Precompute disjoint US vs USSR parameter groups for independent side-split grad clipping (BUG-16)
+        self._us_params: list[nn.Parameter] = []
+        self._ussr_params: list[nn.Parameter] = []
+        if self.raw_model.cfg.side_split and self.raw_model.ussr_net is not None:
+            if getattr(self.raw_model, "_is_router", False) and self.raw_model.us_net is not None:
+                self._us_params = list(self.raw_model.us_net.parameters())
+            else:
+                self._us_params = [
+                    p for n, p in self.raw_model.named_parameters() if not n.startswith("ussr_net.")
+                ]
+            self._ussr_params = list(self.raw_model.ussr_net.parameters())
         self.amp_dtype = (
             torch.bfloat16
             if (self.cfg.use_bf16 and self.device.type == "cuda" and torch.cuda.is_bf16_supported())
@@ -142,11 +217,22 @@ class AsymmetricPPOLearner:
             if N_sync == 0:
                 return {}
 
-        adv_norm = _standardize_advantages(
-            batch.advantages,
-            batch.is_macro,
-            separate=self.cfg.separate_adv_norm,
-        )
+        if self.cfg.per_side_adv_norm and self.raw_model.cfg.side_split:
+            is_us_all = batch.obs[:, GLOBAL_SLICE.start + 61] > 0.5
+            adv_norm = _standardize_advantages_per_side(
+                batch.advantages,
+                batch.is_macro,
+                is_us_all,
+                separate=self.cfg.separate_adv_norm,
+                device=self.device,
+                ddp=self.ddp,
+            )
+        else:
+            adv_norm = _standardize_advantages(
+                batch.advantages,
+                batch.is_macro,
+                separate=self.cfg.separate_adv_norm,
+            )
 
         # Explained variance of old value estimates before update
         ret_var = batch.returns.var(unbiased=False).item()
@@ -158,6 +244,11 @@ class AsymmetricPPOLearner:
         use_amp = self.amp_dtype is not None and self.device.type == "cuda"
         mb_size = min(self.cfg.minibatch_size, N_sync)
         accum = max(1, int(self.cfg.grad_accum_steps))
+        group_size = mb_size * accum
+        if self.cfg.drop_incomplete_accum_chunks and N_sync >= group_size:
+            N_eff = (N_sync // group_size) * group_size
+        else:
+            N_eff = N_sync
 
         # Pre-stage entire rank rollout batch to device ONCE (~300 MiB for 19k steps) so
         # multi-epoch minibatch indexing runs at HBM bandwidth instead of repeated pageable H2D copies.
@@ -175,11 +266,17 @@ class AsymmetricPPOLearner:
             else None
         )
 
-        # Optional late-stage linear entropy coefficient annealing
-        ent_scale = 1.0
+        # Optional late-stage linear entropy coefficient annealing (with optional US vs USSR floors)
+        min_scale_us = float(
+            self.cfg.ent_min_scale if self.cfg.ent_min_scale_us is None else self.cfg.ent_min_scale_us
+        )
+        min_scale_ussr = float(
+            self.cfg.ent_min_scale if self.cfg.ent_min_scale_ussr is None else self.cfg.ent_min_scale_ussr
+        )
+        ent_scale_us = 1.0
+        ent_scale_ussr = 1.0
         if (
             self.cfg.ent_anneal_end_update > self.cfg.ent_anneal_start_update
-            and self.cfg.ent_min_scale < 1.0
             and self.update_count >= self.cfg.ent_anneal_start_update
         ):
             frac = min(
@@ -187,15 +284,20 @@ class AsymmetricPPOLearner:
                 float(self.update_count - self.cfg.ent_anneal_start_update)
                 / float(self.cfg.ent_anneal_end_update - self.cfg.ent_anneal_start_update),
             )
-            ent_scale = 1.0 - frac * (1.0 - float(self.cfg.ent_min_scale))
-        cur_ent_macro = self.cfg.ent_coef_macro * ent_scale
-        cur_ent_micro = self.cfg.ent_coef_micro * ent_scale
+            if min_scale_us < 1.0:
+                ent_scale_us = 1.0 - frac * (1.0 - min_scale_us)
+            if min_scale_ussr < 1.0:
+                ent_scale_ussr = 1.0 - frac * (1.0 - min_scale_ussr)
+        use_per_side_ent = abs(ent_scale_us - ent_scale_ussr) > 1e-12
+        cur_ent_macro = self.cfg.ent_coef_macro * ent_scale_us
+        cur_ent_micro = self.cfg.ent_coef_micro * ent_scale_us
 
         # Accumulate scalar metrics on device to eliminate per-minibatch .item() CUDA sync stalls
         tot_pg = torch.zeros((), device=self.device, dtype=torch.float32)
         tot_vf = torch.zeros((), device=self.device, dtype=torch.float32)
         tot_hl = torch.zeros((), device=self.device, dtype=torch.float32)
         tot_aux = torch.zeros((), device=self.device, dtype=torch.float32)
+        tot_pub_vf = torch.zeros((), device=self.device, dtype=torch.float32)
         tot_ent = torch.zeros((), device=self.device, dtype=torch.float32)
         tot_kl = torch.zeros((), device=self.device, dtype=torch.float32)
         tot_clip = torch.zeros((), device=self.device, dtype=torch.float32)
@@ -203,15 +305,15 @@ class AsymmetricPPOLearner:
         early_stopped = False
 
         for _epoch in range(self.cfg.ppo_epochs):
-            perm = torch.randperm(N, device=self.device)[:N_sync]
+            perm = torch.randperm(N, device=self.device)[:N_eff]
             self.optimizer.zero_grad(set_to_none=True)
             epoch_kl_sum = torch.zeros((), device=self.device, dtype=torch.float32)
             epoch_mbs = 0
 
-            n_chunks = (N_sync + mb_size - 1) // mb_size
+            n_chunks = (N_eff + mb_size - 1) // mb_size
             for step_idx in range(n_chunks):
                 lo = step_idx * mb_size
-                hi = min(N_sync, lo + mb_size)
+                hi = min(N_eff, lo + mb_size)
                 idx = perm[lo:hi]
 
                 obs = b_obs.index_select(0, idx)
@@ -224,7 +326,10 @@ class AsymmetricPPOLearner:
                 is_macro = b_is_macro.index_select(0, idx)
                 belief = b_belief.index_select(0, idx) if b_belief is not None else None
 
-                is_accum_boundary = ((step_idx + 1) % accum == 0) or (step_idx + 1 == n_chunks)
+                group_start = (step_idx // accum) * accum
+                group_end = min(n_chunks, group_start + accum)
+                actual_accum = group_end - group_start
+                is_accum_boundary = (step_idx + 1) == group_end
                 # Suppress DDP all-reduce on intermediate accumulation steps
                 sync_ctx = (
                     self.model.no_sync()
@@ -246,13 +351,27 @@ class AsymmetricPPOLearner:
                         new_logps = log_probs_all.gather(1, actions.unsqueeze(-1)).squeeze(-1)
 
                         # Legal-action entropy (zero out masked entries safely)
-                        legal_f = (masks > 0).float()
+                        legal_f = (masks[:, :BASE_ACTION_SIZE] > 0).float()
                         ent_per_step = -(probs_all * log_probs_all.clamp(min=-1e4) * legal_f).sum(dim=-1)
-                        ent_weights = torch.where(
-                            is_macro,
-                            torch.full_like(ent_per_step, cur_ent_macro),
-                            torch.full_like(ent_per_step, cur_ent_micro),
-                        )
+                        if use_per_side_ent:
+                            obs_is_us = obs[:, GLOBAL_SLICE.start + 61] > 0.5
+                            side_scale = torch.where(
+                                obs_is_us,
+                                torch.full_like(ent_per_step, ent_scale_us),
+                                torch.full_like(ent_per_step, ent_scale_ussr),
+                            )
+                            base_ent_w = torch.where(
+                                is_macro,
+                                torch.full_like(ent_per_step, self.cfg.ent_coef_macro),
+                                torch.full_like(ent_per_step, self.cfg.ent_coef_micro),
+                            )
+                            ent_weights = base_ent_w * side_scale
+                        else:
+                            ent_weights = torch.where(
+                                is_macro,
+                                torch.full_like(ent_per_step, cur_ent_macro),
+                                torch.full_like(ent_per_step, cur_ent_micro),
+                            )
                         ent_bonus = (ent_weights * ent_per_step).mean()
 
                         log_ratio = (new_logps - old_logps).clamp(-20.0, 20.0)
@@ -284,25 +403,43 @@ class AsymmetricPPOLearner:
                                 opp_hands.float(),
                                 reduction="none",
                             )
-                            denom = hidden_mask.sum().clamp(min=1.0)
-                            aux_loss = (bce * hidden_mask).sum() / denom
+                            denom_aux = hidden_mask.sum().clamp(min=1.0)
+                            aux_loss = (bce * hidden_mask).sum() / denom_aux
+
+                        pub_vf_loss = torch.zeros((), device=self.device)
+                        if self.raw_model.cfg.use_public_critic_head and "value_public" in out:
+                            if self.cfg.pub_critic_distill_coef > 0.0:
+                                pub_vf_loss = F.mse_loss(
+                                    out["value_public"].float(),
+                                    out["value"].detach().float(),
+                                )
+                            elif self.ddp:
+                                # Keep pub_value_* in DDP autograd graph when distill coef is explicitly 0
+                                pub_vf_loss = out["value_public"].float().sum() * 0.0
 
                         loss = (
                             pg_loss
                             + self.cfg.value_loss_coef * vf_loss
                             + self.cfg.hl_value_loss_coef * hl_loss
                             + self.cfg.opp_hand_aux_coef * aux_loss
+                            + self.cfg.pub_critic_distill_coef * pub_vf_loss
                             - ent_bonus
                         )
-                        scaled_loss = loss / accum
+                        scaled_loss = loss / float(actual_accum)
 
                     scaled_loss.backward()
 
                 if is_accum_boundary:
                     if self.cfg.max_grad_norm > 0.0:
-                        nn.utils.clip_grad_norm_(self.raw_model.parameters(), self.cfg.max_grad_norm)
+                        if self.cfg.per_side_grad_clip and self.raw_model.cfg.side_split and self._ussr_params:
+                            nn.utils.clip_grad_norm_(self._us_params, self.cfg.max_grad_norm)
+                            nn.utils.clip_grad_norm_(self._ussr_params, self.cfg.max_grad_norm)
+                        else:
+                            nn.utils.clip_grad_norm_(self.raw_model.parameters(), self.cfg.max_grad_norm)
                     self.optimizer.step()
                     self.optimizer.zero_grad(set_to_none=True)
+                    if self.cfg.ema_per_opt_step:
+                        self.ema.update(self.raw_model)
 
                 with torch.no_grad():
                     approx_kl = ((ratio - 1.0) - log_ratio).mean()
@@ -311,6 +448,7 @@ class AsymmetricPPOLearner:
                     tot_vf.add_(vf_loss.detach())
                     tot_hl.add_(hl_loss.detach())
                     tot_aux.add_(aux_loss.detach())
+                    tot_pub_vf.add_(pub_vf_loss.detach())
                     tot_ent.add_(ent_per_step.detach().mean())
                     tot_kl.add_(approx_kl)
                     tot_clip.add_(clip_frac)
@@ -328,20 +466,28 @@ class AsymmetricPPOLearner:
 
         self.update_count += 1
         world_size = dist.get_world_size() if (self.ddp and dist.is_initialized()) else 1
-        self.total_decisions += N * world_size
-        self.ema.update(self.raw_model)
+        self.total_decisions += N_sync * world_size
+        if not self.cfg.ema_per_opt_step:
+            self.ema.update(self.raw_model)
 
         adam_lr, muon_lr = self.optimizer.get_lrs()
         denom = max(n_mbs, 1)
-        stats_vec = torch.stack([tot_pg, tot_vf, tot_hl, tot_aux, tot_ent, tot_kl, tot_clip]).cpu().tolist()
+        stats_t = torch.stack([tot_pg, tot_vf, tot_hl, tot_aux, tot_pub_vf, tot_ent, tot_kl, tot_clip])
+        max_rank_kl_t = tot_kl / float(denom)
+        if self.ddp and dist.is_initialized():
+            dist.all_reduce(stats_t, op=dist.ReduceOp.AVG)
+            dist.all_reduce(max_rank_kl_t, op=dist.ReduceOp.MAX)
+        stats_vec = stats_t.cpu().tolist()
         return {
             "pg_loss": stats_vec[0] / denom,
             "vf_loss": stats_vec[1] / denom,
             "hl_loss": stats_vec[2] / denom,
             "aux_loss": stats_vec[3] / denom,
-            "entropy": stats_vec[4] / denom,
-            "approx_kl": stats_vec[5] / denom,
-            "clip_frac": stats_vec[6] / denom,
+            "pub_vf_loss": stats_vec[4] / denom,
+            "entropy": stats_vec[5] / denom,
+            "approx_kl": stats_vec[6] / denom,
+            "max_rank_kl": float(max_rank_kl_t.item()),
+            "clip_frac": stats_vec[7] / denom,
             "explained_var": float(explained_var),
             "early_stopped": float(early_stopped),
             "adam_lr": adam_lr,
@@ -354,6 +500,7 @@ class AsymmetricPPOLearner:
         payload = {
             "model_cfg": self.raw_model.cfg.__dict__,
             "ppo_cfg": self.cfg.__dict__,
+            "obs_features": int(self.raw_model.cfg.obs_features),
             "model": self.raw_model.state_dict(),
             "ema": self.ema.state_dict(),
             "optimizer": self.optimizer.state_dict(),
@@ -380,6 +527,7 @@ class AsymmetricPPOLearner:
                 self.raw_model,
                 decay=self.cfg.ema_decay,
                 warmup_steps=self.cfg.ema_warmup_steps,
+                smooth_warmup=self.cfg.ema_smooth_warmup,
             )
         if load_optimizer and "optimizer" in payload:
             self.optimizer.load_state_dict(payload["optimizer"])

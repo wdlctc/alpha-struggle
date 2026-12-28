@@ -20,6 +20,8 @@ from __future__ import annotations
 import torch
 
 from .content_table import (
+    INDIRECT_DEFCON_SUICIDE_CARDS,
+    MANDATORY_DEFCON_DROP_CARDS,
     NUM_CARDS,
     NUM_COUNTRIES,
     NUM_REGIONS,
@@ -77,6 +79,54 @@ CARD_DEFCON_DYN_DIM = 2
 CARD_DEFCON_FEAT_DIM = CARD_DEFCON_STATIC_DIM + CARD_DEFCON_DYN_DIM  # 4
 CARD_EVENT_STATUS_DIM = 4
 CARD_BELIEF_DIM = 4
+AR_SLACK_GLOBAL_DIM = 6
+WARGAMES_CARD_IDX = 99  # Card #100 Wargames (0-indexed)
+
+# Exact DeepStruggle obs_features bitmask constants (verified against engine/include/ts/game_state.hpp)
+OBS_FEAT_NONE = 0
+OBS_FEAT_OPS_BUDGET = 1 << 1         # 2     (+3 floats appended at 3824..3827)
+OBS_FEAT_HEADLINE_REVEAL = 1 << 2    # 4     (+0 floats)
+OBS_FEAT_UNCAPPED_DEFICIT = 1 << 11  # 2048  (+0 floats)
+OBS_FEAT_HONEST_CONTEXT = 1 << 12    # 4096  (+0 floats)
+OBS_FEAT_RELATIVE_EFFECTS = 1 << 13  # 8192  (+0 floats)
+OBS_FEAT_LAST_PLAY = 1 << 14         # 16384 (+176 floats appended after OPS_BUDGET)
+OBS_FEAT_OWN_KNOWN = 1 << 15         # 32768 (+0 floats)
+
+OBS_FEAT_V8_FULL = (
+    OBS_FEAT_OPS_BUDGET
+    | OBS_FEAT_HEADLINE_REVEAL
+    | OBS_FEAT_UNCAPPED_DEFICIT
+    | OBS_FEAT_HONEST_CONTEXT
+    | OBS_FEAT_RELATIVE_EFFECTS
+    | OBS_FEAT_LAST_PLAY
+    | OBS_FEAT_OWN_KNOWN
+)  # 63494
+
+OPS_BUDGET_DIM = 3
+LAST_PLAY_COUNTRY_DIM = 2
+LAST_PLAY_GLOB_DIM = 8
+LAST_PLAY_WIDTH = 176
+
+# Static fallback indices (0-indexed) for DEFCON suicide + Wargames salience
+_DEFCON_OR_WARGAMES_INDICES = tuple(
+    sorted(
+        {cid - 1 for cid in (MANDATORY_DEFCON_DROP_CARDS | INDIRECT_DEFCON_SUICIDE_CARDS)}
+        | {WARGAMES_CARD_IDX}
+    )
+)
+
+# Twilight Struggle Space Race min Ops needed to advance FROM box `i` (0..7) TO box `i+1`; 0 at box 8
+_SPACE_MIN_OPS_BY_BOX = (2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 4.0, 0.0)
+
+
+def get_obs_width(obs_features: int) -> int:
+    """Return exact flat observation float width for an `obs_features` bitmask (matches `ts.obs_size_for`)."""
+    width = BASE_OBS_SIZE
+    if obs_features & OBS_FEAT_OPS_BUDGET:
+        width += OPS_BUDGET_DIM
+    if obs_features & OBS_FEAT_LAST_PLAY:
+        width += LAST_PLAY_WIDTH
+    return width
 
 
 def split_raw_obs(obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -87,6 +137,51 @@ def split_raw_obs(obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.
     cards = base[..., CARD_SLICE].reshape(*prefix, NUM_CARDS, CARD_FEAT_DIM)
     glob = base[..., GLOBAL_SLICE]
     return board, cards, glob
+
+
+def split_obs_with_extras(
+    obs: torch.Tensor,
+    obs_features: int = 0,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Slice observation `(..., W)` into base `(board, cards, glob)` plus optional appended blocks.
+
+    Matches C++ `extract_observation_features` (`observation.cpp:518-552`):
+      - `OPS_BUDGET` (3 floats) is appended first at `3824..3827`
+      - `LAST_PLAY` (176 floats) is appended next:
+          `[0..84]` = opp_delta, `[84..168]` = my_delta,
+          `[168..176]` = `[use_onehot(5), ops, whose_event, this_turn]`
+
+    Returns:
+        `(board, cards, glob, ops_budget_or_none, last_play_country_or_none, last_play_glob_or_none)`
+        where `ops_budget` is `(..., 3)`, `last_play_country` is `(..., 84, 2)` `[opp_delta, my_delta]`,
+        and `last_play_glob` is `(..., 8)`.
+    """
+    board, cards, glob = split_raw_obs(obs)
+    at = BASE_OBS_SIZE
+
+    ops_budget: torch.Tensor | None = None
+    if obs_features & OBS_FEAT_OPS_BUDGET:
+        ops_budget = obs[..., at : at + OPS_BUDGET_DIM]
+        at += OPS_BUDGET_DIM
+
+    last_play_country: torch.Tensor | None = None
+    last_play_glob: torch.Tensor | None = None
+    if obs_features & OBS_FEAT_LAST_PLAY:
+        lp = obs[..., at : at + LAST_PLAY_WIDTH]
+        opp_delta = lp[..., 0:NUM_COUNTRIES]
+        my_delta = lp[..., NUM_COUNTRIES : 2 * NUM_COUNTRIES]
+        last_play_country = torch.stack([opp_delta, my_delta], dim=-1)
+        last_play_glob = lp[..., 2 * NUM_COUNTRIES : LAST_PLAY_WIDTH]
+        at += LAST_PLAY_WIDTH
+
+    return board, cards, glob, ops_budget, last_play_country, last_play_glob
 
 
 def compute_decision_is_macro(glob: torch.Tensor) -> torch.Tensor:
@@ -101,16 +196,25 @@ def compute_decision_is_macro(glob: torch.Tensor) -> torch.Tensor:
     return macro_prob > 0.5
 
 
+def compute_decision_is_ar_start(glob: torch.Tensor) -> torch.Tensor:
+    """Return bool tensor `(...,)` marking Action-Round start decisions (`dt == SELECT_CARD`)."""
+    return glob[..., 72 + 1] > 0.5
+
+
 def compute_country_consequences(
     board: torch.Tensor,
     cards: torch.Tensor,
     glob: torch.Tensor,
     country_region: torch.Tensor,
     region_scoring_card_idx: torch.Tensor,
+    feature_version: int = 1,
 ) -> torch.Tensor:
     """Compute vectorized public-information tactical consequences `(B, 84, 10)`.
 
     Uses ONLY public information present in `(board, cards, glob)`.
+    `feature_version=1` preserves bit-exact v1-v7 behavior.
+    `feature_version>=2` fixes BUG-19 (`REMAINING_STEPS` during partial-Ops influence placement)
+    and BUG-20 (`defcon1_hazard` masked under Nuclear Subs).
     """
     my_inf = board[..., 0] * 10.0
     opp_inf = board[..., 1] * 10.0
@@ -136,7 +240,18 @@ def compute_country_consequences(
     pending_ops = glob[..., 72 + 12].unsqueeze(-1) * 5.0  # ctx_slots::PENDING_OPS_VALUE
     has_pending_ops = (pending_ops > 0.5).to(board.dtype)
 
-    can_flip_now = ((raw_deficit > 0.5) & (ops_to_flip <= pending_ops + 1e-4) & (can_my_place > 0.5)).to(board.dtype)
+    if feature_version >= 2:
+        # BUG-19: during active Ops influence placement, remaining budget lives in REMAINING_STEPS
+        dt_point_node = glob[..., 72 + 5] > 0.5
+        op_inf = glob[..., 72 + 8] > 0.5
+        in_ops_inf_placement = (dt_point_node & op_inf).unsqueeze(-1) & (pending_ops > 0.5)
+        rem_steps_ops = glob[..., 72 + 11].unsqueeze(-1) * 7.0  # ctx_slots::REMAINING_STEPS
+        avail_ops = torch.where(in_ops_inf_placement, rem_steps_ops, pending_ops)
+        can_flip_now = (
+            (raw_deficit > 0.5) & (ops_to_flip <= avail_ops + 1e-4) & (can_my_place > 0.5)
+        ).to(board.dtype)
+    else:
+        can_flip_now = ((raw_deficit > 0.5) & (ops_to_flip <= pending_ops + 1e-4) & (can_my_place > 0.5)).to(board.dtype)
     one_op_gains_ctrl = ((raw_deficit > 0.5) & (ops_to_flip <= 1.0 + 1e-4) & (can_my_place > 0.5)).to(board.dtype)
     one_op_breaks_opp = ((opp_ctrl > 0.5) & (opp_excess <= 1.0 + 1e-4) & (can_my_place > 0.5)).to(board.dtype)
 
@@ -159,7 +274,15 @@ def compute_country_consequences(
     i_am_us = glob[..., 61].unsqueeze(-1)
     subs_protects = nuclear_subs * i_am_us
     degrades_defcon = is_bg * can_my_coup * (1.0 - subs_protects)
-    coup_defcon_risk = torch.clamp(0.5 * degrades_defcon + 0.5 * defcon1_hazard, 0.0, 1.0)
+    if feature_version >= 2:
+        # BUG-20: Nuclear Subs also prevents DEFCON-2 -> DEFCON-1 battleground coup suicide for US
+        coup_defcon_risk = torch.clamp(
+            0.5 * degrades_defcon + 0.5 * defcon1_hazard * (1.0 - subs_protects),
+            0.0,
+            1.0,
+        )
+    else:
+        coup_defcon_risk = torch.clamp(0.5 * degrades_defcon + 0.5 * defcon1_hazard, 0.0, 1.0)
 
     # Scoring card awareness per country's region:
     # Is the region's primary scoring card still live (MY_HAND or DECK_OR_HIDDEN) or in MY_HAND?
@@ -198,11 +321,16 @@ def compute_region_features(
     glob: torch.Tensor,
     region_country_mask: torch.Tensor,
     region_scoring_card_idx: torch.Tensor,
+    feature_version: int = 1,
+    own_known: bool = False,
 ) -> torch.Tensor:
     """Compute structured regional summary features `(B, 6, 14)` from public state.
 
     `region_country_mask`: `(6, 84)` float32 binary membership matrix.
+    `feature_version=1` preserves bit-exact v1-v7 behavior.
+    `feature_version>=2` fixes BUG-22 (includes `SLOT_KNOWN_OPP_HAND` safely under `OWN_KNOWN`).
     """
+    del own_known  # (1 - sc_in_hand) is always exact under both OWN_KNOWN=0 and OWN_KNOWN=1
     is_bg = board[..., 4]      # (B, 84)
     my_ctrl = board[..., 5]    # (B, 84)
     opp_ctrl = board[..., 6]   # (B, 84)
@@ -231,6 +359,13 @@ def compute_region_features(
     sc_in_deck = reg_cards[..., SLOT_DECK_OR_HIDDEN]
     sc_in_discard = reg_cards[..., SLOT_DISCARD]
 
+    if feature_version >= 2:
+        # BUG-22: include known opponent hand scoring card while remaining safe under OWN_KNOWN
+        sc_known_opp = reg_cards[..., SLOT_KNOWN_OPP_HAND] * (1.0 - sc_in_hand)
+        sc_deck_or_opp_minus_discard = torch.clamp(sc_in_deck + sc_known_opp, 0.0, 1.0) - sc_in_discard
+    else:
+        sc_deck_or_opp_minus_discard = sc_in_deck - sc_in_discard
+
     return torch.stack(
         [
             my_c / total_c,
@@ -246,7 +381,7 @@ def compute_region_features(
             opp_all_bg,
             live_vp_diff,
             sc_in_hand,
-            sc_in_deck - sc_in_discard,
+            sc_deck_or_opp_minus_discard,
         ],
         dim=-1,
     )
@@ -257,6 +392,10 @@ def select_attended_cards(
     action_mask: torch.Tensor | None,
     max_cards: int = MAX_ATTENDED_CARDS,
     card_belief: torch.Tensor | None = None,
+    feature_version: int = 1,
+    card_is_scoring: torch.Tensor | None = None,
+    card_defcon_static: torch.Tensor | None = None,
+    own_known: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pick up to `max_cards` salient card indices per batch item to enter full attention.
 
@@ -266,18 +405,30 @@ def select_attended_cards(
       3. Cards in `MY_HAND`, `PEEKED`, `KNOWN_OPP_HAND`, `ONGOING`
       4. When `card_belief` is provided, unseen cards with high public Bayesian probability
          of being held by the opponent fill remaining attention slots.
+      5. When `feature_version >= 2`:
+         - If `max_cards >= 110`, returns all 110 cards statically (no topk).
+         - Otherwise (BUG-10 fix), prioritizes hidden Scoring cards (+0.40), hidden DEFCON/Wargames
+           cards (+0.30), `p_opp_bayes` (*0.50), and `unseen_turns_norm` (*0.15) so Early/Mid-War
+           Scoring and DEFCON cards are never evicted by ascending ID tie-break.
 
     Returns:
-      card_idx: `(B, max_cards)` int64 card indices in `[0..109]`
-      card_valid: `(B, max_cards)` bool mask (`True` = real token, `False` = padding)
+      card_idx: `(B, M)` int64 card indices in `[0..109]` (`M = min(max_cards, 110)` when v2 static)
+      card_valid: `(B, M)` bool mask (`True` = real token, `False` = padding)
     """
     B = cards.shape[0]
     device = cards.device
+
+    if feature_version >= 2 and max_cards >= NUM_CARDS:
+        all_idx = torch.arange(NUM_CARDS, device=device, dtype=torch.long).unsqueeze(0).expand(B, -1)
+        all_valid = torch.ones((B, NUM_CARDS), device=device, dtype=torch.bool)
+        return all_idx, all_valid
 
     active = cards[..., SLOT_ACTIVE_CARD]
     in_hand = cards[..., SLOT_MY_HAND]
     peeked = cards[..., SLOT_PEEKED]
     known_opp = cards[..., SLOT_KNOWN_OPP_HAND]
+    if own_known:
+        known_opp = known_opp * (1.0 - in_hand)
     ongoing = cards[..., SLOT_ONGOING]
 
     # Priority score (strictly > 0 iff salient)
@@ -291,7 +442,32 @@ def select_attended_cards(
     if action_mask is not None:
         legal_cards = (action_mask[:, :NUM_CARDS] > 0).to(score.dtype)
         score = score + legal_cards * 16.0
-    if card_belief is not None:
+
+    if feature_version >= 2:
+        hidden = cards[..., SLOT_DECK_OR_HIDDEN]
+        if card_is_scoring is not None:
+            is_sc = card_is_scoring.to(device=device, dtype=score.dtype).unsqueeze(0)
+        else:
+            # Slot 12 = card_slots::PROPERTY_BASE + 4 = is_scoring from engine observation
+            is_sc = cards[..., 12].to(score.dtype)
+        if card_defcon_static is not None:
+            is_defcon = (card_defcon_static.to(device=device, dtype=score.dtype).sum(dim=-1) > 0.5).to(score.dtype)
+            wargames_one_hot = torch.zeros(NUM_CARDS, device=device, dtype=score.dtype)
+            wargames_one_hot[WARGAMES_CARD_IDX] = 1.0
+            is_defcon_or_wargames = torch.clamp(is_defcon + wargames_one_hot, 0.0, 1.0).unsqueeze(0)
+        else:
+            is_defcon_or_wargames = torch.zeros(NUM_CARDS, device=device, dtype=score.dtype)
+            is_defcon_or_wargames[list(_DEFCON_OR_WARGAMES_INDICES)] = 1.0
+            is_defcon_or_wargames = is_defcon_or_wargames.unsqueeze(0)
+
+        score = score + hidden * is_sc * 0.40 + hidden * is_defcon_or_wargames * 0.30
+        if card_belief is not None:
+            score = (
+                score
+                + hidden * card_belief[..., 0].to(score.dtype) * 0.5
+                + hidden * card_belief[..., 1].to(score.dtype) * 0.15
+            )
+    elif card_belief is not None:
         hidden = cards[..., SLOT_DECK_OR_HIDDEN]
         # Give high-posterior unseen cards (e.g. surviving old-era held-card candidates)
         # sub-1.0 priority so they never displace hand/known/ongoing cards, only fill spare slots.
@@ -364,6 +540,7 @@ def compute_card_defcon_features(
     card_defcon_static: torch.Tensor,
     card_ops: torch.Tensor,
     card_side: torch.Tensor,
+    feature_version: int = 1,
 ) -> torch.Tensor:
     """Compute focused 4-dim per-card DEFCON-suicide features `(B, 110, 4)` from strictly public state.
 
@@ -373,8 +550,9 @@ def compute_card_defcon_features(
                                   #62 Lone Gunman, #67 Grain Sales, #85 Star Wars, #91 Ortega)
 
     Dynamic state-aware dims [2..3] (canonicalized to acting player's perspective):
-      2: defcon2_lethal_to_me    (DEFCON <= 2 AND (mandatory_drop OR opp-side indirect_defcon_suicide))
-      3: defcon2_trap_for_opp    (DEFCON <= 2 AND my-side (mandatory_drop OR indirect_defcon_suicide))
+      2: defcon2_lethal_to_me    (DEFCON <= 2 AND (mandatory_drop OR opp-side/neutral indirect_defcon_suicide))
+      3: defcon2_trap_for_opp    (DEFCON <= 2 AND my-side (mandatory_drop OR indirect_defcon_suicide)
+                                  OR neutral indirect_defcon_suicide when feature_version >= 2)
     """
     del card_ops  # kept in signature for clean compatibility
     B = glob.shape[0]
@@ -395,11 +573,21 @@ def compute_card_defcon_features(
     is_opp_card = rel_side < -0.5
     is_my_card = rel_side > 0.5
 
-    # Dim 2: Lethal/high-risk DEFCON-1 hazard for ME if triggered on my Action Round at DEFCON <= 2
-    lethal_to_me = (defcon_le_2 & ((mandatory > 0.5) | ((indirect > 0.5) & is_opp_card))).to(dtype)
-
-    # Dim 3: Offensive DEFCON trap against the opponent at DEFCON <= 2
-    trap_for_opp = (defcon_le_2 & ((mandatory > 0.5) | (indirect > 0.5)) & is_my_card).to(dtype)
+    if feature_version >= 2:
+        # BUG-21: neutral indirect DEFCON cards (#49 Missile Envy) threaten BOTH sides at DEFCON <= 2
+        is_neutral_card = rel_side.abs() < 0.5
+        lethal_to_me = (
+            defcon_le_2 & ((mandatory > 0.5) | ((indirect > 0.5) & (is_opp_card | is_neutral_card)))
+        ).to(dtype)
+        trap_for_opp = (
+            defcon_le_2
+            & (((mandatory > 0.5) & is_my_card) | ((indirect > 0.5) & (is_my_card | is_neutral_card)))
+        ).to(dtype)
+    else:
+        # Dim 2: Lethal/high-risk DEFCON-1 hazard for ME if triggered on my Action Round at DEFCON <= 2
+        lethal_to_me = (defcon_le_2 & ((mandatory > 0.5) | ((indirect > 0.5) & is_opp_card))).to(dtype)
+        # Dim 3: Offensive DEFCON trap against the opponent at DEFCON <= 2
+        trap_for_opp = (defcon_le_2 & ((mandatory > 0.5) | (indirect > 0.5)) & is_my_card).to(dtype)
 
     dyn = torch.stack([lethal_to_me, trap_for_opp], dim=-1)  # (B, 110, 2)
     return torch.cat([static_b, dyn], dim=-1)  # (B, 110, 4)
@@ -411,6 +599,8 @@ def compute_card_event_status(
     glob: torch.Tensor,
     card_side: torch.Tensor,
     card_is_scoring: torch.Tensor,
+    feature_version: int = 1,
+    obs_features: int = 0,
 ) -> torch.Tensor:
     """Compute exact 4-dim per-card event cancellation & prerequisite status `(B, 110, 4)` from public state.
 
@@ -455,7 +645,11 @@ def compute_card_event_status(
     nato_active = eff(0)
     marshall_played = eff(3)
     warsaw_played = eff(4)
-    quagmire_active = eff(14)
+    # Under RELATIVE_EFFECTS, pair {14: QUAGMIRE_ACTIVE, 15: BEAR_TRAP_ACTIVE} is swapped for USSR
+    if obs_features & OBS_FEAT_RELATIVE_EFFECTS:
+        quagmire_active = torch.where(i_am_us, eff(14), eff(15))
+    else:
+        quagmire_active = eff(14)
     camp_david_played = eff(24)
     iron_lady_played = eff(25)
     north_sea_oil_played = eff(26)
@@ -542,13 +736,136 @@ def compute_card_event_status(
     met[:, 87 - 1] = (us_vp < -1e-4).to(dtype)                    # #87 The Reformer (USSR leads VP -> 6 Europe inf)
     met[:, 89 - 1] = us_ctrl_sk.to(dtype)                         # #89 KAL-007 (SK US-ctrl -> free Ops/Realign)
     met[:, 90 - 1] = reformer_played.to(dtype)                    # #90 Glasnost (Reformer played -> free Ops/Realign)
-    met[:, 92 - 1] = ihc_played.to(dtype)                         # #92 Terrorism (IHC played -> US discards 2)
+    if feature_version >= 2:
+        # BUG-31: #92 Terrorism 2-card discard bonus applies ONLY when USSR targets US under IHC
+        met[:, 92 - 1] = (ihc_played & (~i_am_us)).to(dtype)
+    else:
+        met[:, 92 - 1] = ihc_played.to(dtype)                     # #92 Terrorism (IHC played -> US discards 2)
     met[:, 106 - 1] = (us_ctrl_canada & (~quagmire_active)).to(dtype)  # #106 NORAD (Canada US-ctrl & no Quagmire)
 
     # --- Dim 2: Opponent card safe to play for free Operations (canceled OR precondition blocked!) ---
     opp_safe = (is_opp_card & ((canceled > 0.5) | (blocked > 0.5))).to(dtype)
 
     return torch.stack([canceled, blocked, opp_safe, met], dim=-1)  # (B, 110, 4)
+
+
+def compute_ar_slack_globals(
+    cards: torch.Tensor,
+    glob: torch.Tensor,
+    card_ops: torch.Tensor,
+    card_is_scoring: torch.Tensor,
+    card_defcon_static: torch.Tensor,
+    card_side: torch.Tensor,
+    obs_features: int = 0,
+) -> torch.Tensor:
+    """Compute 6 explicit public hand-budget & AR-slack scalars `(B, 6)` (Tier 1C).
+
+    Channels:
+      0: `remaining_ars_norm`            - remaining ARs this turn for acting side, `/ 8.0`
+      1: `n_scoring_in_hand_norm`        - scoring cards in `MY_HAND` (excl. committed headline), `/ 3.0`
+      2: `scoring_ar_slack`              - `clamp((remaining_ars - n_scoring) / 6.0, -1.0, 1.0)`
+      3: `n_defcon2_lethal_in_hand_norm` - DEFCON<=2 lethal cards in `MY_HAND`, `/ 3.0`
+      4: `can_space_this_turn`           - 1.0 iff space attempt remains, space < 8, and a playable
+                                           non-scoring card in hand meets `space_min_ops` (with Ops modifiers)
+      5: `space_min_ops_norm`            - `min_ops_needed / 4.0` (0.0 if already at Space Box 8)
+    """
+    device = glob.device
+    dtype = glob.dtype
+
+    i_am_us = glob[:, 61] > 0.5
+    my_space_int = torch.round(glob[:, 4] * 8.0)
+    opp_space_int = torch.round(glob[:, 5] * 8.0)
+    turn_int = torch.round(glob[:, 6] * 10.0)
+    ar_int = torch.round(glob[:, 7] * 8.0)
+    phasing_is_me = glob[:, 8] > 0.0
+    phase_int = torch.round(glob[:, 9] * 6.0)
+    hl_stage = torch.round(glob[:, 72 + 19] * 3.0)
+
+    # Max ARs for ME this turn (state_machine.cpp:668-706):
+    # Turns 1..3 -> 6; Turns 4..10 -> 7; 8 if turn >= 4 and (Space Station box 8 alone OR US North Sea Oil active).
+    nso_active = glob[:, 12 + 27] > 0.5  # effect_bits::NORTH_SEA_OIL_ACTIVE (bit 27; not swapped by RELATIVE_EFFECTS)
+    my_space_ar8 = (my_space_int >= 7.5) & (opp_space_int < 7.5)
+    my_has_ar8 = (turn_int >= 3.5) & (my_space_ar8 | (i_am_us & nso_active))
+    base_max_ar = torch.where(turn_int <= 3.5, torch.full_like(turn_int, 6.0), torch.full_like(turn_int, 7.0))
+    my_max_ar = torch.where(my_has_ar8, torch.full_like(base_max_ar, 8.0), base_max_ar)
+
+    # Remaining ARs for ME this turn (USSR always acts before US within each AR):
+    # During SETUP/HEADLINE (ar == 0): all my_max_ar remain.
+    # During ACTION_ROUND (ar >= 1): if USSR is observing US's half of the AR, USSR already spent AR `ar_int`.
+    in_ar = ar_int >= 0.5
+    ussr_done_this_ar = (~i_am_us) & (~phasing_is_me)
+    rem_if_in_ar = torch.clamp(my_max_ar - ar_int + torch.where(ussr_done_this_ar, 0.0, 1.0), min=0.0)
+    remaining_ars = torch.where(in_ar, rem_if_in_ar, my_max_ar).to(dtype)
+    remaining_ars_norm = remaining_ars / 8.0
+
+    # Clean MY_HAND mask (exclude own card already committed to Headline resolution during Stage >= 1)
+    my_hand = cards[..., SLOT_MY_HAND] > 0.5
+    in_hl_res = (phase_int == 1.0) & (hl_stage >= 1.0)
+    my_hand_clean = my_hand & (~(in_hl_res.unsqueeze(-1) & (cards[..., SLOT_ACTIVE_CARD] > 0.1)))
+
+    # Scoring cards in hand & AR slack
+    is_scoring = card_is_scoring.to(device=device, dtype=dtype).unsqueeze(0) > 0.5
+    n_scoring = (my_hand_clean & is_scoring).to(dtype).sum(dim=-1)
+    n_scoring_in_hand_norm = n_scoring / 3.0
+    scoring_ar_slack = torch.clamp((remaining_ars - n_scoring) / 6.0, -1.0, 1.0)
+
+    # DEFCON <= 2 lethal cards in hand (using fixed v2 defcon features incl. #49 Missile Envy)
+    defcon_feats = compute_card_defcon_features(
+        glob, card_defcon_static, card_ops, card_side, feature_version=2
+    )
+    lethal_to_me = defcon_feats[..., 2] > 0.5
+    n_lethal = (my_hand_clean & lethal_to_me).to(dtype).sum(dim=-1)
+    n_defcon2_lethal_in_hand_norm = n_lethal / 3.0
+
+    # Space Race eligibility & min Ops (space_race.cpp:18-94, ops.cpp:26-47)
+    space_min_table = torch.tensor(_SPACE_MIN_OPS_BY_BOX, device=device, dtype=dtype)
+    my_space_idx = my_space_int.long().clamp(0, 8)
+    min_ops_needed = space_min_table[my_space_idx]  # (B,): 2,2,2,2,3,3,3,4,0
+    space_min_ops_norm = min_ops_needed / 4.0
+
+    # Remaining attempts this turn: globals[59] is always canonicalized get_space_turns_used(my_player) / 2.0
+    space_used = torch.round(glob[:, 59] * 2.0)
+    has_animal = (my_space_int >= 1.5) & (opp_space_int < 1.5)
+    max_attempts = torch.where(has_animal, torch.full_like(space_used, 2.0), torch.full_like(space_used, 1.0))
+    has_space_attempt = (my_space_int < 7.5) & (space_used < max_attempts - 0.5)
+
+    # Effective Ops for Space Race (Containment/Brezhnev +1 capped at 4, Red Scare/Purge -1 floored at 1)
+    if obs_features & OBS_FEAT_RELATIVE_EFFECTS:
+        my_raise = glob[:, 12 + 6] > 0.5
+        my_purge = glob[:, 12 + 7] > 0.5
+    else:
+        my_raise = torch.where(i_am_us, glob[:, 12 + 6] > 0.5, glob[:, 12 + 18] > 0.5)
+        my_purge = torch.where(i_am_us, glob[:, 12 + 7] > 0.5, glob[:, 12 + 8] > 0.5)
+
+    base_ops = card_ops.to(device=device, dtype=dtype).unsqueeze(0)  # (1, 110)
+    raise_f = my_raise.to(dtype).unsqueeze(-1)
+    purge_f = my_purge.to(dtype).unsqueeze(-1)
+    eff_ops = base_ops + raise_f - purge_f
+    eff_ops = torch.where(my_raise.unsqueeze(-1), torch.minimum(eff_ops, torch.clamp(base_ops, min=4.0)), eff_ops)
+    eff_ops = torch.where(base_ops > 0.5, torch.clamp(eff_ops, min=1.0), torch.zeros_like(eff_ops))
+
+    # Exclude China Card (idx 5) if currently face-down / unplayable
+    china_mask = torch.zeros(NUM_CARDS, device=device, dtype=torch.bool)
+    china_mask[5] = True
+    china_unplayable = glob[:, 11] < 0.5
+    playable_hand = my_hand_clean & (~(china_unplayable.unsqueeze(-1) & china_mask.unsqueeze(0)))
+
+    has_spaceable_card = (
+        playable_hand & (~is_scoring) & (eff_ops >= min_ops_needed.unsqueeze(-1) - 1e-4)
+    ).any(dim=-1)
+    can_space_this_turn = (has_space_attempt & has_spaceable_card).to(dtype)
+
+    return torch.stack(
+        [
+            remaining_ars_norm,
+            n_scoring_in_hand_norm,
+            scoring_ar_slack,
+            n_defcon2_lethal_in_hand_norm,
+            can_space_this_turn,
+            space_min_ops_norm,
+        ],
+        dim=-1,
+    )
 
 
 def default_region_scoring_tensor(device: torch.device) -> torch.Tensor:
