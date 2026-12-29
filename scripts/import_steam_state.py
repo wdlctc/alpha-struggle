@@ -901,6 +901,8 @@ def import_live_steam_state(
     allow_turn_regression: bool = False,
     full_scan: bool = False,
     my_side: str = "US",
+    forced_card_id: int | None = None,
+    forced_card_player: str | None = None,
 ) -> dict[str, Any]:
     my_side_u = str(my_side or "US").upper()
     perceptor = ScreenPerceptor()
@@ -1135,6 +1137,9 @@ def import_live_steam_state(
         payload["discard_pile"] = discard_pile
     if removed_pile is not None:
         payload["removed_pile"] = removed_pile
+    if forced_card_id is not None and int(forced_card_id) > 0:
+        payload["forced_card_id"] = int(forced_card_id)
+        payload["forced_card_player"] = str(forced_card_player or my_side_u).upper()
     res = _req(f"{engine_url}/import_board_state", payload)
     if full_scan and active_effect_info.get("active_card_ids"):
         try:
