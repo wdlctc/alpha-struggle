@@ -8948,6 +8948,30 @@ def test_match31_missile_envy_prefers_live_floating_card_and_no_blind_floating_f
     assert "_resolve_unexpected_floating_ops(hud_url, perceptor, countries, fx, fy)" not in us_src
 
 
+def test_zero_blind_heuristic_fallbacks_in_us_live_loop():
+    """Verify ZERO blind heuristic gameplay fallbacks remain inside `run_vs_steam_ai`:
+    No calls to `_resolve_unexpected_floating_ops`, `_resolve_unexpected_map_prompt`,
+    `_resolve_unexpected_discard_prompt`, `_resolve_unexpected_coup_or_realign`,
+    `_handle_unexpected_choice_modal`, or hardcoded PlayMode `fallback_order`."""
+    from pathlib import Path
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    idx_main = us_src.index("def run_vs_steam_ai(")
+    live_loop_src = us_src[idx_main:]
+    for forbidden in (
+        "_resolve_unexpected_floating_ops(",
+        "_resolve_unexpected_map_prompt(",
+        "_resolve_unexpected_discard_prompt(",
+        "_resolve_unexpected_coup_or_realign(",
+        "_handle_unexpected_choice_modal(",
+        "fallback_order = (",
+    ):
+        assert forbidden not in live_loop_src, f"Blind heuristic `{forbidden}` still called in run_vs_steam_ai!"
+    assert "taking model's next-ranked legal mode" in live_loop_src
+    assert "ev_cid_hint=45" in live_loop_src
+
+
+
 
 
 
