@@ -9078,6 +9078,28 @@ def test_missile_envy_headline_overshoot_never_blindly_picks_tied_card():
     assert "override_player=\"USSR\"" in us_src
 
 
+def test_no_blind_discard_grain_sales_or_decline_banner_fallbacks():
+    """Verify latent fallbacks #1 and #3 are completely eliminated from `run_vs_steam_ai`:
+    - Discard-pile pick (#94 SALT / #91 Star Wars) uses model `top_candidates` only (no `_disc_rank`).
+    - Grain Sales (#67) refuses blind `Return It` fallback when stolen card is unreadable.
+    - Right-bottom `opt_hit` banner no longer blindly clicks `decline`/`nothanks`/`skip`/`no`/`cancel`."""
+    from pathlib import Path
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    live_src = us_src[us_src.index("def run_vs_steam_ai("):]
+    for forbidden in (
+        "def _disc_rank(",
+        "Grain Sales Return It Fallback",
+        '("endturn", "decline", "nothanks")',
+        '("done", "skip", "pass", "cancel", "no", "finish")',
+    ):
+        assert forbidden not in live_src, f"Latent fallback `{forbidden}` still present in run_vs_steam_ai!"
+    assert "taking model's next-ranked legal discard" in live_src
+    assert "Refusing blind discard-pile pick" in live_src
+    assert "refusing blind 'Return It' fallback" in live_src
+
+
+
 
 
 

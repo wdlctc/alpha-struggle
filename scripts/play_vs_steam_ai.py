@@ -4225,15 +4225,35 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     if pick is not None:
                         break
 
-            if pick is None and disc_cands:
-                def _disc_rank(c: dict[str, Any]) -> tuple[int, int, int]:
-                    cid_r = int(c["card_id"])
-                    in_shadow_legal = 1 if cid_r in legal_by_cid else 0
-                    meta = CARDS_BY_ID.get(cid_r, {})
-                    side_s = str(meta.get("side", "NEUTRAL")).upper()
-                    is_us = 2 if side_s == "US" else (1 if side_s == "NEUTRAL" else 0)
-                    return (in_shadow_legal, is_us, int(meta.get("ops", 1)))
-                pick = max(disc_cands, key=_disc_rank)
+            if pick is None and disc_cands and disc_prop is not None:
+                cands_by_cid = {int(c["card_id"]): c for c in disc_cands}
+                legal_cid_by_aid = {
+                    int(a["flat_action_id"]): int(a["target_card_id"])
+                    for a in disc_legal
+                    if a.get("target_card_id") is not None
+                }
+                for cand in (disc_prop.get("top_candidates") or []):
+                    cand_aid = int(cand.get("action_id", -1))
+                    cand_cid = legal_cid_by_aid.get(cand_aid)
+                    if cand_cid is not None and cand_cid in cands_by_cid:
+                        pick = cands_by_cid[cand_cid]
+                        print(
+                            f"[vs_ai] Discard-pile event: wanted #{wanted_disc_cid} not visible -> taking model's next-ranked legal discard #{cand_cid} ({pick['name']}, prob={float(cand.get('prob', 0.0))*100:.1f}%)",
+                            flush=True,
+                        )
+                        break
+
+            if pick is None:
+                waits += 1
+                print(
+                    f"[vs_ai] Refusing blind discard-pile pick (wanted=#{wanted_disc_cid}, shadow_aligned={is_shadow_discard_pick}, visible={[c['name'] for c in disc_cands]}, waits={waits})",
+                    flush=True,
+                )
+                if waits >= 4:
+                    print("[vs_ai] Pausing cleanly rather than blindly picking a discard-pile card.", flush=True)
+                    break
+                time.sleep(0.55)
+                continue
 
             if pick is not None:
                 pick_cid = int(pick["card_id"])
@@ -4396,30 +4416,43 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 waits = 0
                 time.sleep(0.75)
                 continue
-            # Also handle optional right-edge blue banners ("Done / Decline / Skip / Pass / End Turn")
-            # Restrict x >= 0.87 so we never accidentally click Game Log tooltip text on the left side of this ROI!
-            opt_hit = next(
+            # Right-bottom non-Continue banners:
+            # NEVER blindly click gameplay choice buttons (`decline`, `no`, `nothanks`, `skip`, `cancel`)!
+            # Only auto-click `End Turn` / empty-hand `Pass` (pure forced empty-hand turn end), and if
+            # an unaligned choice banner (`pass`/`decline`/`skip`/`no`) appears while shadow is on USSR,
+            # align shadow to US's event so AlphaStruggle makes the real decision!
+            choice_banner_hit = next(
                 (
                     (t, cxy)
                     for t, _, cxy in cont_items
                     if float(cxy[0]) >= 0.87
                     and any(
                         k in re.sub(r"[^a-z]", "", t.lower())
-                        for k in ("endturn", "decline", "nothanks")
+                        for k in ("decline", "nothanks", "skip", "cancel")
                     )
                 ),
                 None,
             )
-            if opt_hit is None and waits >= 2:
-                opt_hit = next(
-                    (
-                        (t, cxy)
-                        for t, _, cxy in cont_items
-                        if float(cxy[0]) >= 0.87
-                        and re.sub(r"[^a-z]", "", t.lower()) in ("done", "skip", "pass", "cancel", "no", "finish")
-                    ),
-                    None,
-                )
+            if choice_banner_hit is not None and shadow["decision_player"] == "USSR":
+                if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
+                    waits = 0
+                    continue
+            opt_hit = next(
+                (
+                    (t, cxy)
+                    for t, _, cxy in cont_items
+                    if float(cxy[0]) >= 0.87
+                    and (
+                        "endturn" in re.sub(r"[^a-z]", "", t.lower())
+                        or (
+                            waits >= 2
+                            and re.sub(r"[^a-z]", "", t.lower()) == "pass"
+                            and not (shadow.get("us_hand") or [])
+                        )
+                    )
+                ),
+                None,
+            )
             if opt_hit is not None and not (
                 shadow["decision_player"] == "US"
                 and (
@@ -4441,7 +4474,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     f_new = _capture_raw(hud_url)
                     if f_new is not None:
                         frame = f_new
-                print(f"[vs_ai] Right-bottom action banner '{opt_hit[0]}' -> clicking {opt_hit[1]}", flush=True)
+                print(f"[vs_ai] Right-bottom empty-hand banner '{opt_hit[0]}' -> clicking {opt_hit[1]}", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": opt_hit[1][0], "ny": opt_hit[1][1], "label": f"Banner {opt_hit[0]}"})
                 if re.sub(r"[^a-z]", "", opt_hit[0].lower()) in ("pass", "endturn"):
                     _commit_empty_hand_pass_in_shadow(engine_url, shadow)
@@ -7444,28 +7477,20 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             continue
 
         if intent in ("play_mode", "op_mode"):
-            # Grain Sales to Soviets (#67): the real stolen USSR card was ALREADY synced into shadow before
-            # `/propose_action`, so AlphaStruggle's own decision governs (Play Event/Ops/Space vs Return It)!
-            # Only fall back to "Return It" if OCR completely failed to identify the stolen card after retries.
+            # Grain Sales to Soviets (#67): the real stolen USSR card MUST be synced into shadow before
+            # `/propose_action` so AlphaStruggle's own decision governs (Play Event/Ops/Space vs Return It)!
+            # NEVER blindly click "Return It" if OCR failed to read the stolen card — retry & pause cleanly!
             if rcid == 67 and shadow.get("decision_type") == "SELECT_PLAY_MODE" and last_grain_sales_sync_key != ar_board_key:
-                gs_items = ocr_roi(perceptor, frame, [0.75, 0.65, 0.99, 0.79])
-                ret_hit = next(
-                    (cxy for t, _, cxy in gs_items if any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("returnit", "returncard", "return"))),
-                    None,
+                waits += 1
+                print(
+                    f"[vs_ai] Grain Sales (#67) stolen card unreadable -> refusing blind 'Return It' fallback (waits={waits})",
+                    flush=True,
                 )
-                if ret_hit is not None:
-                    ret_act = _pick_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done")
-                    if ret_act is not None:
-                        print(
-                            f"[vs_ai] Grain Sales (#67) stolen card unreadable after retries -> fallback 'Return It' {ret_hit} & take 2 Ops",
-                            flush=True,
-                        )
-                        _req(f"{hud_url}/api/click_norm", {"nx": ret_hit[0], "ny": ret_hit[1], "label": "Grain Sales Return It Fallback"})
-                        _req(f"{engine_url}/commit_action", {"flat_action_id": ret_act["flat_action_id"]})
-                        steps += 1
-                        waits = 0
-                        time.sleep(0.75)
-                        continue
+                if waits >= 4:
+                    print("[vs_ai] Pausing cleanly rather than blindly returning Grain Sales card.", flush=True)
+                    break
+                time.sleep(0.55)
+                continue
             sem = prop.get("semantic_button", "")
             # HARD DEFCON-1 & CMC SUICIDE GUARD: before clicking CoupAttempt, always cross-check live top-bar DEFCON
             # and verify USSR's Cuban Missile Crisis (CMC_ACTIVE_USSR) is NOT active!
