@@ -31,7 +31,7 @@ from alpha_struggle.steam_bridge.shadow_sync import COUNTRIES_BY_ID
 # Canonical Eastern Europe Setup country IDs & USSR starting baseline before Setup
 # Deluxe TS starts USSR with 3 East Germany (+ 1 Syria, 1 Iraq, 3 North Korea outside EE).
 EE_SETUP_IDS: tuple[int, ...] = (5, 13, 14, 15, 16, 17, 18, 19, 20)
-USSR_EE_BASELINE: dict[int, int] = {14: 3}  # East Germany starts at 3 USSR
+USSR_EE_BASELINE: dict[int, int] = {5: 1, 14: 3}  # Finland starts at 1 USSR, East Germany starts at 3 USSR
 
 # Canonical Western Europe Setup country IDs & US starting baseline before Setup
 WE_SETUP_IDS: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
@@ -463,32 +463,22 @@ def create_new_offline_game(
     return False
 
 
-def _ocr_single_ussr_slot(perceptor: ScreenPerceptor, frame: np.ndarray, nx: float, ny: float) -> int:
-    """Read USSR (right-half) influence digit inside a calibrated country box."""
-    h, w = frame.shape[:2]
-    # Playdek country box: US is left half [nx-0.018..nx], USSR is right half [nx..nx+0.022], y=[ny-0.022..ny+0.024]
-    x0 = max(0, int((nx - 0.002) * w))
-    x1 = min(w, int((nx + 0.024) * w))
-    y0 = max(0, int((ny - 0.020) * h))
-    y1 = min(h, int((ny + 0.024) * h))
-    crop = frame[y0:y1, x0:x1]
-    if crop.size == 0:
-        return 0
-    # Quick color check: USSR influence tile is either solid red/orange (controlled) or white box with red digit
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    red_px = float((((hsv[:, :, 0] < 16) | (hsv[:, :, 0] > 164)) & (hsv[:, :, 1] > 110) & (hsv[:, :, 2] > 90)).mean())
-    if red_px < 0.04:
-        return 0
-    up = cv2.resize(crop, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-    boxes = perceptor.ocr_roi(up, [0.0, 0.0, 1.0, 1.0])
-    for b in boxes:
-        m = re.search(r"(\d)", b.text.strip())
-        if m:
-            val = int(m.group(1))
-            if 1 <= val <= 9:
-                return val
-    # Fallback: solid controlled tile with OCR miss -> likely 4 (EG/Pol) or 1 (non-controlled)
-    return 1
+def _ocr_single_ussr_slot(
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+    nx: float,
+    ny: float,
+    cid: int = 0,
+) -> int:
+    """Read USSR (right-half) influence digit inside a calibrated country box.
+
+    Delegates to `read_single_country_tile` so country header stability digits (e.g.
+    `Poland 3`, `Hungary 3`, `Romania 3`) are NEVER misread as USSR influence!
+    """
+    from scripts.import_steam_state import read_single_country_tile
+
+    _u, r = read_single_country_tile(perceptor, frame, float(nx), float(ny), int(cid))
+    return int(r)
 
 
 def read_ussr_setup_from_frame(
@@ -496,19 +486,27 @@ def read_ussr_setup_from_frame(
     frame: np.ndarray,
     countries_xy: dict[str, list[float]],
 ) -> list[int]:
-    """Read USSR AI's 6 Eastern Europe Setup placements from a fresh US Setup frame.
+    """Read USSR's 6 Eastern Europe Setup placements from a fresh US Setup frame.
 
     Returns a list of 6 country IDs (with multiplicity) to commit into the shadow engine.
-    Falls back to the standard Playdek AI opening `[14, 15, 15, 15, 15, 18]` (4 EG / 4 Pol / 1 Yugo)
-    if OCR sum != 6.
+    Uses `detect_camera_offset` + `read_single_country_tile` so human or custom AI openings
+    (e.g. 4 EG / 5 Poland / 0 Yugoslavia, or 4 EG / 3 Poland / 2 Yugoslavia) are synced
+    faithfully instead of falling back to the Playdek AI default.
     """
+    from scripts.import_steam_state import detect_camera_offset
+
+    cam_dx, cam_dy = detect_camera_offset(frame)
     placements: list[int] = []
     observed: dict[str, int] = {}
     for cid in EE_SETUP_IDS:
         xy = countries_xy.get(str(cid))
         if not xy:
             continue
-        val = _ocr_single_ussr_slot(perceptor, frame, float(xy[0]), float(xy[1]))
+        nx_adj = float(xy[0]) + cam_dx
+        ny_adj = float(xy[1]) + cam_dy
+        if not (0.095 <= ny_adj <= 0.78):
+            continue
+        val = _ocr_single_ussr_slot(perceptor, frame, nx_adj, ny_adj, cid=cid)
         base = USSR_EE_BASELINE.get(cid, 0)
         added = max(0, val - base)
         if val > 0:
@@ -516,33 +514,27 @@ def read_ussr_setup_from_frame(
         placements.extend([cid] * added)
     if len(placements) == 6:
         return placements
+    print(
+        f"[menu:sync] WARNING: USSR Setup OCR sum={len(placements)} != 6 (observed={observed}) "
+        f"-> falling back to default 4 EG / 4 Pol / 1 Yugo",
+        flush=True,
+    )
     # Standard Playdek USSR AI default (+1 East Germany, +4 Poland, +1 Yugoslavia)
     return [14, 15, 15, 15, 15, 18]
 
 
-def _ocr_single_us_slot(perceptor: ScreenPerceptor, frame: np.ndarray, nx: float, ny: float) -> int:
+def _ocr_single_us_slot(
+    perceptor: ScreenPerceptor,
+    frame: np.ndarray,
+    nx: float,
+    ny: float,
+    cid: int = 0,
+) -> int:
     """Read US (left-half) influence digit inside a calibrated country box."""
-    h, w = frame.shape[:2]
-    x0 = max(0, int((nx - 0.024) * w))
-    x1 = min(w, int((nx + 0.002) * w))
-    y0 = max(0, int((ny - 0.020) * h))
-    y1 = min(h, int((ny + 0.024) * h))
-    crop = frame[y0:y1, x0:x1]
-    if crop.size == 0:
-        return 0
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    blue_px = float(((hsv[:, :, 0] >= 95) & (hsv[:, :, 0] <= 135) & (hsv[:, :, 1] > 90) & (hsv[:, :, 2] > 80)).mean())
-    if blue_px < 0.04:
-        return 0
-    up = cv2.resize(crop, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-    boxes = perceptor.ocr_roi(up, [0.0, 0.0, 1.0, 1.0])
-    for b in boxes:
-        m = re.search(r"(\d)", b.text.strip())
-        if m:
-            val = int(m.group(1))
-            if 1 <= val <= 9:
-                return val
-    return 1
+    from scripts.import_steam_state import read_single_country_tile
+
+    u, _r = read_single_country_tile(perceptor, frame, float(nx), float(ny), int(cid))
+    return int(u)
 
 
 def read_us_setup_from_frame(
@@ -555,6 +547,9 @@ def read_us_setup_from_frame(
     Returns `(we_placements_7, extra_placements_2)`. Falls back cleanly to standard 4 WG / 3 IT (+2 Iran)
     if OCR sums differ.
     """
+    from scripts.import_steam_state import detect_camera_offset
+
+    cam_dx, cam_dy = detect_camera_offset(frame)
     we_added: list[int] = []
     extra_candidates: list[int] = []
     scan_ids = sorted(set(WE_SETUP_IDS) | set(US_START_BASELINE.keys()))
@@ -562,7 +557,11 @@ def read_us_setup_from_frame(
         xy = countries_xy.get(str(cid))
         if not xy:
             continue
-        val = _ocr_single_us_slot(perceptor, frame, float(xy[0]), float(xy[1]))
+        nx_adj = float(xy[0]) + cam_dx
+        ny_adj = float(xy[1]) + cam_dy
+        if not (0.095 <= ny_adj <= 0.78):
+            continue
+        val = _ocr_single_us_slot(perceptor, frame, nx_adj, ny_adj, cid=cid)
         base = US_START_BASELINE.get(cid, 0)
         added = max(0, val - base)
         if added <= 0:
