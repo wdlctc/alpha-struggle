@@ -8932,6 +8932,23 @@ def test_match30_missile_envy_model_give_handoff_and_forced_card_import():
         assert legal_cids == [49], f"Expected ONLY forced #49 Missile Envy legal, got {legal_cids}"
 
 
+def test_match31_missile_envy_prefers_live_floating_card_and_no_blind_floating_fallback():
+    """Match 31 T4 Headline regression:
+    1. When US headlines #49 Missile Envy and USSR gives #50 'We Will Bury You' (shown live in the
+       lower-right floating dock with 'Select Use For Operations'), `_align_shadow_to_us_event` MUST
+       prioritize `read_floating_event_card(perceptor, frame)` over any stale cached `pre_stolen_cid_hint`
+       (which previously injected #29 East European Unrest!) and reject US-side cards on 'foroperations'.
+    2. Unaligned floating cards MUST NOT invoke `_resolve_unexpected_floating_card` (which blindly dumped
+       4 Ops into South Africa #63 -> South Africa 5!)."""
+    from pathlib import Path
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert '_for_ops_only = "foroperations" in top_me_flat' in us_src
+    assert "Refusing blind heuristic fallback on unaligned floating card" in us_src
+    assert "_resolve_unexpected_floating_ops(hud_url, perceptor, countries, fx, fy)" not in us_src
+
+
+
 
 
 
