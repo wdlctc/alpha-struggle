@@ -8643,6 +8643,24 @@ def test_find_pulsing_countries_isolates_dark_controlled_target_and_ignores_stat
     assert hits == [79], f"Expected ONLY pulsing Brazil (#79), got {hits}"
 
 
+def test_match28_trap_modal_scoring_card_drag_and_safe_preview_dismiss():
+    """Match 28 T4 AR7 (Bear Trap + #81 South America Scoring) video-audit regression:
+    1. Both USSR (`play_ussr_vs_steam_ai.py`) and US (`play_vs_steam_ai.py`) handle Scoring cards while
+       Bear Trap / Quagmire modal is open (drag to target box first, fallback collapse tab 0.157/0.422 + click,
+       never committing shadow until Steam confirms).
+    2. Neither script blindly commits an AR Scoring card when `sc_hit is None` while the card is still in hand.
+    3. Preview dismissal over a Bear Trap modal clicks safe top-right margin (0.880, 0.165), NEVER (0.500, 0.450)."""
+    ussr_src = Path("scripts/play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    us_src = Path("scripts/play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "if is_trap_modal and want_cid in SCORING_CARD_IDS:" in ussr_src
+    assert "Collapse Bear Trap Modal" in ussr_src
+    assert "Dismiss Preview Safe Margin" in ussr_src
+    assert "if sc_hit is None and waits < 3:" not in ussr_src
+    assert "if is_trap_modal and target_cid in SCORING_CARD_IDS:" in us_src
+    assert "Collapse Quagmire Modal" in us_src
+    assert "if sc_hit is None and waits < 3:" not in us_src
+
+
 def test_match23_us_hardening_mirrors_and_sigterm_recorder_finalization():
     """Verify US-side hardening mirrors + clean SIGTERM MP4 moov-atom finalization:
     1. launch_steam_ai.py installs a SIGTERM handler that raises KeyboardInterrupt so `recorder.stop()`
