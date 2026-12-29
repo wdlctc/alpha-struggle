@@ -2956,10 +2956,12 @@ def _align_shadow_to_us_event(
     if phase == "ACTION_ROUND" and shadow.get("decision_player") == "USSR":
         # Guard: if Steam's top HUD is STILL on US's own active AR (e.g. a leftover Op click from US's own card
         # like Marshall Plan), NEVER misread US's floating card as USSR playing that same card on the next AR!
-        # Exception: when `ev_cid_hint` is explicitly known (e.g. USSR Blockade #10 prompting US to discard!),
-        # Playdek's top HUD already says "AR6: US Discard...", so do NOT reject on active_side == "US"!
-        if (ev_cid_hint is None and hud.get("active_side") == "US") or (
-            hud.get("ar") is not None and int(hud["ar"]) < int(shadow.get("ar", 1))
+        # Exception: when `ev_cid_hint` is explicitly known (e.g. USSR #10 Blockade prompting US to discard, or
+        # USSR #49 Missile Envy resolving in Headline after Grain Sales overshot shadow to AR1!), do NOT reject
+        # on `active_side == "US"` OR `hud["ar"] < shadow["ar"]`!
+        if ev_cid_hint is None and (
+            hud.get("active_side") == "US"
+            or (hud.get("ar") is not None and int(hud["ar"]) < int(shadow.get("ar", 1)))
         ):
             return False
         ev_cid = ev_cid_hint
@@ -4598,16 +4600,33 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         commit_streak = 0
 
         # Missile Envy (#49) 'Select Card to Give':
-        # Match 30 T7 Headline regression: ALWAYS align shadow to USSR's #49 Missile Envy FIRST (both in
-        # HEADLINE and ACTION_ROUND!) BEFORE falling back to auto-exchange! When US has tied highest-Op cards
-        # (e.g. Marshall Plan 4op / NATO 4op / Flower Power 4op), aligning shadow enters `US SELECT_CARD rcid=49`
-        # so AlphaStruggle itself picks the optimal card (e.g. Flower Power 100.0%) AND naturally sets
-        # `forced_card_id=49` for US's next AR! Only auto-click when ts_engine truly auto-exchanged a unique card.
+        # Match 30 T7 Headline & Trevanian88 T5 Headline (#67 Grain Sales + #49 Missile Envy DEFCON=2
+        # We Will Bury You 99.66% instant win!) regression:
+        # 1) ALWAYS sync live US hand + live DEFCON and align shadow into `US SELECT_CARD rcid=49` FIRST
+        #    so AlphaStruggle itself picks among tied highest-Op cards (even when Grain Sales overshot
+        #    shadow from Headline AR0 to AR1, or when shadow is on US SELECT_CARD rcid=0!).
+        # 2) ONLY auto-click without shadow if there is STRICTLY 1 unique highest-Op card in US's hand
+        #    (a forced TS rule with zero choice). NEVER blindly click `clean_me[0]` on tied cards!
         if ("selectcardtogive" in top_flat or "cardtogive" in top_flat) and not (
             shadow.get("decision_player") == "US"
             and shadow.get("decision_type") == "SELECT_CARD"
             and int(shadow.get("resolving_card_id") or 0) == 49
         ):
+            # Sync live US hand & DEFCON BEFORE triggering #49 in shadow so AlphaStruggle sees all tied cards & DEFCON=2!
+            raw_me_pre = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
+            clean_me_pre = [
+                c
+                for c in _dedup_cards(raw_me_pre)
+                if int(c["card_id"]) != 6 and int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)) > 0
+            ]
+            d_me_live = detect_defcon_from_top_bar(frame)
+            if d_me_live is None and hud.get("defcon") is not None:
+                d_me_live = int(hud["defcon"])
+            if d_me_live is not None and 2 <= int(d_me_live) <= 5 and int(d_me_live) != int(shadow.get("defcon", 5)):
+                try:
+                    _req(f"{engine_url}/sync_scalars", {"defcon": int(d_me_live)})
+                except Exception:
+                    pass
             if shadow.get("decision_player") == "USSR":
                 _align_shadow_to_us_event(
                     hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=49
@@ -4620,6 +4639,35 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 ):
                     waits = 0
                     continue
+            # If shadow was NOT on USSR (or in-place align didn't reach rcid=49) and US has >=2 tied highest-Op cards,
+            # force-import live board as USSR AR so we can execute #49 EVENT and let AlphaStruggle choose!
+            max_ops_pre = max((int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)) for c in clean_me_pre), default=0)
+            tied_me_pre = [
+                c for c in clean_me_pre if int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)) == max_ops_pre
+            ]
+            if len(tied_me_pre) >= 2:
+                try:
+                    import_live_steam_state(
+                        hud_url,
+                        engine_url,
+                        override_player="USSR",
+                        override_phase="ACTION_ROUND",
+                        override_ar=max(1, int(shadow.get("ar", 1))),
+                    )
+                    shadow = _req(f"{engine_url}/summary")
+                    _align_shadow_to_us_event(
+                        hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=49
+                    )
+                    shadow = _req(f"{engine_url}/summary")
+                    if (
+                        shadow.get("decision_player") == "US"
+                        and shadow.get("decision_type") == "SELECT_CARD"
+                        and int(shadow.get("resolving_card_id") or 0) == 49
+                    ):
+                        waits = 0
+                        continue
+                except Exception as exc_me:
+                    print(f"[vs_ai] Missile Envy forced model-align recovery failed ({exc_me})", flush=True)
         if (
             ("selectcardtogive" in top_flat or "cardtogive" in top_flat)
             and not (
@@ -4635,11 +4683,26 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if int(c["card_id"]) != 6 and int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)) > 0
             ]
             if clean_me:
-                clean_me.sort(key=lambda c: int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)), reverse=True)
-                pick_me = clean_me[0]
+                max_ops_me = max(int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)) for c in clean_me)
+                tied_me = [
+                    c for c in clean_me if int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)) == max_ops_me
+                ]
+                if len(tied_me) >= 2:
+                    waits += 1
+                    print(
+                        f"[vs_ai] Refusing blind Missile Envy pick among {len(tied_me)} tied {max_ops_me}-Op cards "
+                        f"({[c['name'] for c in tied_me]}, waits={waits}) — must be chosen by AlphaStruggle!",
+                        flush=True,
+                    )
+                    if waits >= 4:
+                        print("[vs_ai] Pausing cleanly rather than blindly picking a tied Missile Envy card.", flush=True)
+                        break
+                    time.sleep(0.55)
+                    continue
+                pick_me = tied_me[0]
                 cx_m, cy_m = float(pick_me["click_norm"][0]), min(float(pick_me["click_norm"][1]), 0.888)
                 print(
-                    f"[vs_ai] Missile Envy 'Select Card to Give' (auto-exchanged in shadow) -> clicking #{pick_me['card_id']} ({pick_me['name']}) ({cx_m:.3f},{cy_m:.3f})",
+                    f"[vs_ai] Missile Envy 'Select Card to Give' (unique forced {max_ops_me}-Op card) -> clicking #{pick_me['card_id']} ({pick_me['name']}) ({cx_m:.3f},{cy_m:.3f})",
                     flush=True,
                 )
                 _req(f"{hud_url}/api/click_norm", {"nx": cx_m, "ny": cy_m, "label": f"Missile Envy Give #{pick_me['card_id']}"})
