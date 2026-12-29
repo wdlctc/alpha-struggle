@@ -4423,6 +4423,23 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         if (waits >= 3 and loop_idx % 3 == 0) or loop_idx % 20 == 0:
             full_lines = [t for t, _, _ in ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])]
             scr_kind = classify_playdek_screen(full_lines)
+            if scr_kind == "network_lost":
+                print(
+                    "[vs_ai] Playdek 'Network Connection Lost' modal detected -> clicking OK (0.500, 0.610) & auto-reconnecting Online game!",
+                    flush=True,
+                )
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.610, "label": "Dismiss Network Connection Lost OK"})
+                time.sleep(1.5)
+                try:
+                    from alpha_struggle.steam_bridge.playdek_menu import accept_online_invite
+
+                    if accept_online_invite(hud_url, perceptor, wait_timeout_s=90.0):
+                        time.sleep(1.0)
+                        import_live_steam_state(hud_url, engine_url, allow_turn_regression=False, full_scan=False)
+                except Exception as exc_net:
+                    print(f"[vs_ai] Online reconnect after Network Connection Lost note: {exc_net}", flush=True)
+                waits = 0
+                continue
             if scr_kind in ("game_over", "offline_game_list"):
                 print(
                     f"[vs_ai] === STEAM GAME OVER DETECTED === T{shadow['turn']} AR{shadow['ar']} | "

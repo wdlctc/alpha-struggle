@@ -8869,6 +8869,20 @@ def test_match27_junta_stage1_coup_replay_and_panned_edge_1op_guard():
     assert "Re-clicking dropped model target #" in us_src
 
 
+def test_network_connection_lost_classification_and_auto_reconnect():
+    """Match 29 T1 AR2 regression: Playdek's 'WARNING / Network Connection Lost. / OK' modal must be
+    classified as 'network_lost' and auto-reconnected by both US and USSR drivers instead of stalling."""
+    from pathlib import Path
+    from alpha_struggle.steam_bridge.playdek_menu import classify_playdek_screen
+
+    assert classify_playdek_screen(["WARNING", "Network Connection Lost.", "OK"]) == "network_lost"
+    root = Path(__file__).resolve().parents[1]
+    assert 'if scr_kind == "network_lost":' in (root / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert 'if scr == "network_lost":' in (root / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert 'if scr == "network_lost":' in (root / "alpha_struggle" / "steam_bridge" / "playdek_menu.py").read_text(encoding="utf-8")
+
+
+
 
 
 
