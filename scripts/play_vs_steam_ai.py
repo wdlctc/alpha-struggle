@@ -4571,9 +4571,29 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             continue
         commit_streak = 0
 
-        # Missile Envy (#49) 'Select Card to Give' mirror: when USSR plays Missile Envy and US has a unique
-        # highest-Op card, ts_engine auto-exchanges it without a US SELECT_CARD step while Playdek STILL asks
-        # US to click that glowing card and confirm! Handle the forced click directly without touching shadow.
+        # Missile Envy (#49) 'Select Card to Give':
+        # Match 30 T7 Headline regression: ALWAYS align shadow to USSR's #49 Missile Envy FIRST (both in
+        # HEADLINE and ACTION_ROUND!) BEFORE falling back to auto-exchange! When US has tied highest-Op cards
+        # (e.g. Marshall Plan 4op / NATO 4op / Flower Power 4op), aligning shadow enters `US SELECT_CARD rcid=49`
+        # so AlphaStruggle itself picks the optimal card (e.g. Flower Power 100.0%) AND naturally sets
+        # `forced_card_id=49` for US's next AR! Only auto-click when ts_engine truly auto-exchanged a unique card.
+        if ("selectcardtogive" in top_flat or "cardtogive" in top_flat) and not (
+            shadow.get("decision_player") == "US"
+            and shadow.get("decision_type") == "SELECT_CARD"
+            and int(shadow.get("resolving_card_id") or 0) == 49
+        ):
+            if shadow.get("decision_player") == "USSR":
+                _align_shadow_to_us_event(
+                    hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=49
+                )
+                shadow = _req(f"{engine_url}/summary")
+                if (
+                    shadow.get("decision_player") == "US"
+                    and shadow.get("decision_type") == "SELECT_CARD"
+                    and int(shadow.get("resolving_card_id") or 0) == 49
+                ):
+                    waits = 0
+                    continue
         if (
             ("selectcardtogive" in top_flat or "cardtogive" in top_flat)
             and not (
@@ -7557,12 +7577,40 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     continue
                 waits += 1
                 if waits == 4 and shadow.get("phase") in ("ACTION_ROUND", "HEADLINE"):
+                    # Match 30 T7 AR1 regression: if US holds #49 Missile Envy and clicking ANOTHER card
+                    # (e.g. #21 NATO) repeatedly opened a zoomed preview instead of PlayMode buttons, Playdek
+                    # has locked all other cards because US is forced to play #49 Missile Envy! Re-import with
+                    # `forced_card_id=49, forced_card_player="US"` so AlphaStruggle plays #49 cleanly.
+                    _us_hand_pm = {int(c["id"]) for c in (shadow.get("us_hand") or [])}
+                    _last_us_sel_cid = None
+                    for _rec_pm in reversed((shadow.get("history") or [])[-4:]):
+                        if _rec_pm.get("side") == "US":
+                            _m_pm = re.search(r"SelectCard #(\d+)", str(_rec_pm.get("action_name", "")))
+                            if _m_pm:
+                                _last_us_sel_cid = int(_m_pm.group(1))
+                                break
+                    _force_me_cid = (
+                        49
+                        if (
+                            shadow.get("phase") == "ACTION_ROUND"
+                            and 49 in _us_hand_pm
+                            and _last_us_sel_cid is not None
+                            and _last_us_sel_cid != 49
+                        )
+                        else None
+                    )
                     print(
-                        f"[vs_ai] US Button '{sem}' missing for 4 polls (saw {[t for t, _, _ in right_items]}) -> self-healing via import_live_steam_state!",
+                        f"[vs_ai] US Button '{sem}' missing for 4 polls (saw {[t for t, _, _ in right_items]}) -> self-healing via import_live_steam_state!"
+                        + (" (forcing #49 Missile Envy)" if _force_me_cid else ""),
                         flush=True,
                     )
                     try:
-                        import_live_steam_state(hud_url, engine_url)
+                        import_live_steam_state(
+                            hud_url,
+                            engine_url,
+                            forced_card_id=_force_me_cid,
+                            forced_card_player="US" if _force_me_cid else None,
+                        )
                     except Exception as exc:
                         print(f"[vs_ai] PlayMode live re-import failed ({exc})", flush=True)
                     time.sleep(0.55)

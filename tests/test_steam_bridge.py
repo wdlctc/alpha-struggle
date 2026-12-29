@@ -8898,6 +8898,41 @@ def test_has_glowing_right_circle_rejects_monochrome_white_effect_popup():
     assert _has_glowing_right_circle(commit_frame) is True
 
 
+def test_match30_missile_envy_model_give_handoff_and_forced_card_import():
+    """Match 30 T7 Headline / T7 AR1 regression:
+    1. When Playdek asks 'Select Card to Give' for USSR's #49 Missile Envy, play_vs_steam_ai.py MUST
+       align shadow via `_align_shadow_to_us_event(..., ev_cid_hint=49)` FIRST so AlphaStruggle chooses
+       among tied highest-Op cards (e.g. #59 Flower Power 100% vs #23 Marshall Plan 0%) instead of
+       blindly clicking the leftmost 4-Op card!
+    2. `ShadowEngineBridge.import_board_state(..., forced_card_id=49, forced_card_player='US')` must
+       restrict legal actions strictly to #49 Missile Envy (and preserve it across re-imports)."""
+    from pathlib import Path
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge
+
+    root = Path(__file__).resolve().parents[1]
+    us_src = (root / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "ev_cid_hint=49" in us_src
+    assert 'forced_card_id=_force_me_cid' in us_src
+
+    ckpt = root / "runs" / "h100_v7" / "best.pt"
+    if not ckpt.exists():
+        ckpt = root / "runs" / "h100_v3" / "swa_u14600_u16000.pt"
+    if ckpt.exists():
+        se = ShadowEngineBridge(checkpoint_path=str(ckpt), device="cpu")
+        se.import_board_state({
+            "turn": 7, "ar": 1, "phase": "ACTION_ROUND", "decision_player": "US",
+            "vp": -11, "defcon": 2,
+            "us_hand": [21, 59, 49, 29, 19],
+            "ussr_hand_count": 7,
+            "countries": {"7": [5, 1], "10": [4, 0]},
+            "forced_card_id": 49, "forced_card_player": "US",
+            "preserve_existing": False,
+        })
+        legal_cids = [a.get("target_card_id") for a in se.legal_actions()]
+        assert legal_cids == [49], f"Expected ONLY forced #49 Missile Envy legal, got {legal_cids}"
+
+
+
 
 
 

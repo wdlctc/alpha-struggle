@@ -556,6 +556,20 @@ class ShadowEngineBridge:
         ctx.allow_early_stop = 0
         ctx.event_stage = 0
 
+        # Preserve or apply forced card play (e.g. #49 Missile Envy forced AR1 play)
+        fc_id_in = data.get("forced_card_id")
+        fc_pl_in = data.get("forced_card_player")
+        if fc_id_in is not None and int(fc_id_in) > 0:
+            st.forced_card_id = int(fc_id_in)
+            st.forced_card_player = ts.Player.USSR if str(fc_pl_in or "").upper() == "USSR" else ts.Player.US
+        elif preserve_any and int(getattr(prev_st, "forced_card_id", 0) or 0) > 0:
+            prev_fc = int(prev_st.forced_card_id)
+            prev_fp = prev_st.forced_card_player
+            want_loc = ts.CardLocation.USSR_HAND if prev_fp == ts.Player.USSR else ts.CardLocation.US_HAND
+            if st.get_card_location(prev_fc) == want_loc:
+                st.forced_card_id = prev_fc
+                st.forced_card_player = prev_fp
+
         self.state = st
         self.step_count = int(data.get("step_count", 0))
         self.history = [{"step": 0, "turn": turn, "ar": ar, "side": "IMPORT", "action_name": f"Imported Steam T{turn} AR{ar}", "vp": int(st.victory_points), "defcon": int(st.defcon)}]
