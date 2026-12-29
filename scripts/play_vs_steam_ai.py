@@ -4088,7 +4088,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 flush=True,
             )
             try:
-                import_live_steam_state(hud_url, engine_url)
+                import_live_steam_state(hud_url, engine_url, allow_turn_regression=True)
                 shadow = _req(f"{engine_url}/summary")
                 waits = 0
                 time.sleep(0.5)
