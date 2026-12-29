@@ -890,6 +890,35 @@ def _scan_active_effect_card_ids(
     return out
 
 
+def _resolve_import_turn(
+    hud_turn: int | None,
+    floor_turn: int,
+    allow_turn_regression: bool = False,
+    confirm_turn_fn=None,
+) -> tuple[int, str]:
+    """Resolve the live Turn number during import_live_steam_state.
+
+    - Twilight Struggle only has Turns 1..10, so floor_turn is capped at 10 (prevents a
+      phantom-terminal shadow Turn 11 from clamping real Turn 10 back up to 11).
+    - Single-frame wild OCR drops (e.g. bold '09' -> '1' or '7') are still rejected.
+    - A 1-turn rollback (`hud_turn == floor_turn - 1`, e.g. Match 32 T8 AR7 empty-hand
+      where shadow prematurely advanced to T9 while Steam stayed on T8 AR7) is accepted
+      when `confirm_turn_fn` confirms the exact same Turn on a second live frame!
+    """
+    turn = int(hud_turn) if hud_turn else 1
+    capped_floor = min(10, max(1, int(floor_turn or 1)))
+    if allow_turn_regression or capped_floor <= 1 or turn >= capped_floor:
+        return min(10, max(1, turn)), "direct"
+    if turn == capped_floor - 1 and confirm_turn_fn is not None:
+        try:
+            turn2 = confirm_turn_fn()
+            if turn2 is not None and int(turn2) == turn:
+                return turn, "confirmed_rollback"
+        except Exception:
+            pass
+    return capped_floor, "clamped"
+
+
 def import_live_steam_state(
     hud_url: str,
     engine_url: str,
@@ -1022,17 +1051,33 @@ def import_live_steam_state(
     clean_cards = _dedup_cards(raw_cards)
     us_hand = [int(c["card_id"]) for c in clean_cards if int(c["card_id"]) != 6]
 
-    turn = int(hud["turn"]) if hud.get("turn") else 1
-    # Monotonic Turn guard: never let a single-frame OCR misread (e.g. bold '09' -> '1' or '7')
-    # regress shadow engine back to an earlier Era and wipe MilOps/Space/Effects!
-    if not allow_turn_regression:
-        floor_turn = int(min_turn) if min_turn is not None else max(1, int(cur_sh_meta.get("turn") or 1))
-        if floor_turn > 1 and turn < floor_turn:
-            print(
-                f"[import_steam] Ignoring regressive Turn OCR T{turn} < shadow T{floor_turn} -> keeping T{floor_turn}",
-                flush=True,
-            )
-            turn = floor_turn
+    raw_hud_turn = int(hud["turn"]) if hud.get("turn") else 1
+    floor_turn = int(min_turn) if min_turn is not None else max(1, int(cur_sh_meta.get("turn") or 1))
+
+    def _confirm_turn_second_frame() -> int | None:
+        time.sleep(0.25)
+        f_chk = _capture_raw(hud_url)
+        if f_chk is None:
+            return None
+        h_chk = read_top_hud(perceptor, f_chk)
+        return int(h_chk["turn"]) if h_chk.get("turn") else None
+
+    turn, turn_reason = _resolve_import_turn(
+        raw_hud_turn,
+        floor_turn,
+        allow_turn_regression=allow_turn_regression,
+        confirm_turn_fn=_confirm_turn_second_frame,
+    )
+    if turn_reason == "confirmed_rollback":
+        print(
+            f"[import_steam] Confirmed 1-turn rollback T{turn} (shadow prematurely at T{floor_turn}) across 2 frames -> accepting T{turn}",
+            flush=True,
+        )
+    elif turn_reason == "clamped":
+        print(
+            f"[import_steam] Ignoring regressive Turn OCR T{raw_hud_turn} < shadow T{min(10, floor_turn)} -> keeping T{turn}",
+            flush=True,
+        )
     is_hl = bool(hud.get("is_headline", False))
     ar = int(override_ar) if override_ar is not None else (0 if is_hl else int(hud.get("ar") or 1))
     phase = override_phase or ("HEADLINE" if is_hl else "ACTION_ROUND")

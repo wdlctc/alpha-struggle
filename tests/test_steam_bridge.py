@@ -8986,6 +8986,45 @@ def test_match32_pointnode_burst_breaks_on_resolving_card_change():
         assert "!= burst_ar" in src, f"{label} PointNode burst missing ar break!"
 
 
+def test_match32_resolve_import_turn_confirms_one_turn_rollback_and_caps_turn10():
+    """Match 32 T8 AR7 -> T9 -> T10 regression:
+    - Shadow floor_turn is capped at 10 (phantom terminal T11 never clamps real T10 up to 11).
+    - A 1-turn rollback confirmed across 2 live HUD frames (e.g. T8 AR7 empty-hand while shadow
+      prematurely advanced to T9) is accepted instead of shifting the entire next turn by +1.
+    - Wild single-frame OCR misreads (e.g. T9 -> T1 or T7, or unconfirmed T9 -> T8) stay clamped."""
+    from pathlib import Path
+    from scripts.import_steam_state import _resolve_import_turn
+
+    # 1) Phantom terminal T11 must NEVER clamp valid live T10 up to T11
+    t, reason = _resolve_import_turn(10, floor_turn=11, allow_turn_regression=False)
+    assert (t, reason) == (10, "direct")
+
+    # 2) Match 32 T8 AR7: 2 consecutive live frames reading T8 confirm shadow overshot to T9
+    t, reason = _resolve_import_turn(8, floor_turn=9, allow_turn_regression=False, confirm_turn_fn=lambda: 8)
+    assert (t, reason) == (8, "confirmed_rollback")
+
+    # 3) Single-frame blip (frame 1 reads 8, frame 2 reads 9) stays clamped at 9
+    t, reason = _resolve_import_turn(8, floor_turn=9, allow_turn_regression=False, confirm_turn_fn=lambda: 9)
+    assert (t, reason) == (9, "clamped")
+
+    # 4) Wild OCR drop ('09' -> '1' or '7') is clamped immediately without calling confirm_turn_fn
+    called = []
+    t, reason = _resolve_import_turn(1, floor_turn=9, allow_turn_regression=False, confirm_turn_fn=lambda: called.append(1) or 1)
+    assert (t, reason) == (9, "clamped") and not called
+
+    # 5) Explicit allow_turn_regression=True always trusts live Turn (capped 1..10)
+    t, reason = _resolve_import_turn(8, floor_turn=10, allow_turn_regression=True)
+    assert (t, reason) == (8, "direct")
+
+    # 6) Both US and USSR phantom-terminal recoveries pass allow_turn_regression=True
+    root = Path(__file__).resolve().parents[1]
+    us_src = (root / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    ussr_src = (root / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "import_live_steam_state(hud_url, engine_url, allow_turn_regression=True)" in us_src
+    assert 'import_live_steam_state(hud_url, engine_url, allow_turn_regression=True, full_scan=False, my_side="USSR")' in ussr_src
+
+
+
 
 
 

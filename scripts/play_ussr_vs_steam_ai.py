@@ -1781,7 +1781,7 @@ def run_ussr_vs_steam_ai(
                 f"while Steam is still in_game -> re-importing live Steam board (my_side=USSR)!",
                 flush=True,
             )
-            import_live_steam_state(hud_url, engine_url, full_scan=False, my_side="USSR")
+            import_live_steam_state(hud_url, engine_url, allow_turn_regression=True, full_scan=False, my_side="USSR")
             waits = 0
             time.sleep(0.5)
             continue
