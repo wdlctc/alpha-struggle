@@ -1,0 +1,109 @@
+# AlphaStruggle v8 Round-4C: Pure 1-Variable muP-KL Initial LR Test on d=384, 8L (32 opt steps/upd | Base+Y)
+# Direct 1-variable A/B against R2-C (d=384/8L, 32 opt steps/upd, unscaled 2.0e-4/3.0e-4 -> kl=0.021-0.028):
+#   - R4-B proved that dropping early opt-step density to 16/upd (ga=4) + ema=0.9995 lost -132 Elo at u=400!
+#   - R4-C restores exact 32 opt steps/upd (mb=1024, ga=2 -> 4,096 global batch at 65k dec/upd) & fast early
+#     ema_decay=0.999, changing ONLY initial LR by our exact muP KL law (1/sqrt((384/256)*(8/6)) = 0.707):
+#       adam_lr: 2.0e-4 -> 1.4e-4,  muon_lr: 3.0e-4 -> 2.1e-4  (targeting exact kl~0.011-0.014 from u=1!)
+#   - Keeps max_decisions_per_update=65536 so u=1001 LR decay (0.7x -> 9.8e-5/1.47e-4) never triggers
+#     a 64-opt-step kl blowup even if running unattended.
+seed: 2080
+device: cuda
+
+model:
+  d_model: 384
+  n_layers: 8
+  n_heads: 6
+  ff_mult: 4
+  max_attended_cards: 40
+  separate_macro_micro: true
+  use_consequences: true
+  use_entity_identities: true
+  use_privileged_critic: true
+  priv_dropout: 0.25
+  use_hl_gauss: true
+  hl_bins: 128
+  hl_min: -1.5
+  hl_max: 1.5
+  hl_detach_trunk: false
+  use_opp_hand_aux: true
+  recycle: false
+  side_split: true
+  use_card_defcon_features: true
+  use_card_event_status: true
+  use_card_belief: true
+  use_per_card_opp_hand_head: true
+  feature_version: 2
+  obs_features: 63494
+  use_tower_net: true
+  use_graph_attn_bias: false
+  use_ar_slack_globals: true
+  use_unattended_card_norm: false
+  use_public_critic_head: true
+  use_belief_recycling: false
+
+ppo:
+  clip_eps: 0.2
+  ppo_epochs: 2
+  minibatch_size: 1024
+  grad_accum_steps: 2
+  target_kl: 0.03
+  value_loss_coef: 0.5
+  hl_value_loss_coef: 0.25
+  opp_hand_aux_coef: 0.25
+  pub_critic_distill_coef: 0.25
+  ent_coef_macro: 0.025
+  ent_coef_micro: 0.008
+  ent_anneal_start_update: 2500
+  ent_anneal_end_update: 5000
+  ent_min_scale: 0.40
+  max_grad_norm: 1.0
+  separate_adv_norm: true
+  per_side_adv_norm: true
+  per_side_grad_clip: true
+  adam_lr: 1.4e-4
+  muon_lr: 2.1e-4
+  use_muon: true
+  muon_exclude_glob_proj: true
+  weight_decay: 1.0e-4
+  ema_decay: 0.999
+  ema_warmup_steps: 100
+  ema_per_opt_step: true
+  ema_smooth_warmup: true
+  drop_incomplete_accum_chunks: true
+  use_bf16: true
+  compile_model: true
+
+train:
+  total_updates: 1600
+  decisions_per_update: 65536
+  num_envs_per_rank: 512
+  self_play_ratio: 0.70
+  pfsp_uniform_mix: 0.05
+  pfsp_seat_aware: false
+  pfsp_per_game_pin: false
+  pfsp_active_slots: 2
+  pfsp_opp_temp: 1.0
+  obs_features: 63494
+  gamma: 1.0
+  gae_lambda: 0.95
+  two_timescale_gae: true
+  macro_lambda: 0.95
+  cut_micro_at_macro: true
+  smdp_ar_aligned: true
+  practice_ratio: 0.25
+  practice_capacity: 512
+  practice_v2: true
+  late_war_scenario_ratio: 0.0
+  pool_add_every: 60
+  pool_max_size: 64
+  eval_every: 200
+  eval_seed_pairs: 50
+  eval_batch_envs: 50
+  eval_seed_offset: 700000
+  eval_rotate_stride: 0
+  eval_ddp_shard: true
+  eval_opponents: ["e8_300m", "e8_1b", "e8_13b_1539", "e81_b6_1573", "e9_20b_1636"]
+  save_every: 200
+  lr_halve_updates: [1001]
+  lr_decay_factor: 0.7
+  max_decisions_per_update: 65536
