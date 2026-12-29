@@ -4436,6 +4436,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     if accept_online_invite(hud_url, perceptor, wait_timeout_s=90.0):
                         time.sleep(1.0)
                         import_live_steam_state(hud_url, engine_url, allow_turn_regression=False, full_scan=False)
+                    else:
+                        print("[vs_ai] Playdek froze on blank screen after Network Connection Lost -> requesting client relaunch!", flush=True)
+                        return False
                 except Exception as exc_net:
                     print(f"[vs_ai] Online reconnect after Network Connection Lost note: {exc_net}", flush=True)
                 waits = 0
