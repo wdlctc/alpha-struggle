@@ -721,6 +721,7 @@ def accept_online_invite(
     opp_flat = re.sub(r"[^a-z0-9]", "", opponent.lower()) if opponent else ""
     deadline = time.time() + float(wait_timeout_s)
     empty_polls = 0
+    unknown_polls = 0
     step = 0
 
     while time.time() < deadline:
@@ -865,6 +866,15 @@ def accept_online_invite(
             empty_polls = 0
             time.sleep(1.8)
             continue
+
+        if scr == "unknown" and "gamelist" not in flat_all and "noactivegames" not in flat_all:
+            unknown_polls += 1
+            if unknown_polls >= 12:
+                log_fn("[menu:online] Playdek stuck on blank 'unknown' screen for 12 polls -> aborting lobby wait for client relaunch!")
+                return False
+            time.sleep(1.0)
+            continue
+        unknown_polls = 0
 
         # On Online Lobby (`online_menu`), verify we are on Active `GAME LIST` (not `COMPLETED GAME LIST`)
         right_hdr = " ".join(t.lower() for t, _, _ in ocr_roi(perc, frame, [0.44, 0.00, 0.99, 0.09]))
