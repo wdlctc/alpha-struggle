@@ -6579,6 +6579,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             last_pan_dir: str | None = None
             last_clicked_cid: str | None = None
             prev_rem = int(shadow.get("remaining_steps", 0))
+            burst_stage = int(shadow.get("event_stage") or 0)
+            burst_phase = str(shadow.get("phase") or "")
+            burst_ar = int(shadow.get("ar", 0))
             m_setup_rem = re.search(r"place\s*(\d+)", top_txt.lower()) if prop.get("phase") == "SETUP" else None
             setup_rem_before = int(m_setup_rem.group(1)) if m_setup_rem else None
             while (
@@ -6686,7 +6689,18 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 waits = 0
                 sh_now = _req(f"{engine_url}/summary")
                 cur_rem = int(sh_now.get("remaining_steps", 0))
-                if sh_now.get("waiting_for_die") or sh_now.get("is_terminal") or sh_now["decision_player"] != "US":
+                # Break out of burst whenever the resolving card, event stage, phase, or AR changes
+                # (e.g. Match 32 T2 AR2 #22 Independent Reds -> #106 NORAD, Headline event 1 -> event 2,
+                # or multi-stage events requiring an intermediate 'Commit Your Decision' click on Steam)!
+                if (
+                    sh_now.get("waiting_for_die")
+                    or sh_now.get("is_terminal")
+                    or sh_now["decision_player"] != "US"
+                    or int(sh_now.get("resolving_card_id") or 0) != burst_rcid
+                    or int(sh_now.get("event_stage") or 0) != burst_stage
+                    or str(sh_now.get("phase") or "") != burst_phase
+                    or int(sh_now.get("ar", 0)) != burst_ar
+                ):
                     break
                 # Pause cleanly between Setup sub-phases (7 Western Europe -> +2 US handicap transition)
                 if sh_now.get("phase") == "SETUP" and cur_rem > prev_rem:
