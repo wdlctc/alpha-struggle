@@ -107,6 +107,12 @@ def classify_playdek_screen(lines: list[str]) -> str:
     if not flat:
         return "unknown"
 
+    if (
+        "networkconnectionlost" in flat
+        or "connectionlost" in flat
+        or ("warning" in flat and "network" in flat and "ok" in flat)
+    ):
+        return "network_lost"
     if "areyousure" in flat and "forfeit" in flat:
         return "forfeit_confirm"
     if "forfeitgame" in flat or ("paused" in flat and ("exitgame" in flat or "resumegame" in flat)):
@@ -730,12 +736,22 @@ def accept_online_invite(
         joined_low = " ".join(t.lower() for t in lines)
         flat_all = re.sub(r"[^a-z0-9]", "", joined_low)
 
+        if scr == "network_lost":
+            ok_xy = _find_text_xy(items, ("ok",)) or (0.500, 0.610)
+            log_fn(f"[menu:online] Dismissing 'Network Connection Lost' modal -> OK {ok_xy}")
+            _click(hud_url, ok_xy[0], ok_xy[1], "Dismiss Network Connection Lost")
+            time.sleep(1.5)
+            continue
+
         if scr == "in_game":
             top_items = ocr_roi(perc, frame, [0.22, 0.05, 0.78, 0.14])
             top_txt = " ".join(t.lower() for t, _, _ in top_items)
             cards = perc.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])
             log_fn(f"[menu:online] Entered Online game! top={top_txt!r}, visible_cards={len(cards)}")
-            if len(cards) >= 7 or any(k in top_txt for k in ("setup", "place", "waiting", "headline")):
+            if len(cards) >= 1 or any(
+                k in top_txt
+                for k in ("setup", "place", "waiting", "headline", "play", "action", "select", "commit", "discard", "coup", "realign")
+            ):
                 time.sleep(0.8)
                 return True
             time.sleep(1.0)

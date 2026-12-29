@@ -1718,6 +1718,25 @@ def run_ussr_vs_steam_ai(
             full_items = ocr_roi(perceptor, frame, [0.05, 0.05, 0.95, 0.95])
             full_lines = [t for t, _, _ in full_items]
             scr = classify_playdek_screen(full_lines)
+            if scr == "network_lost":
+                print(
+                    "[vs_ai_ussr] Playdek 'Network Connection Lost' modal detected -> clicking OK (0.500, 0.610) & auto-reconnecting Online game!",
+                    flush=True,
+                )
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.610, "label": "Dismiss Network Connection Lost OK"})
+                time.sleep(1.5)
+                try:
+                    from alpha_struggle.steam_bridge.playdek_menu import accept_online_invite
+
+                    if accept_online_invite(hud_url, perceptor, wait_timeout_s=90.0):
+                        time.sleep(1.0)
+                        import_live_steam_state(
+                            hud_url, engine_url, allow_turn_regression=False, full_scan=False, my_side="USSR"
+                        )
+                except Exception as exc_net:
+                    print(f"[vs_ai_ussr] Online reconnect after Network Connection Lost note: {exc_net}", flush=True)
+                waits = 0
+                continue
             if scr in ("game_over", "offline_game_list", "main_menu"):
                 hud_end = read_top_hud(perceptor, frame)
                 print(
