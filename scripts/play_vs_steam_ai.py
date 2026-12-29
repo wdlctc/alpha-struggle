@@ -6516,7 +6516,14 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 # Nordics) during 1-Op remaining Place Influence (Match 27 T5 AR1 regression): centered board sync
                 # cannot see clipped edge tiles, so if USSR actually controls the panned country (costs 2 Ops > 1 left),
                 # sync its real live influence into shadow & let AlphaStruggle choose a legal 1-Op country!
-                if p_dir is not None and burst_rcid == 0 and prev_rem == 1 and prop.get("phase") == "ACTION_ROUND":
+                # Match 28 T4 AR7 guard: ONLY run during Place Influence — NEVER during Realignment or Coup where
+                # targeting a USSR-controlled country (e.g. Argentina 0/2) with 1 roll remaining is 100% legal!
+                _is_place_inf_edge = (
+                    "place" in top_flat
+                    and "influence" in top_flat
+                    and not any(k in top_flat for k in ("realign", "coup", "war"))
+                )
+                if _is_place_inf_edge and p_dir is not None and burst_rcid == 0 and prev_rem == 1 and prop.get("phase") == "ACTION_ROUND":
                     f_edge = _capture_raw(hud_url)
                     if f_edge is not None:
                         u_ed, r_ed = read_single_country_tile(perceptor, f_edge, nx_adj, ny_adj, int(cid))
