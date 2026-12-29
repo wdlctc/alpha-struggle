@@ -9061,6 +9061,24 @@ def test_ussr_setup_reader_handles_human_4eg_5pol_0yugo_and_remove_ussr_guard(mo
     assert "has 0 USSR influence on Steam" in us_src
 
 
+def test_missile_envy_headline_overshoot_never_blindly_picks_tied_card():
+    """Trevanian88 T5 Headline (#67 Grain Sales + #49 Missile Envy at DEFCON=2) regression:
+    1) `_align_shadow_to_us_event` with explicit `ev_cid_hint=49` must NOT reject when
+       `hud['ar'] == 0 < shadow['ar'] == 1` (Headline overshoot after Grain Sales).
+    2) `run_vs_steam_ai` must NEVER blindly pick `clean_me[0]` among >=2 tied highest-Op cards
+       (which bypassed AlphaStruggle's 99.66% DEFCON-1 win pick `#50 We Will Bury You`!)."""
+    from pathlib import Path
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    # 1) Explicit ev_cid_hint bypasses hud.ar < shadow.ar guard
+    assert 'if ev_cid_hint is None and (\n            hud.get("active_side") == "US"' in us_src
+    # 2) Blind clean_me[0] pick is gone; tied cards >= 2 refuse blind pick and force model alignment
+    assert "pick_me = clean_me[0]" not in us_src
+    assert "Refusing blind Missile Envy pick among" in us_src
+    assert "override_player=\"USSR\"" in us_src
+
+
+
 
 
 
