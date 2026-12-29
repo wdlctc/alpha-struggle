@@ -2753,17 +2753,43 @@ def _align_shadow_to_us_event(
             # USSR's Headline so ts_engine cannot auto-steal a wrong 4-Op dummy card!
             if us_hl_id == 49:
                 try:
-                    pre_stolen_cid: int | None = pre_stolen_cid_hint
+                    # Match 31 T4 Headline regression: ALWAYS read the LIVE lower-right floating card dock
+                    # FIRST (`read_floating_event_card`, e.g. #50 'WE WILL BURY YOU*') BEFORE falling back to
+                    # any earlier cached preview `pre_stolen_cid_hint` (which can be a stale card like #29
+                    # East European Unrest!). Also reject US-side cards when Steam explicitly prompts
+                    # 'Select Use For Operations' (which guarantees USSR/Ops-only card!).
+                    top_me_flat = (
+                        re.sub(
+                            r"[^a-z]",
+                            "",
+                            " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.22, 0.05, 0.78, 0.14])),
+                        )
+                        if perceptor is not None
+                        else ""
+                    )
+                    _for_ops_only = "foroperations" in top_me_flat
+                    pre_stolen_cid: int | None = None
+                    fc_pre_me = read_floating_event_card(perceptor, frame)
+                    if fc_pre_me is not None:
+                        _fc_id = int(fc_pre_me[0])
+                        _fc_side = str(CARDS_BY_ID.get(_fc_id, {}).get("side", "")).upper()
+                        if _fc_id != 49 and _fc_id not in us_hand_ids and _fc_id != ussr_hl_cid and not (_for_ops_only and _fc_side == "US"):
+                            pre_stolen_cid = _fc_id
+                    if pre_stolen_cid is None and pre_stolen_cid_hint is not None:
+                        _h_id = int(pre_stolen_cid_hint)
+                        _h_side = str(CARDS_BY_ID.get(_h_id, {}).get("side", "")).upper()
+                        if _h_id != 49 and _h_id not in us_hand_ids and _h_id != ussr_hl_cid and not (_for_ops_only and _h_side == "US"):
+                            pre_stolen_cid = _h_id
                     if pre_stolen_cid is None:
-                        fc_pre_me = read_floating_event_card(perceptor, frame)
-                        if fc_pre_me is not None:
-                            pre_stolen_cid = int(fc_pre_me[0])
-                    if pre_stolen_cid is None:
-                        pre_stolen_cid = _read_grain_sales_stolen_card(
+                        _gs_id = _read_grain_sales_stolen_card(
                             perceptor,
                             frame,
                             us_hand_ids=us_hand_ids | ({int(ussr_hl_cid)} if ussr_hl_cid is not None else set()) | {49},
                         )
+                        if _gs_id is not None:
+                            _gs_side = str(CARDS_BY_ID.get(int(_gs_id), {}).get("side", "")).upper()
+                            if not (_for_ops_only and _gs_side == "US"):
+                                pre_stolen_cid = int(_gs_id)
                     if (
                         pre_stolen_cid is not None
                         and pre_stolen_cid not in us_hand_ids
@@ -4802,9 +4828,18 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     time.sleep(0.65)
                     continue
             else:
-                # Last-resort fallback if floating card could not be aligned into shadow
-                _resolve_unexpected_floating_ops(hud_url, perceptor, countries, fx, fy)
-                waits = 0
+                # Match 31 T4 Headline regression: NEVER blindly dump 4 Ops into a random glowing country
+                # (like South Africa #63 x4 -> South Africa 5!) when a floating card failed to align into shadow!
+                # Strictly no heuristic fallback: wait briefly for alignment or pause cleanly.
+                waits += 1
+                print(
+                    f"[vs_ai] Refusing blind heuristic fallback on unaligned floating card ('{top_txt[:50]}', shadow={shadow['decision_player']}/{shadow['decision_type']} rcid={shadow.get('resolving_card_id', 0)}, waits={waits})",
+                    flush=True,
+                )
+                if waits >= 4:
+                    print("[vs_ai] Pausing cleanly rather than blindly spending floating card Ops.", flush=True)
+                    break
+                time.sleep(0.6)
                 continue
 
         # 2b. Check center/right blocking non-die modals (View Hand, DEFCON Change, Turn Summary, Event Cancelled, Olympic/Summit)
