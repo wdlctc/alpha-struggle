@@ -6547,7 +6547,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     and (
                         any(k in top_flat for k in ("selectuse", "foroperations", "useforevent"))
                         or has_center_card_preview(frame)
-                        or (rcid == 0 and waits < 3)
+                        or (waits < 3)
                     )
                     and waits < 4
                 )
@@ -6647,6 +6647,22 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                                 flush=True,
                             )
                             _req(f"{engine_url}/sync_board_countries", {"countries": {cid: [u_pg, r_pg]}})
+                            waits = 0
+                            break
+                # Pre-click legality guard for US remove-USSR events (#19 Truman Doctrine,
+                # #29 East European Unrest, #42 Voice of America): verify on the live Steam
+                # frame that the target country truly has USSR influence > 0 before clicking!
+                # Prevents clicking a 0/0 country if Setup or prior turns drifted on 1 country.
+                if int(prop.get("resolving_card_id", 0)) in (19, 29, 42) and (0.105 <= ny_adj <= 0.755):
+                    f_rm = _capture_raw(hud_url) if p_dir is not None else frame
+                    if f_rm is not None:
+                        u_rm, r_rm = read_single_country_tile(perceptor, f_rm, nx_adj, ny_adj, int(cid))
+                        if r_rm <= 0:
+                            print(
+                                f"[vs_ai] Remove-USSR target #{cid} ({prop['target_country_name']}) has 0 USSR influence on Steam ({u_rm}/{r_rm}) -> syncing & re-querying model!",
+                                flush=True,
+                            )
+                            _req(f"{engine_url}/sync_board_countries", {"countries": {cid: [u_rm, r_rm]}})
                             waits = 0
                             break
                 n_clicks = max(1, int(prop.get("click_count", 1)))

@@ -9024,6 +9024,44 @@ def test_match32_resolve_import_turn_confirms_one_turn_rollback_and_caps_turn10(
     assert 'import_live_steam_state(hud_url, engine_url, allow_turn_regression=True, full_scan=False, my_side="USSR")' in ussr_src
 
 
+def test_ussr_setup_reader_handles_human_4eg_5pol_0yugo_and_remove_ussr_guard(monkeypatch):
+    """Regression for human USSR 4 EG / 5 Poland / 0 Yugoslavia Setup + #29 East European Unrest:
+    1) USSR_EE_BASELINE includes Finland (#5: 1) and East Germany (#14: 3).
+    2) read_ussr_setup_from_frame delegates to read_single_country_tile (never misreading header
+       stability '3' on Poland/Hungary/Romania!) and accurately returns `[14, 15, 15, 15, 15, 15]`.
+    3) play_vs_steam_ai has a live pre-click guard for #19/#29/#42 checking USSR > 0 on Steam."""
+    import numpy as np
+    from pathlib import Path
+    import alpha_struggle.steam_bridge.playdek_menu as pm
+    import scripts.import_steam_state as imp
+
+    assert pm.USSR_EE_BASELINE == {5: 1, 14: 3}
+
+    # Simulate Trevanian88's 4 EG / 5 Poland / 0 Yugoslavia opening
+    fake_board = {5: (0, 1), 14: (0, 4), 15: (0, 5)}
+    monkeypatch.setattr(imp, "detect_camera_offset", lambda frame: (0.0, 0.0))
+    monkeypatch.setattr(imp, "read_single_country_tile", lambda perc, fr, nx, ny, cid: fake_board.get(int(cid), (0, 0)))
+
+    countries_xy = {
+        "5": [0.513, 0.047],   # Finland (clipped off-screen at ny < 0.095)
+        "13": [0.447, 0.222],
+        "14": [0.444, 0.131],  # E. Germany -> 4 (base 3 => +1)
+        "15": [0.487, 0.131],  # Poland -> 5 (base 0 => +5)
+        "16": [0.479, 0.177],
+        "17": [0.489, 0.222],  # Hungary -> 0 (must NOT read stability 3!)
+        "18": [0.478, 0.269],  # Yugoslavia -> 0
+        "19": [0.529, 0.222],  # Romania -> 0 (must NOT read stability 3!)
+        "20": [0.521, 0.269],
+    }
+    res = pm.read_ussr_setup_from_frame(None, np.zeros((100, 100, 3), dtype=np.uint8), countries_xy)
+    assert res == [14, 15, 15, 15, 15, 15], f"Expected 4EG/5Pol/0Yugo, got {res}"
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "in (19, 29, 42)" in us_src
+    assert "has 0 USSR influence on Steam" in us_src
+
+
+
 
 
 
