@@ -8882,6 +8882,23 @@ def test_network_connection_lost_classification_and_auto_reconnect():
     assert 'if scr == "network_lost":' in (root / "alpha_struggle" / "steam_bridge" / "playdek_menu.py").read_text(encoding="utf-8")
 
 
+def test_has_glowing_right_circle_rejects_monochrome_white_effect_popup():
+    """Match 29 T1 AR2 regression: an unclosed right-edge Red Scare/Purge white card popup
+    covering [0.84..0.99, 0.23..0.58] (bright_frac ~0.73, sat_frac ~0.03) must NOT trigger
+    `_has_glowing_right_circle` (which caused a 247% CPU tight loop skipping 'Waiting for Player')."""
+    from scripts.auto_play_steam import _has_glowing_right_circle
+
+    white_popup = np.full((640, 1024, 3), 240, dtype=np.uint8)
+    assert _has_glowing_right_circle(white_popup) is False
+
+    # A real glowing blue Commit circle (~25% bright halo + saturated blue center) must return True
+    commit_frame = np.full((640, 1024, 3), (40, 40, 40), dtype=np.uint8)
+    commit_frame[int(0.39 * 640) : int(0.45 * 640), int(0.94 * 1024) : int(0.98 * 1024)] = (255, 180, 30)
+    commit_frame[int(0.38 * 640) : int(0.40 * 640), int(0.94 * 1024) : int(0.98 * 1024)] = (245, 245, 245)
+    assert _has_glowing_right_circle(commit_frame) is True
+
+
+
 
 
 

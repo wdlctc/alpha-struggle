@@ -2559,8 +2559,9 @@ def _sync_active_effect_icons(
                     if cid is not None:
                         icon_cache[sig] = cid
             if not entered_interactive:
-                # Toggle same read-only icon to close card popup cleanly
-                _req(f"{hud_url}/api/click_norm", {"nx": cx, "ny": cy, "label": f"Close Effect Icon {slot['slot']}"})
+                # Click empty Pacific Ocean (0.120, 0.700) to close the side card popup reliably
+                # (re-clicking the icon can leave a white right-edge effect popup covering (0.96, 0.42)!).
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": f"Close Effect Icon {slot['slot']}"})
                 time.sleep(0.28)
         if cid is not None:
             active_cids.append(cid)
