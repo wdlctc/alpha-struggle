@@ -8846,6 +8846,7 @@ def test_match27_junta_stage1_coup_replay_and_panned_edge_1op_guard():
     us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
     assert 'f"PostStage0 Mode={modal_mode}"' in us_src
     assert 'f"PostStage0 Country #{modal_country_id}"' in us_src
+    assert "_is_place_inf_edge =" in us_src
     assert "is USSR-controlled on Steam (" in us_src
     assert "Re-clicking dropped model target #" in us_src
 
