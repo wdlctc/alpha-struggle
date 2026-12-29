@@ -882,8 +882,9 @@ def _scan_active_effect_card_ids(
                     out["cmc_us"] = True
                 else:
                     out["cmc_ussr"] = True
-        # Toggle the same icon again to close its side card tooltip cleanly
-        _req(f"{hud_url}/api/click_norm", {"nx": sx, "ny": sy, "label": f"Close Effect {side}"})
+        # Click empty Pacific Ocean (0.120, 0.700) to dismiss the side effect card popup reliably
+        # (re-clicking the icon at (sx, sy) can leave a right-edge Red Scare/Purge white popup open over (0.96, 0.42)!).
+        _req(f"{hud_url}/api/click_norm", {"nx": 0.120, "ny": 0.700, "label": f"Close Effect {side}"})
         time.sleep(0.30)
     out["active_card_ids"] = sorted(set(active_cids))
     return out

@@ -146,8 +146,13 @@ def _has_glowing_right_circle(frame: np.ndarray) -> bool:
     if crop.size == 0:
         return False
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    # White-gold glow halo around the circular action button
+    # White-gold glow halo around the circular action button.
+    # Reject solid monochrome white card popups (e.g. an unclosed right-edge Red Scare/Purge effect
+    # tooltip at [0.84..0.99, 0.23..0.58] where bright_frac > 0.65 and sat_frac < 0.08!).
     bright_frac = float((hsv[:, :, 2] > 215).mean())
+    sat_frac = float((hsv[:, :, 1] > 70).mean())
+    if bright_frac > 0.65 and sat_frac < 0.08:
+        return False
     return bright_frac > 0.12
 
 
