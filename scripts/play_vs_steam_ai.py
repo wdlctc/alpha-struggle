@@ -4353,11 +4353,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     # Fall through to Section 5 where the real stolen card is synced into shadow & AlphaStruggle decides!
                     pass
                 elif waits >= 4:
-                    print(f"[vs_ai] Unaligned 'Return It' fallback after {waits} waits -> clicking {return_hit[1]}", flush=True)
-                    _req(f"{hud_url}/api/click_norm", {"nx": return_hit[1][0], "ny": return_hit[1][1], "label": f"Banner {return_hit[0]}"})
-                    waits = 0
-                    time.sleep(0.45)
-                    continue
+                    print(
+                        f"[vs_ai] Refusing blind 'Return It' fallback after {waits} waits (shadow={shadow['decision_player']}/{shadow['decision_type']} rcid={shadow.get('resolving_card_id', 0)}) -> pausing cleanly!",
+                        flush=True,
+                    )
+                    break
             # Blockade (#10) or Latin American Debt Crisis (#95) with ZERO legal 3+ Op cards in US hand
             # (including under Red Scare/Purge where 3-Op cards drop to 2 Ops — Match 25 T9 AR3!):
             # Playdek still shows "You May Discard a Card from Your Hand" with a blue "Do Not Discard" button at
@@ -4659,25 +4659,52 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 time.sleep(0.8)
                 continue
 
-        # Self-heal if Steam is prompting 'Select Coup / Realignment / War Country' while shadow is not on US POINT_NODE
+        # Handle 'Select Coup / Realignment / War Country' while shadow is not on US POINT_NODE:
+        # 1) Align shadow to US event if USSR triggered it (e.g. CIA Created / Junta / Brush War),
+        # 2) If US's own exact last model-chosen PointNode IS glowing on Steam (animation dropped click), re-click ONLY that exact target,
+        # 3) NEVER blindly pick a hardcoded fallback country (_resolve_unexpected_coup_or_realign)!
         if _is_coup_realign_war_prompt(top_flat) and (
             shadow["decision_player"] != "US" or shadow["decision_type"] != "POINT_NODE" or shadow.get("waiting_for_die") is not None
         ):
-            if "selectwar" in top_flat and shadow["decision_player"] == "USSR":
+            if shadow["decision_player"] == "USSR":
                 if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
                     waits = 0
                     continue
-            cur_d_heal = int(hud["defcon"]) if hud.get("defcon") is not None else int(shadow.get("defcon", 2))
-            if _resolve_unexpected_coup_or_realign(
-                hud_url,
-                perceptor,
-                countries,
-                initial_frame=frame,
-                top_flat=top_flat,
-                cur_defcon=cur_d_heal,
-            ):
-                waits = 0
-                continue
+            retry_crw_cid: int | None = None
+            for rec_crw in reversed((shadow.get("history") or [])[-6:]):
+                if rec_crw.get("side") == "US":
+                    m_crw = re.search(r"PointNode #(\d+)", str(rec_crw.get("action_name", "")))
+                    if m_crw:
+                        retry_crw_cid = int(m_crw.group(1))
+                        break
+            if waits <= 2 and retry_crw_cid is not None and str(retry_crw_cid) in countries:
+                crw_dx, crw_dy = detect_camera_offset(frame)
+                crw_glow = _find_glowing_countries_compat(frame, countries, cam_dy=crw_dy)
+                if retry_crw_cid in crw_glow:
+                    rx_c, ry_c = countries[str(retry_crw_cid)]
+                    crw_dy, p_crw = _pan_map_for_country(hud_url, ry_c, crw_dy)
+                    rx_ca = max(0.02, min(0.98, float(rx_c) + crw_dx))
+                    ry_ca = max(0.08, min(0.77, float(ry_c) + crw_dy))
+                    print(
+                        f"[vs_ai] Re-clicking dropped model Coup/Realign/War target #{retry_crw_cid} ({COUNTRIES_BY_ID.get(retry_crw_cid, {}).get('name', '?')}) ({rx_ca:.3f}, {ry_ca:.3f})",
+                        flush=True,
+                    )
+                    _req(f"{hud_url}/api/click_norm", {"nx": rx_ca, "ny": ry_ca, "label": f"Retry Model Target #{retry_crw_cid}"})
+                    if p_crw is not None:
+                        _restore_map_pan(hud_url, p_crw)
+                    waits += 1
+                    time.sleep(0.65)
+                    continue
+            waits += 1
+            print(
+                f"[vs_ai] Refusing blind Coup/Realign/War fallback ('{top_txt[:50]}', shadow={shadow['decision_player']}/{shadow['decision_type']}, waits={waits})",
+                flush=True,
+            )
+            if waits >= 4:
+                print("[vs_ai] Pausing cleanly rather than blindly picking a Coup/Realign/War country.", flush=True)
+                break
+            time.sleep(0.6)
+            continue
 
         is_grain_sales_play_prompt = (
             int(shadow.get("resolving_card_id", 0)) == 67
@@ -5437,9 +5464,16 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         break
                     time.sleep(0.6)
                     continue
-                if _resolve_unexpected_map_prompt(hud_url, perceptor, countries, top_txt, initial_frame=frame):
-                    waits = 0
-                    continue
+                waits += 1
+                print(
+                    f"[vs_ai] Refusing blind map-prompt fallback ('{top_txt[:50]}', waits={waits})",
+                    flush=True,
+                )
+                if waits >= 4:
+                    print("[vs_ai] Pausing cleanly rather than blindly clicking map countries.", flush=True)
+                    break
+                time.sleep(0.6)
+                continue
             if any(k in top_flat for k in ("discard", "reveal", "returnacard")) and "headline" not in top_flat:
                 ev_hint_disc = (
                     10
@@ -5451,16 +5485,16 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 ):
                     waits = 0
                     continue
-                if _resolve_unexpected_discard_prompt(
-                    hud_url,
-                    perceptor,
-                    frame,
-                    top_txt=top_txt,
-                    active_effects=shadow.get("active_effects") or (),
-                    engine_url=engine_url,
-                ):
-                    waits = 0
-                    continue
+                waits += 1
+                print(
+                    f"[vs_ai] Refusing blind discard fallback ('{top_txt[:50]}', waits={waits})",
+                    flush=True,
+                )
+                if waits >= 4:
+                    print("[vs_ai] Pausing cleanly rather than blindly discarding a card.", flush=True)
+                    break
+                time.sleep(0.6)
+                continue
             # If a blue "Headline <Card>" confirm button is already visible on the right (e.g. after Headline-vs-AR offset), click it!
             if "headline" in top_flat and waits >= 1:
                 hl_items = ocr_roi(perceptor, frame, [0.68, 0.28, 0.99, 0.55])
@@ -5500,9 +5534,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=100):
                     waits = 0
                     continue
-            if _handle_unexpected_choice_modal(hud_url, perceptor, frame, cur_vp=cur_vp, cur_defcon=cur_d, modal_items=modal_items):
-                waits = 0
-                continue
+            if ("summit" in modal_low and any(k in modal_low for k in ("improve defcon", "degrade defcon", "no change"))) or (
+                "improve defcon" in modal_low and "degrade defcon" in modal_low
+            ):
+                if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=45):
+                    waits = 0
+                    continue
+            # Strictly no blind heuristic choice-modal fallback (_handle_unexpected_choice_modal)!
             # Optional US discard prompt during USSR/Headline wait (e.g. #108 Our Man in Tehran
             # 'You May Discard Cards from the Deck' or #77 "Ask Not What Your Country Can Do For You..."
             # 'You May Discard a Card from Your Hand'): ALWAYS align shadow into US's SELECT_CARD substep
@@ -5523,7 +5561,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if (not _is_zero_3op_ussr_handoff) and _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
                     waits = 0
                     continue
-                if _is_zero_3op_ussr_handoff or waits >= 3:
+                if _is_zero_3op_ussr_handoff:
                     dnd_items = ocr_roi(perceptor, frame, [0.76, 0.65, 0.99, 0.79])
                     dnd_btn = next(
                         (
@@ -5535,34 +5573,17 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     )
                     if dnd_btn is not None:
                         print(
-                            f"[vs_ai] Optional US discard prompt '{top_txt}' unaligned after {waits} waits -> clicking '{dnd_btn[0]}' {dnd_btn[1]}",
+                            f"[vs_ai] Forced zero-3op discard prompt '{top_txt}' -> clicking '{dnd_btn[0]}' {dnd_btn[1]}",
                             flush=True,
                         )
-                        _req(f"{hud_url}/api/click_norm", {"nx": dnd_btn[1][0], "ny": dnd_btn[1][1], "label": f"Dismiss Optional Discard ({dnd_btn[0]})"})
+                        _req(f"{hud_url}/api/click_norm", {"nx": dnd_btn[1][0], "ny": dnd_btn[1][1], "label": f"Dismiss Zero-3Op Discard ({dnd_btn[0]})"})
                         waits = 0
                         time.sleep(0.9)
                         continue
-            # Catch any unhandled US question prompt ("Play <Card>?", "Return It", etc.) during USSR/Headline wait
+            # Question prompt ("Play <Card>?", "Return It", etc.) during USSR/Headline wait -> align to model ONLY (never blind click!)
             if "?" in top_txt and waits >= 2:
-                q_items = ocr_roi(perceptor, frame, [0.16, 0.20, 0.99, 0.78])
-                q_btn = next(
-                    (
-                        (t, cxy)
-                        for t, _, cxy in q_items
-                        if "?" not in t and float(cxy[1]) >= 0.27
-                        and any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("returnit", "decline", "no", "cancel", "continue", "done", "skip"))
-                    ),
-                    None,
-                )
-                if q_btn is not None:
-                    if "returnit" in re.sub(r"[^a-z]", "", q_btn[0].lower()):
-                        if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
-                            waits = 0
-                            continue
-                    print(f"[vs_ai] Question prompt '{top_txt}' -> clicking '{q_btn[0]}' at {q_btn[1]}", flush=True)
-                    _req(f"{hud_url}/api/click_norm", {"nx": q_btn[1][0], "ny": q_btn[1][1], "label": f"Question {q_btn[0]}"})
+                if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
                     waits = 0
-                    time.sleep(0.9)
                     continue
 
             # If a zoomed center card preview (e.g. from tapping floating USSR card #21 NATO*) is open on screen,
@@ -5661,12 +5682,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             break
                 c_dx, c_dy = detect_camera_offset(frame)
                 glow_inf = _find_glowing_countries_compat(frame, countries, cam_dy=c_dy)
-                if glow_inf and (retry_cid is None or retry_cid not in glow_inf):
-                    retry_cid = next(
-                        (c for c in glow_inf if COUNTRIES_BY_ID.get(c, {}).get("battleground") and str(c) in countries),
-                        next((c for c in glow_inf if str(c) in countries), retry_cid),
-                    )
-                if retry_cid is not None and str(retry_cid) in countries:
+                # Strictly NO blind country substitution: ONLY re-click AlphaStruggle's exact last PointNode
+                # if that exact country IS glowing on Steam (click dropped by animation)!
+                if retry_cid is not None and retry_cid in glow_inf and str(retry_cid) in countries:
                     rx, ry = countries[str(retry_cid)]
                     c_dy, p_d = _pan_map_for_country(hud_url, ry, c_dy)
                     rx_adj = max(0.02, min(0.98, rx + c_dx))
@@ -6723,20 +6741,27 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     waits = 0
                     time.sleep(0.55)
                     continue
-                if _resolve_unexpected_map_prompt(hud_url, perceptor, countries, top_txt, initial_frame=frame):
-                    waits = 0
-                    continue
+                waits += 1
+                print(
+                    f"[vs_ai] Refusing blind map-prompt fallback during SELECT_CARD ('{top_txt[:50]}', waits={waits})",
+                    flush=True,
+                )
+                if waits >= 4:
+                    print("[vs_ai] Pausing cleanly rather than blindly clicking map countries.", flush=True)
+                    break
+                time.sleep(0.6)
+                continue
             if rcid == 0 and "discard" in top_txt:
-                if _resolve_unexpected_discard_prompt(
-                    hud_url,
-                    perceptor,
-                    frame,
-                    top_txt=top_txt,
-                    active_effects=shadow.get("active_effects") or (),
-                    engine_url=engine_url,
-                ):
-                    waits = 0
-                    continue
+                waits += 1
+                print(
+                    f"[vs_ai] Refusing blind discard fallback during SELECT_CARD ('{top_txt[:50]}', waits={waits})",
+                    flush=True,
+                )
+                if waits >= 4:
+                    print("[vs_ai] Pausing cleanly rather than blindly discarding a card.", flush=True)
+                    break
+                time.sleep(0.6)
+                continue
             is_trap_modal = False
             # QUAGMIRE_ACTIVE only triggers the Break-Trap modal on US's own Action Round card play (rcid == 0,
             # ACTION_ROUND) — NEVER during an in-event card discard like #10 Blockade, #77 Ask Not, or #108 Tehran!
@@ -6809,12 +6834,6 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Preview On Card Prompt Wait"})
                         time.sleep(0.55)
                         continue
-                    if waits >= 2:
-                        cur_vp = int(hud["vp"]) if hud.get("vp") is not None else int(shadow.get("vp", 0))
-                        cur_d = int(hud["defcon"]) if hud.get("defcon") is not None else int(shadow.get("defcon", 3))
-                        if _handle_unexpected_choice_modal(hud_url, perceptor, frame, cur_vp=cur_vp, cur_defcon=cur_d):
-                            waits = 0
-                            continue
                     if waits >= 2 and (_has_glowing_right_circle(frame) or has_modal_confirm_circle(frame)):
                         mx, my = find_modal_confirm_xy(frame)
                         _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Idle Auto-Continue"})
@@ -7440,11 +7459,6 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         waits = 0
                         time.sleep(0.85)
                         continue
-                cur_vp = int(hud["vp"]) if hud.get("vp") is not None else int(shadow.get("vp", 0))
-                cur_d = int(hud["defcon"]) if hud.get("defcon") is not None else int(shadow.get("defcon", 3))
-                if _handle_unexpected_choice_modal(hud_url, perceptor, frame, cur_vp=cur_vp, cur_defcon=cur_d):
-                    waits = 0
-                    continue
                 # If the card's right-side action menu IS ALREADY OPEN but shadow's chosen mode is 'play_mode_space'
                 # (e.g. model picked USSR event #30 Decolonization intending to Space it, but US already used Space Race
                 # this turn on Steam!), NEVER fall back to PlaceInfluence and trigger USSR's event! Cancel the uncommitted
@@ -7478,47 +7492,36 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                                 time.sleep(0.40)
                         waits = 0
                         continue
-                # If the card's right-side action menu IS ALREADY OPEN but shadow's chosen mode (e.g. Coup at DEFCON 2)
-                # is illegal on Steam, fall back cleanly to a visible legal mode button (preferring Place Influence -> Space Race -> Play Event)!
-                fallback_order = (
-                    ("play_mode_ops_influence", ("influence", "ops_influence")),
-                    ("op_mode_influence", ("influence", "ops_influence")),
-                    ("play_mode_space", ("space",)),
-                    ("play_mode_ops_realign", ("realign",)),
-                    ("op_mode_realign", ("realign",)),
-                    ("play_mode_event", ("event",)),
-                )
-                fb_hit: tuple[str, list[float], tuple[str, ...]] | None = None
+                # If the card's right-side action menu IS ALREADY OPEN but shadow's #1 mode (e.g. Coup at DEFCON 2)
+                # is unavailable on Steam, pick strictly by AlphaStruggle's `top_candidates` probability ranking
+                # (NEVER a hardcoded `Place Influence -> Space -> Event` heuristic order!).
+                fb_hit: tuple[str, list[float]] | None = None
                 chosen_aid: int | None = None
                 try:
                     legal_acts = _req(f"{engine_url}/legal_actions").get("actions", [])
                 except Exception:
                     legal_acts = []
-                for fb_sem, fb_tags in fallback_order:
-                    if fb_sem == sem:
+                la_by_id = {int(la["flat_action_id"]): la for la in legal_acts}
+                for cand in (prop.get("top_candidates") or []):
+                    cand_aid = int(cand.get("action_id", -1))
+                    la_c = la_by_id.get(cand_aid)
+                    if la_c is None:
                         continue
-                    cand_btn = _match_right_button(right_items, fb_sem)
-                    if cand_btn is None:
+                    cand_sem = str(la_c.get("semantic_button", ""))
+                    if not cand_sem or cand_sem == sem:
                         continue
-                    matched_la = next(
-                        (
-                            int(la["flat_action_id"])
-                            for la in legal_acts
-                            if any(tag in str(la.get("action_name", "")).lower() for tag in fb_tags)
-                        ),
-                        None,
-                    )
-                    if matched_la is not None:
-                        fb_hit = (cand_btn[0], cand_btn[1], fb_tags)
-                        chosen_aid = matched_la
+                    cand_btn = _match_right_button(right_items, cand_sem)
+                    if cand_btn is not None:
+                        fb_hit = (cand_btn[0], cand_btn[1])
+                        chosen_aid = cand_aid
                         break
                 if fb_hit is not None and chosen_aid is not None:
-                    fb_text, fb_xy, fb_tags = fb_hit
+                    fb_text, fb_xy = fb_hit
                     print(
-                        f"[vs_ai] Requested '{sem}' unavailable on Steam menu -> falling back to visible '{fb_text}' {fb_xy} (matched shadow aid={chosen_aid})",
+                        f"[vs_ai] Requested '{sem}' unavailable on Steam menu -> taking model's next-ranked legal mode '{fb_text}' {fb_xy} (aid={chosen_aid})",
                         flush=True,
                     )
-                    _req(f"{hud_url}/api/click_norm", {"nx": fb_xy[0], "ny": fb_xy[1], "label": f"Fallback {fb_text}"})
+                    _req(f"{hud_url}/api/click_norm", {"nx": fb_xy[0], "ny": fb_xy[1], "label": f"ModelNext {fb_text}"})
                     _req(f"{engine_url}/commit_action", {"flat_action_id": chosen_aid})
                     steps += 1
                     waits = 0
