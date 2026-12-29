@@ -2696,10 +2696,20 @@ def run_ussr_vs_steam_ai(
                             time.sleep(0.75)
                             continue
 
-            # Dismiss center card preview if covering modal/board
+            # Dismiss center card preview if covering modal/board (NEVER click center (0.500, 0.450) when
+            # Bear Trap's drag-target box is open underneath, as Playdek auto-drops a 2+ Ops card into the trap!)
             if has_center_card_preview(frame) and not has_modal_confirm_circle(frame):
-                print("[vs_ai_ussr] Dismissing opponent card preview -> clicking (0.500, 0.450)", flush=True)
-                _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss US Card Preview"})
+                _bt_chk = re.sub(
+                    r"[^a-z]",
+                    "",
+                    " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.16, 0.16, 0.84, 0.34])),
+                )
+                if any(k in _bt_chk for k in ("dragcardtotarget", "breaktrap", "scoringcardsignore")):
+                    print("[vs_ai_ussr] Dismissing preview over Bear Trap modal -> safe margin (0.880, 0.165)", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.880, "ny": 0.165, "label": "Dismiss Preview Safe Margin"})
+                else:
+                    print("[vs_ai_ussr] Dismissing opponent card preview -> clicking (0.500, 0.450)", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss US Card Preview"})
                 time.sleep(0.35)
                 continue
 
@@ -3608,10 +3618,12 @@ def run_ussr_vs_steam_ai(
                         time.sleep(0.75)
                         continue
                 else:
-                    # Close zoomed card preview if it is occluding the hand tray before re-scanning/failing
+                    # Close zoomed card preview if it is occluding the hand tray before re-scanning/failing.
+                    # Use safe top-right margin (0.880, 0.165) instead of (0.500, 0.450) so closing a preview
+                    # over a Bear Trap modal NEVER accidentally clicks the red trap target box!
                     if has_center_card_preview(frame) and waits < 6:
-                        print("[vs_ai_ussr] Zoomed card preview covering USSR hand tray -> closing (0.500, 0.450)", flush=True)
-                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Hand Scan"})
+                        print("[vs_ai_ussr] Zoomed card preview covering USSR hand tray -> closing (0.880, 0.165)", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.880, "ny": 0.165, "label": "Close Preview Before Hand Scan"})
                         waits += 1
                         time.sleep(0.5)
                         continue
@@ -3666,8 +3678,108 @@ def run_ussr_vs_steam_ai(
             )
             is_trap_modal = (
                 (rcid == 0 and prop.get("phase") == "ACTION_ROUND" and "BEAR_TRAP_ACTIVE" in eff_set)
-                or any(k in trap_hdr for k in ("beartrap", "dragcardtotarget", "breaktrap"))
+                or any(k in trap_hdr for k in ("beartrap", "dragcardtotarget", "breaktrap", "scoringcardsignore"))
             ) and not any(k in trap_hdr for k in ("escaped", "remains", "resultsummary"))
+            if is_trap_modal and want_cid in SCORING_CARD_IDS:
+                # Match 28 T4 AR7 regression: while Playdek's BEAR TRAP modal is open ("Drag card to target field
+                # to attempt to break trap. Scoring cards ignore trap."), single-clicking a Scoring card in the
+                # hand tray ONLY opens a zoomed preview (never the right-hand confirm button!).
+                # Step 1: Drag the Scoring card straight into the target box (0.500, 0.468).
+                # Step 2: If bounced back, click the Bear Trap modal's left collapse tab (0.157, 0.422), then
+                #         click the Scoring card in the hand tray and confirm its right-hand 'Play Scoring' button.
+                # NEVER commit shadow until Steam actually accepts the Scoring card!
+                sc_accepted = False
+                f_sc_tr: np.ndarray | None = None
+                print(
+                    f"[vs_ai_ussr] Bear Trap active while playing Scoring card #{want_cid} ({want_name}) -> dragging to target box (0.500, 0.468)",
+                    flush=True,
+                )
+                _drag_norm(
+                    hud_url,
+                    cx,
+                    min(cy, 0.875),
+                    0.500,
+                    0.468,
+                    label=f"BearTrap Scoring Drag {want_name}",
+                    duration=0.60,
+                )
+                time.sleep(0.85)
+                f_sc_tr = _capture_raw(hud_url)
+                if f_sc_tr is not None:
+                    sc_right_tr = ocr_roi(perceptor, f_sc_tr, [0.72, 0.22, 0.99, 0.68])
+                    sc_btn_tr = next(
+                        (cxy for t, _, cxy in sc_right_tr if any(k in t.lower() for k in ("score", "scoring", "play event", "play"))),
+                        None,
+                    )
+                    if sc_btn_tr is not None:
+                        print(f"[vs_ai_ussr] Confirming Bear Trap Scoring card #{want_cid} -> {sc_btn_tr}", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": float(sc_btn_tr[0]), "ny": float(sc_btn_tr[1]), "label": "Confirm BearTrap Scoring"})
+                        sc_accepted = True
+                        time.sleep(1.0)
+                    elif has_modal_confirm_circle(f_sc_tr):
+                        sc_accepted = True
+                    else:
+                        post_sc_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(f_sc_tr, [0.06, 0.77, 0.94, 0.95])])
+                        post_sc_hdr = re.sub(
+                            r"[^a-z]",
+                            "",
+                            " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_sc_tr, [0.16, 0.16, 0.84, 0.34])),
+                        )
+                        if (want_cid not in {int(c["card_id"]) for c in post_sc_cards}) or not any(
+                            k in post_sc_hdr for k in ("breaktrap", "dragcardtotarget", "beartrap", "scoringcardsignore")
+                        ):
+                            sc_accepted = True
+                if not sc_accepted:
+                    # Fallback: minimize the Bear Trap modal via its left collapse tab (0.157, 0.422), then click the Scoring card!
+                    print(
+                        f"[vs_ai_ussr] Bear Trap Scoring drag did not consume #{want_cid} -> collapsing Bear Trap modal (0.157, 0.422) & clicking card",
+                        flush=True,
+                    )
+                    if f_sc_tr is not None and has_center_card_preview(f_sc_tr):
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.880, "ny": 0.165, "label": "Dismiss Zoomed Preview Safe"})
+                        time.sleep(0.45)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.157, "ny": 0.422, "label": "Collapse Bear Trap Modal"})
+                    time.sleep(0.75)
+                    f_col = _capture_raw(hud_url)
+                    if f_col is not None:
+                        col_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(f_col, [0.06, 0.77, 0.94, 0.95])])
+                        col_hit = next((c for c in col_cards if int(c["card_id"]) == want_cid), None)
+                        if col_hit is not None:
+                            ccx, ccy = float(col_hit["click_norm"][0]), min(float(col_hit["click_norm"][1]), 0.888)
+                            _req(f"{hud_url}/api/click_norm", {"nx": ccx, "ny": ccy, "label": f"Click Scoring #{want_cid} After Collapse"})
+                            time.sleep(0.70)
+                            f_sc_tr = _capture_raw(hud_url)
+                            if f_sc_tr is not None:
+                                sc_right_c = ocr_roi(perceptor, f_sc_tr, [0.72, 0.22, 0.99, 0.68])
+                                sc_btn_c = next(
+                                    (cxy for t, _, cxy in sc_right_c if any(k in t.lower() for k in ("score", "scoring", "play event", "play"))),
+                                    None,
+                                )
+                                if sc_btn_c is not None:
+                                    print(f"[vs_ai_ussr] Confirming Scoring card #{want_cid} after Bear Trap collapse -> {sc_btn_c}", flush=True)
+                                    _req(f"{hud_url}/api/click_norm", {"nx": float(sc_btn_c[0]), "ny": float(sc_btn_c[1]), "label": "Play USSR Scoring Card"})
+                                    sc_accepted = True
+                                    time.sleep(1.0)
+                                elif has_modal_confirm_circle(f_sc_tr):
+                                    sc_accepted = True
+                if not sc_accepted:
+                    print(
+                        f"[vs_ai_ussr] Scoring card #{want_cid} ({want_name}) under Bear Trap NOT yet accepted -> retrying without committing shadow!",
+                        flush=True,
+                    )
+                    waits += 1
+                    time.sleep(0.55)
+                    continue
+                _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+                steps += 1
+                waits = 0
+                f_sc_done = _capture_raw(hud_url)
+                if f_sc_done is not None and has_modal_confirm_circle(f_sc_done):
+                    mx, my = find_modal_confirm_xy(f_sc_done)
+                    print(f"[vs_ai_ussr] Dismissing Own USSR Scoring Modal (under Bear Trap) -> ({mx:.3f}, {my:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Own USSR Scoring Modal"})
+                    time.sleep(0.95)
+                continue
             if is_trap_modal and want_cid not in SCORING_CARD_IDS:
                 trap_targets = ((cx, min(cy, 0.875), 0.500, 0.468), (cx, 0.860, 0.500, 0.495), (cx, 0.885, 0.500, 0.435))
                 drag_accepted = False
@@ -3845,17 +3957,28 @@ def run_ussr_vs_steam_ai(
                         ),
                         None,
                     )
-                if sc_hit is None and waits < 3:
-                    print(
-                        f"[vs_ai_ussr] USSR AR Scoring Card #{want_cid} click at ({cx:.3f},{cy:.3f}) did NOT open confirm button -> retrying without committing shadow!",
-                        flush=True,
-                    )
-                    waits += 1
-                    time.sleep(0.45)
-                    continue
+                if sc_hit is None:
+                    # Match 28 T4 AR7 regression: NEVER blindly click (0.879, 0.422) and commit shadow if Steam
+                    # did NOT open the right-hand confirm button while the Scoring card is still in our hand tray!
+                    still_in_hand = True
+                    if f_sc_btn is not None:
+                        chk_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(f_sc_btn, [0.06, 0.77, 0.94, 0.95])])
+                        if chk_cards and want_cid not in {int(c["card_id"]) for c in chk_cards}:
+                            still_in_hand = False
+                    if still_in_hand:
+                        print(
+                            f"[vs_ai_ussr] USSR AR Scoring Card #{want_cid} click at ({cx:.3f},{cy:.3f}) did NOT open confirm button -> retrying without committing shadow!",
+                            flush=True,
+                        )
+                        if f_sc_btn is not None and has_center_card_preview(f_sc_btn):
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.880, "ny": 0.165, "label": "Dismiss Zoomed AR Scoring Preview Safe"})
+                        waits += 1
+                        time.sleep(0.45)
+                        continue
                 sx_btn, sy_btn = (float(sc_hit[0]), float(sc_hit[1])) if sc_hit is not None else (0.879, 0.422)
-                print(f"[vs_ai_ussr] Confirming USSR AR Scoring Card #{want_cid} -> ({sx_btn:.3f}, {sy_btn:.3f})", flush=True)
-                _req(f"{hud_url}/api/click_norm", {"nx": sx_btn, "ny": sy_btn, "label": "Play USSR Scoring Card"})
+                if sc_hit is not None:
+                    print(f"[vs_ai_ussr] Confirming USSR AR Scoring Card #{want_cid} -> ({sx_btn:.3f}, {sy_btn:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": sx_btn, "ny": sy_btn, "label": "Play USSR Scoring Card"})
                 _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
                 steps += 1
                 waits = 0

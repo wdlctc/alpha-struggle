@@ -6923,6 +6923,102 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 continue
             cx, cy = float(hit["click_norm"][0]), min(float(hit["click_norm"][1]), 0.888)
             print(f"[vs_ai] [US T{turn} AR{prop['ar']}] {prop['action_name']} -> ({cx:.3f},{cy:.3f}) | US win {prop['us_win_prob']*100:.1f}%", flush=True)
+            if is_trap_modal and target_cid in SCORING_CARD_IDS:
+                # Match 28 T4 AR7 mirror (Quagmire Scoring Card): while Playdek's Quagmire/Bear Trap modal is open,
+                # clicking a Scoring card in hand only zooms it. Drag it into the target box first; if bounced back,
+                # collapse the modal via its left tab (0.157, 0.422) and click + confirm normally. Only commit shadow
+                # once Steam confirms the Scoring card was accepted!
+                sc_accepted = False
+                f_sc_tr: np.ndarray | None = None
+                print(
+                    f"[vs_ai] Quagmire active while playing Scoring card #{target_cid} ({prop['target_card_name']}) -> dragging to target box (0.500, 0.468)",
+                    flush=True,
+                )
+                _drag_norm(
+                    hud_url,
+                    cx,
+                    min(cy, 0.875),
+                    0.500,
+                    0.468,
+                    label=f"Quagmire Scoring Drag {prop['target_card_name']}",
+                    duration=0.60,
+                )
+                time.sleep(0.85)
+                f_sc_tr = _capture_raw(hud_url)
+                if f_sc_tr is not None:
+                    sc_right_tr = ocr_roi(perceptor, f_sc_tr, [0.72, 0.22, 0.99, 0.68])
+                    sc_btn_tr = next(
+                        (cxy for t, _, cxy in sc_right_tr if any(k in t.lower() for k in ("score", "scoring", "play event", "play"))),
+                        None,
+                    )
+                    if sc_btn_tr is not None:
+                        print(f"[vs_ai] Confirming Quagmire Scoring card #{target_cid} -> {sc_btn_tr}", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": float(sc_btn_tr[0]), "ny": float(sc_btn_tr[1]), "label": "Confirm Quagmire Scoring"})
+                        sc_accepted = True
+                        time.sleep(1.0)
+                    elif _has_glowing_right_circle(f_sc_tr) or has_modal_confirm_circle(f_sc_tr):
+                        sc_accepted = True
+                    else:
+                        post_sc_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(f_sc_tr, [0.06, 0.77, 0.94, 0.95])])
+                        post_sc_hdr = re.sub(
+                            r"[^a-z]",
+                            "",
+                            " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_sc_tr, [0.16, 0.16, 0.84, 0.34])),
+                        )
+                        if (target_cid not in {int(c["card_id"]) for c in post_sc_cards}) or not any(
+                            k in post_sc_hdr for k in ("breaktrap", "dragcardtotarget", "quagmire", "beartrap", "scoringcardsignore")
+                        ):
+                            sc_accepted = True
+                if not sc_accepted:
+                    print(
+                        f"[vs_ai] Quagmire Scoring drag did not consume #{target_cid} -> collapsing modal (0.157, 0.422) & clicking card",
+                        flush=True,
+                    )
+                    if f_sc_tr is not None and has_center_card_preview(f_sc_tr):
+                        _req(f"{hud_url}/api/click_norm", {"nx": 0.880, "ny": 0.165, "label": "Dismiss Zoomed Preview Safe"})
+                        time.sleep(0.45)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.157, "ny": 0.422, "label": "Collapse Quagmire Modal"})
+                    time.sleep(0.75)
+                    f_col = _capture_raw(hud_url)
+                    if f_col is not None:
+                        col_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(f_col, [0.06, 0.77, 0.94, 0.95])])
+                        col_hit = next((c for c in col_cards if int(c["card_id"]) == target_cid), None)
+                        if col_hit is not None:
+                            ccx, ccy = float(col_hit["click_norm"][0]), min(float(col_hit["click_norm"][1]), 0.888)
+                            _req(f"{hud_url}/api/click_norm", {"nx": ccx, "ny": ccy, "label": f"Click Scoring #{target_cid} After Collapse"})
+                            time.sleep(0.70)
+                            f_sc_tr = _capture_raw(hud_url)
+                            if f_sc_tr is not None:
+                                sc_right_c = ocr_roi(perceptor, f_sc_tr, [0.72, 0.22, 0.99, 0.68])
+                                sc_btn_c = next(
+                                    (cxy for t, _, cxy in sc_right_c if any(k in t.lower() for k in ("score", "scoring", "play event", "play"))),
+                                    None,
+                                )
+                                if sc_btn_c is not None:
+                                    print(f"[vs_ai] Confirming Scoring card #{target_cid} after Quagmire collapse -> {sc_btn_c}", flush=True)
+                                    _req(f"{hud_url}/api/click_norm", {"nx": float(sc_btn_c[0]), "ny": float(sc_btn_c[1]), "label": "Play US Scoring Card"})
+                                    sc_accepted = True
+                                    time.sleep(1.0)
+                                elif _has_glowing_right_circle(f_sc_tr) or has_modal_confirm_circle(f_sc_tr):
+                                    sc_accepted = True
+                if not sc_accepted:
+                    print(
+                        f"[vs_ai] Scoring card #{target_cid} ({prop['target_card_name']}) under Quagmire NOT yet accepted -> retrying without committing shadow!",
+                        flush=True,
+                    )
+                    waits += 1
+                    time.sleep(0.55)
+                    continue
+                _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
+                steps += 1
+                waits = 0
+                f_sc_done = _capture_raw(hud_url)
+                if f_sc_done is not None and (_has_glowing_right_circle(f_sc_done) or has_modal_confirm_circle(f_sc_done)):
+                    mx, my = find_modal_confirm_xy(f_sc_done)
+                    print(f"[vs_ai] Dismissing Own US Scoring Modal (under Quagmire) -> ({mx:.3f}, {my:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Dismiss Own US Scoring Modal"})
+                    time.sleep(0.95)
+                continue
             if is_trap_modal and target_cid not in SCORING_CARD_IDS:
                 # Atomic Quagmire / Bear Trap card drag: retry up to 3 target offsets and ONLY commit
                 # `SelectCard` in shadow AFTER Steam confirms the drop (die circle appeared, dragged card
@@ -7101,19 +7197,26 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         ),
                         None,
                     )
-                if sc_hit is None and waits < 3:
-                    print(
-                        f"[vs_ai] US AR Scoring Card #{target_cid} click at ({cx:.3f},{cy:.3f}) did NOT open confirm button -> retrying without committing shadow!",
-                        flush=True,
-                    )
-                    if f_sc_btn is not None and has_center_card_preview(f_sc_btn):
-                        _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Zoomed AR Scoring Preview"})
-                    waits += 1
-                    time.sleep(0.45)
-                    continue
+                if sc_hit is None:
+                    still_in_hand = True
+                    if f_sc_btn is not None:
+                        chk_cards = _dedup_cards([c.to_dict() for c in perceptor.detect_hand_cards(f_sc_btn, [0.06, 0.77, 0.94, 0.95])])
+                        if chk_cards and target_cid not in {int(c["card_id"]) for c in chk_cards}:
+                            still_in_hand = False
+                    if still_in_hand:
+                        print(
+                            f"[vs_ai] US AR Scoring Card #{target_cid} click at ({cx:.3f},{cy:.3f}) did NOT open confirm button -> retrying without committing shadow!",
+                            flush=True,
+                        )
+                        if f_sc_btn is not None and has_center_card_preview(f_sc_btn):
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.880, "ny": 0.165, "label": "Close Zoomed AR Scoring Preview Safe"})
+                        waits += 1
+                        time.sleep(0.45)
+                        continue
                 sx_btn, sy_btn = (float(sc_hit[0]), float(sc_hit[1])) if sc_hit is not None else (0.879, 0.422)
-                print(f"[vs_ai] Confirming US AR Scoring Card #{target_cid} -> ({sx_btn:.3f}, {sy_btn:.3f})", flush=True)
-                _req(f"{hud_url}/api/click_norm", {"nx": sx_btn, "ny": sy_btn, "label": "Play US Scoring Card"})
+                if sc_hit is not None:
+                    print(f"[vs_ai] Confirming US AR Scoring Card #{target_cid} -> ({sx_btn:.3f}, {sy_btn:.3f})", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": sx_btn, "ny": sy_btn, "label": "Play US Scoring Card"})
                 _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
                 steps += 1
                 waits = 0
