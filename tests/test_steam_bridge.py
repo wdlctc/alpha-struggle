@@ -8971,6 +8971,22 @@ def test_zero_blind_heuristic_fallbacks_in_us_live_loop():
     assert "ev_cid_hint=45" in live_loop_src
 
 
+def test_match32_pointnode_burst_breaks_on_resolving_card_change():
+    """Match 32 T2 AR2 regression (#22 Independent Reds -> #106 NORAD):
+    US PointNode burst loop must break whenever resolving_card_id, event_stage, phase, or ar
+    changes so Playdek's 'Commit Your Decision' is clicked between back-to-back US map prompts."""
+    from pathlib import Path
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    ussr_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    for label, src in (("US", us_src), ("USSR", ussr_src)):
+        assert "!= burst_rcid" in src, f"{label} PointNode burst missing resolving_card_id break!"
+        assert "!= burst_stage" in src, f"{label} PointNode burst missing event_stage break!"
+        assert "!= burst_phase" in src, f"{label} PointNode burst missing phase break!"
+        assert "!= burst_ar" in src, f"{label} PointNode burst missing ar break!"
+
+
+
 
 
 
