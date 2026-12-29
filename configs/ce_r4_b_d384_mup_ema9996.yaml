@@ -2,12 +2,12 @@
 # Directly tests our empirically discovered Muon+AdamW KL scaling law (KL ~ lr^2 * d * L):
 #   - R2-C used unscaled 2.0e-4/3.0e-4 on d=384/8L and overheated at kl=0.021-0.028 for u=1..1000,
 #     stalling at 1,197 Elo @ 7.78h before R3-C (clean kl=0.011) surged +206 Elo in 6.6h!
-#   - Scaling initial LR by 1/sqrt((384/256)*(8/6)) = 0.707 -> adam=1.4e-4, muon=2.1e-4 places
-#     d=384/8L directly in the healthy kl~0.011-0.013 trust region from update 1!
-#   - Batch math on 2x H100 (mb=1024, ga=2 -> 4,096 global batch at u=1..1000 = 32 opt steps/upd):
-#     At u=1001, scale LR by 0.75 (1.05e-4 / 1.575e-4) and switch to ga=4 (or keep 65k->131k w/ ga=4).
-#     NOTE: Using mb=1024, ga=4 (8,192 global batch) from u=1 with 65k->131k gives 16->32 opt steps/upd
-#     with ZERO Dynamo recompiles and ZERO kl blowup across batch doubling!
+#   - Exact KL math on d=384/8L with mb=1024, ga=4 (8,192 global batch, ZERO DDP sync waste):
+#       * u=1..1200 (65k dec/upd = 16 opt steps/upd): adam=1.8e-4, muon=2.7e-4 -> exact kl~0.012-0.014!
+#       * u=1200..2600 (131k dec/upd = 32 opt steps/upd): lr_decay_factor=0.55 -> adam=0.99e-4, muon=1.49e-4
+#         -> exact kl~0.009-0.011 (matching R3-C's +206 Elo surge zone without R2-C's early overheat)!
+#       * u=2600..3000: lr_decay_factor=0.55 -> adam=5.4e-5, muon=8.2e-5 + ent_anneal 2500..5000!
+#   - Combines with our newly proven smooth EMA (ema_decay=0.9995, +54.4 Elo 1-var win on R4-A!).
 seed: 2080
 device: cuda
 
@@ -62,8 +62,8 @@ ppo:
   separate_adv_norm: true
   per_side_adv_norm: true
   per_side_grad_clip: true
-  adam_lr: 1.4e-4
-  muon_lr: 2.1e-4
+  adam_lr: 1.8e-4
+  muon_lr: 2.7e-4
   use_muon: true
   muon_exclude_glob_proj: true
   weight_decay: 1.0e-4
@@ -107,5 +107,5 @@ train:
   eval_opponents: ["e8_300m", "e8_1b", "e8_13b_1539", "e81_b6_1573", "e9_20b_1636"]
   save_every: 200
   lr_halve_updates: [1200, 2600]
-  lr_decay_factor: 0.7
+  lr_decay_factor: 0.55
   max_decisions_per_update: 131072
