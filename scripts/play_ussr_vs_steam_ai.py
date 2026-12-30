@@ -3323,6 +3323,7 @@ def run_ussr_vs_steam_ai(
         # Dismiss any Headline modal or wait — NEVER click a hand card while Headline is still active on Steam!
         if (
             shadow.get("phase") == "ACTION_ROUND"
+            and shadow.get("decision_type") == "SELECT_CARD"
             and int(shadow.get("ar", 0)) >= 1
             and (hud.get("turn") is None or int(hud["turn"]) == int(shadow["turn"]))
             and ("headline" in top_flat or hud.get("phase") == "HEADLINE" or hud.get("is_headline"))
