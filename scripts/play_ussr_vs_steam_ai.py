@@ -610,9 +610,15 @@ def _read_latest_us_gamelog(
                 break
         if hit_xy is None and attempt < retries - 1:
             # Start drag at x=0.78 (not 0.86) to avoid bottom-right Steam overlay notifications [0.82..0.99]!
-            print(f"[vs_ai_ussr] Scrolling bottom Game Log bar right (attempt {attempt+1}) -> drag (0.78->0.14, 0.972)", flush=True)
-            _drag_norm(hud_url, 0.78, 0.972, 0.14, 0.972, label=f"Scroll Game Log #{attempt+1}", duration=0.30)
-            time.sleep(0.35)
+            # Late War (Turn >= 7) accumulates many bottom Game Log tabs, so perform 2 drags per attempt.
+            n_drags = 2 if int(turn) >= 7 else 1
+            for d_idx in range(n_drags):
+                print(
+                    f"[vs_ai_ussr] Scrolling bottom Game Log bar right (attempt {attempt+1}{f'.{d_idx+1}' if n_drags > 1 else ''}) -> drag (0.78->0.14, 0.972)",
+                    flush=True,
+                )
+                _drag_norm(hud_url, 0.78, 0.972, 0.14, 0.972, label=f"Scroll Game Log #{attempt+1}", duration=0.30)
+                time.sleep(0.32)
             continue
         if hit_xy is None:
             return []
@@ -1726,9 +1732,34 @@ def run_ussr_vs_steam_ai(
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.610, "label": "Dismiss Network Connection Lost OK"})
                 time.sleep(1.5)
                 try:
+                    import subprocess
                     from alpha_struggle.steam_bridge.playdek_menu import accept_online_invite
+                    from alpha_struggle.steam_bridge.window_io import find_twilight_window
 
-                    if accept_online_invite(hud_url, perceptor, wait_timeout_s=90.0):
+                    reconnected = accept_online_invite(hud_url, perceptor, wait_timeout_s=90.0)
+                    if not reconnected:
+                        # Match 32 T8 AR5 regression: Playdek Unity often freezes on a blank parchment background
+                        # after clicking OK on 'Network Connection Lost'. Relaunch Twilight Struggle cleanly and
+                        # re-enter the active Online match instead of spinning on a blank screen!
+                        print(
+                            "[vs_ai_ussr] Playdek stuck on blank screen after Network Connection Lost -> relaunching Twilight Struggle client!",
+                            flush=True,
+                        )
+                        if sys.platform == "win32":
+                            subprocess.run(["taskkill", "/F", "/IM", "TwilightStruggle.exe"], capture_output=True)
+                            time.sleep(2.0)
+                            subprocess.Popen(["explorer.exe", "steam://rungameid/406290"])
+                        else:
+                            subprocess.run(["pkill", "-f", "TwilightStruggle"], capture_output=True)
+                            time.sleep(2.0)
+                            subprocess.Popen(["open", "steam://rungameid/406290"])
+                        for _rw in range(45):
+                            time.sleep(1.0)
+                            if find_twilight_window() is not None:
+                                time.sleep(8.0)
+                                break
+                        reconnected = accept_online_invite(hud_url, perceptor, wait_timeout_s=90.0)
+                    if reconnected:
                         time.sleep(1.0)
                         import_live_steam_state(
                             hud_url, engine_url, allow_turn_regression=False, full_scan=False, my_side="USSR"
@@ -3407,11 +3438,21 @@ def run_ussr_vs_steam_ai(
             clean_cards = _dedup_cards(raw_cards)
             non_china = [c for c in clean_cards if int(c["card_id"]) != 6]
             min_expected = 7 if cur_t <= 3 else 8
-            if len(non_china) < min_expected and waits < 6:
-                print(f"[vs_ai_ussr] Waiting for T{cur_t} USSR hand deal ({len(non_china)}/{min_expected} cards)...", flush=True)
-                waits += 1
-                time.sleep(0.75)
-                continue
+            if len(non_china) < min_expected:
+                # Match 32 T9 Headline regression: Playdek often shows an End-of-Turn 'Continue' banner before
+                # dealing the new Turn's 8-9 cards (leaving only 1-2 leftover cards in the tray). Click 'Continue'
+                # and wait up to 20 polls so we NEVER lock a 2-card leftover hand as the new Turn's Headline hand!
+                cont_deal = _find_continue_banner_xy(perceptor, frame)
+                if cont_deal is not None:
+                    print(f"[vs_ai_ussr] Dismissing Banner Continue before T{cur_t} hand deal -> {cont_deal}", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": cont_deal[0], "ny": cont_deal[1], "label": "Banner Continue Before Deal"})
+                    time.sleep(0.85)
+                    continue
+                if waits < 20:
+                    print(f"[vs_ai_ussr] Waiting for T{cur_t} USSR hand deal ({len(non_china)}/{min_expected} cards)...", flush=True)
+                    waits += 1
+                    time.sleep(0.75)
+                    continue
             if non_china:
                 cids = [int(c["card_id"]) for c in non_china]
                 _req(f"{engine_url}/sync_observed_hand", {"side": "USSR", "card_ids": cids})
@@ -4151,12 +4192,19 @@ def run_ussr_vs_steam_ai(
             if int(shadow.get("resolving_card_id") or 0) == 53 and int(shadow.get("event_stage") or 0) == 0:
                 sa_res = _resolve_south_african_unrest_dialog(hud_url, engine_url, perceptor, frame, prop)
                 if sa_res == "wait":
-                    # Match-18 T10 Headline regression: if Playdek is ALREADY showing an active map influence
-                    # prompt (e.g. 'Place 2 Influence' from Junta) rather than waiting for opponent, never burn
-                    # 40 polls waiting for a Choose Effect dialog that won't appear!
+                    # Match-18 T10 Headline & Match-32 T8 AR5 regressions: if Playdek is ALREADY showing an active
+                    # USSR map influence prompt (e.g. Junta) OR already advanced to USSR's next Action Round
+                    # ('Play Your Action Round' after US resolved South African Unrest Event-First before Coup),
+                    # never burn 40 polls waiting for a Choose Effect dialog that won't appear!
                     sa_max_waits = (
-                        4
-                        if ("waitingforopponent" not in top_flat and re.search(r"place\s*\d*\s*(?:more\s*)?influence", top_txt))
+                        3
+                        if (
+                            "waitingforopponent" not in top_flat
+                            and (
+                                "playyouractionround" in top_flat
+                                or re.search(r"place\s*\d*\s*(?:more\s*)?influence", top_txt)
+                            )
+                        )
                         else 40
                     )
                     if waits < sa_max_waits:
