@@ -8,9 +8,13 @@
 #       per_side_adv_norm, per_side_grad_clip, smdp_ar_aligned, practice_v2, pfsp_per_game_pin=False.
 #     - 6-GPU Exact Constant Batch (ZERO Dynamo recompiles):
 #       131,072 dec/upd / 6 = 21,845/rank -> N_eff = 20,480 = 10 * (1024 * 2) -> 20 opt steps/upd, 12,288 global batch.
-#     - Exact Calibrated Phase-2 LR (1.2e-4/1.8e-4 -> kl~0.010 at 20 steps/upd) + gentle 0.7x decay
-#       at [5200, 10000, 16000, 23000, 30000] + Smooth EMA (0.9994 -> ~83-update window, matching R4-A's +54.4 Elo win).
-#     - Smooth ent_anneal u=12000..30000 -> 0.40, followed by dedicated stationary SWA window u=30000..36000!
+#     - Phase-2B Hot-Upgrade at u=14,000 (empirically validated by 800-game blind 888k SWA A/B:
+#       ckpt_u014000 = 1,741.1 Elo -> 5-pt SWA u10k..u14k = 1,753.8 Elo, Ames +7.4pp to 67.2%, US +5.0pp):
+#       * Smooth EMA raised 0.9994 (84-upd) -> 0.9999 (0.9999^20=0.998 -> 500-upd online SWA window,
+#         feeding cleaner weights to both eval & PFSP pool).
+#       * 3rd 0.7x LR decay pulled forward to u=14,000 (4.12e-5 / 6.18e-5) to drop clip_frac from 0.034 -> ~0.022
+#         (matching v7's 1,780->1,850 precision climb regime), followed by 0.7x decays at [20000, 26000, 31000]
+#         -> final 1.41e-5 / 2.12e-5 + dedicated stationary SWA tail u=31000..36000!
 #     - Unbiased 200g/rung DDP-sharded BT-MLE eval (100 fixed + 100 rotating) vs Harding, Allende, Ames & frozen v7 Champion!
 seed: 2088
 device: cuda
@@ -66,12 +70,12 @@ ppo:
   separate_adv_norm: true
   per_side_adv_norm: true
   per_side_grad_clip: true
-  adam_lr: 1.2e-4
-  muon_lr: 1.8e-4
+  adam_lr: 4.12e-5
+  muon_lr: 6.18e-5
   use_muon: true
   muon_exclude_glob_proj: true
   weight_decay: 1.0e-4
-  ema_decay: 0.9994
+  ema_decay: 0.9999
   ema_warmup_steps: 100
   ema_per_opt_step: true
   ema_smooth_warmup: true
@@ -89,7 +93,7 @@ train:
   pfsp_per_game_pin: false
   pfsp_active_slots: 2
   pfsp_opp_temp: 1.0
-  pfsp_seed_dir: runs/ce_r4_c_d384_mup_32step/checkpoints
+  pfsp_seed_dir: runs/v8_champion_6gpu_d384/checkpoints
   obs_features: 63494
   gamma: 1.0
   gae_lambda: 0.95
@@ -116,7 +120,7 @@ train:
       ref_elo: 1861.0
       obs_features: 4
   save_every: 1000
-  lr_halve_updates: [5200, 10000, 16000, 23000, 30000]
+  lr_halve_updates: [20000, 26000, 31000]
   lr_decay_factor: 0.7
   override_ema_decay_on_resume: true
   override_lr_on_resume: true
