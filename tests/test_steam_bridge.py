@@ -9132,6 +9132,31 @@ def test_no_blind_discard_grain_sales_or_decline_banner_fallbacks():
     assert "refusing blind 'Return It' fallback" in live_src
 
 
+def test_match33_tile_ocr_supports_influence_16_to_30():
+    """Match 33 T4 Brush War on Italy (10/8 -> 0/18) regression:
+    `_ocr_tile_digit` and `_ocr_bw_digit` previously rejected values > 15, causing Italy 0/18
+    to read as None -> clamped to stability (0/2 or 3/5), tricking US into pouring Ops into Italy!"""
+    import numpy as np
+    from scripts.import_steam_state import _ocr_tile_digit, _ocr_bw_digit
+
+    class _FakeOCR18:
+        def __call__(self, img, use_det=True, use_cls=False, use_rec=True):
+            if not use_det and use_rec:
+                return ([["18", 0.9997]], [0.01])
+            return ([[None, "18", 0.9997]], [0.01])
+
+    class _FakePerc:
+        def _get_ocr(self):
+            return _FakeOCR18()
+
+    # Synthetic controlled red tile with bright yellow center glyph so _tile_to_bw produces >=15 dark pixels
+    patch = np.full((36, 38, 3), (30, 35, 190), dtype=np.uint8)
+    patch[8:28, 10:28] = (20, 225, 240)
+    assert _ocr_bw_digit(_FakeOCR18(), np.zeros((40, 40), dtype=np.uint8)) == 18
+    assert _ocr_tile_digit(_FakePerc(), patch, "USSR", is_controlled=True) == 18
+
+
+
 
 
 

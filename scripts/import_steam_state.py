@@ -123,7 +123,7 @@ def _ocr_bw_digit(ocr: Any, bw: np.ndarray) -> int | None:
             m = re.search(r"(\d{1,2})", txt)
             if m:
                 val = int(m.group(1))
-                if 1 <= val <= 15:
+                if 1 <= val <= 30:
                     return val
     return None
 
@@ -181,7 +181,7 @@ def _ocr_tile_digit(
     is_controlled: bool | None = None,
     slot_key: tuple[int, str] | None = None,
 ) -> int | None:
-    """Read influence integer (1..15) from a single Playdek country half-box tile using channel isolation.
+    """Read influence integer (1..30) from a single Playdek country half-box tile using channel isolation.
 
     Fast path:
       1. Exact pixel-patch LRU cache + JPEG-tolerant per-country slot cache (<0.02ms on unchanged tiles
@@ -270,7 +270,7 @@ def _ocr_tile_digit(
                     min_fast_conf = 0.90 if rval == 1 else 0.65
                     if 1 <= rval <= 9 and rsc >= min_fast_conf:
                         return _store(rval)
-                    if 10 <= rval <= 15 and rsc >= min_fast_conf:
+                    if 10 <= rval <= 30 and rsc >= min_fast_conf:
                         fast_ge10 = rval
         except Exception:
             pass
