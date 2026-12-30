@@ -8904,8 +8904,8 @@ def test_match27_junta_stage1_coup_replay_and_panned_edge_1op_guard():
     from pathlib import Path
 
     us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
-    assert 'f"PostStage0 Mode={modal_mode}"' in us_src
-    assert 'f"PostStage0 Country #{modal_country_id}"' in us_src
+    assert 'f"PostStage0 Mode={post_s0_mode}"' in us_src
+    assert 'f"PostStage0 Country #{post_s0_cid}"' in us_src
     assert "_is_place_inf_edge =" in us_src
     assert "is USSR-controlled on Steam (" in us_src
     assert "Re-clicking dropped model target #" in us_src
@@ -9163,6 +9163,89 @@ def test_match33_tile_ocr_supports_influence_16_to_30():
     patch[8:28, 10:28] = (20, 225, 240)
     assert _ocr_bw_digit(_FakeOCR18(), np.zeros((40, 40), dtype=np.uint8)) == 18
     assert _ocr_tile_digit(_FakePerc(), patch, "USSR", is_controlled=True) == 18
+
+
+def test_match33_junta_headline_gamelog_replays_stage0_and_stage1_die(monkeypatch):
+    """Match 33 T4 Headline (#47 Junta: Venezuela +2 -> Coup Mexico FAILURE:2) regression:
+    `_sync_ussr_from_gamelog_lines` must keep Stage 0 `plus_ops` (Venezuela #77) instead of overwriting
+    it with Stage 1 `Target: Mexico` (#64), then replay Stage 1 `SELECT_OP_MODE COUP` -> Mexico (#64)
+    -> real Game Log die `2` (NOT placeholder die `3`!)."""
+    import scripts.play_vs_steam_ai as pvs
+
+    state = {
+        "stage": 0,
+        "decision_player": "USSR",
+        "decision_type": "POINT_NODE",
+        "resolving_card_id": 47,
+        "event_stage": 0,
+        "phase": "HEADLINE",
+        "turn": 4,
+        "ar": 0,
+        "vp": 2,
+        "defcon": 3,
+        "waiting_for_die": None,
+        "us_hand": [],
+        "ussr_hand": [],
+        "active_effects": [],
+    }
+    committed = []
+
+    def fake_req(url, payload=None):
+        if url.endswith("/summary"):
+            return dict(state)
+        if url.endswith("/legal_actions"):
+            if state["decision_type"] == "POINT_NODE" and state["event_stage"] == 0:
+                return {"actions": [
+                    {"flat_action_id": 100 + 77, "ui_intent": "country", "target_country_id": 77, "action_name": "PointNode #77 (Venezuela)"},
+                    {"flat_action_id": 100 + 64, "ui_intent": "country", "target_country_id": 64, "action_name": "PointNode #64 (Mexico)"},
+                ]}
+            if state["decision_type"] == "SELECT_OP_MODE":
+                return {"actions": [
+                    {"flat_action_id": 201, "ui_intent": "op_mode", "semantic_button": "op_mode_coup", "action_name": "OpMode: COUP"},
+                    {"flat_action_id": 202, "ui_intent": "op_mode", "semantic_button": "op_mode_realign", "action_name": "OpMode: REALIGN"},
+                ]}
+            if state["decision_type"] == "POINT_NODE" and state["event_stage"] == 1:
+                return {"actions": [
+                    {"flat_action_id": 300 + 64, "ui_intent": "country", "target_country_id": 64, "action_name": "PointNode #64 (Mexico)"},
+                ]}
+            return {"actions": []}
+        if url.endswith("/commit_action"):
+            aid = int(payload["flat_action_id"])
+            committed.append(("action", aid))
+            if aid == 177:
+                state["decision_type"] = "SELECT_OP_MODE"
+                state["event_stage"] = 1
+            elif aid == 201:
+                state["decision_type"] = "POINT_NODE"
+            elif aid == 364:
+                state["waiting_for_die"] = {"roll_type": "COUP", "actor": "USSR", "needs_two_dice": False}
+            return {"record": {"action_name": f"aid={aid}", "vp": 2, "defcon": 3}}
+        if url.endswith("/commit_die_roll"):
+            committed.append(("die", int(payload["roller_die"])))
+            state["waiting_for_die"] = None
+            state["decision_player"] = "US"
+            state["defcon"] = 2
+            return {"record": {"action_name": f"Roll COUP: {payload['roller_die']}", "vp": 2, "defcon": 2}}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    gl = [
+        "DEFCONimprovesto3",
+        "USSRHeadlinesJunta",
+        "USHeadlinesMissileEnvy",
+        "Event:MissileEnvy",
+        "USSRrevealsArmsRace",
+        "Event:ArmsRace",
+        "Event:Junta",
+        "USSR+2inVenezuela[O][2]",
+        "Coup (2 Ops):",
+        "Target:Mexico",
+        "FAILURE:2[+2-2x2=0]",
+    ]
+    ok = pvs._sync_ussr_from_gamelog_lines("http://mock", gl, dict(state))
+    assert ok is True
+    assert committed == [("action", 177), ("action", 201), ("action", 364), ("die", 2)]
+
 
 
 

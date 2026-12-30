@@ -1346,6 +1346,8 @@ def _sync_ussr_from_gamelog_lines(
     country_ops: list[int] = []
     minus_ops: list[int] = []
     plus_ops: list[int] = []
+    explicit_targets: list[int] = []
+    summary_p3 = _req(f"{engine_url}/summary")
     if modal_country_id is not None:
         country_ops.append(modal_country_id)
     else:
@@ -1423,15 +1425,24 @@ def _sync_ussr_from_gamelog_lines(
                     cid = match_country_name(m2.group(1))
                     if cid is not None:
                         country_ops.append(cid)
+        # Special 2-stage check BEFORE overwriting country_ops: #47 Junta Stage 0 places +2 inf in
+        # `plus_ops[0]` (e.g. Venezuela) BEFORE Stage 1's `Target:` Coup/Realignment (e.g. Mexico)!
         # For Coup / Realignment logs (e.g. Missile Envy after Cuban Missile Crisis cancellation:
         # `USSR -2 in Cuba [5][1]` followed by `Target: Haiti`), explicit `Target:` MUST override
         # any pre-coup influence removal lines so CMC cancellation in Cuba never causes DEFCON-1!
-        if mode in ("coup", "realign") and explicit_targets:
+        if (
+            mode in ("coup", "realign")
+            and explicit_targets
+            and not (
+                int(summary_p3.get("resolving_card_id", 0)) == 47
+                and int(summary_p3.get("event_stage", 0)) == 0
+                and plus_ops
+            )
+        ):
             country_ops = explicit_targets
 
     # Special 2-stage handling for De-Stalinization* (#33): USSR may move fewer than 4 influence (e.g. 2 removals
     # + 2 placements) by clicking CONFIRM_DONE after Stage 0 removals to advance into Stage 1 placements!
-    summary_p3 = _req(f"{engine_url}/summary")
     if (
         int(summary_p3.get("resolving_card_id", 0)) == 33
         and summary_p3.get("decision_player") == "USSR"
@@ -1464,27 +1475,32 @@ def _sync_ussr_from_gamelog_lines(
             _commit_legal(engine_url, lambda a, target=cid: a.get("target_country_id") == target, f"Country #{cid}")
 
     # 3b. Two-stage events that place influence in Stage 0 and then enter a free Coup/Realignment in Stage 1
-    # (e.g. Match 27 T5 Headline #47 Junta: Stage 0 `PointNode #82 (Argentina)` -> Stage 1 `SELECT_OP_MODE`
-    # COUP -> `PointNode #82` -> `Roll COUP: 6`). Without this step, Junta's coup_result modal only consumed
-    # Stage 0 (+2 inf) and dropped the actual Coup & DEFCON drop!
+    # (e.g. Match 27 T5 Headline / Match 33 T4 Headline #47 Junta: Stage 0 `USSR +2 in Venezuela` ->
+    # Stage 1 `SELECT_OP_MODE COUP` -> `Target: Mexico` -> `Roll COUP: 2`). Supports BOTH modal and Game Log replay!
     summary = _req(f"{engine_url}/summary")
+    post_s0_mode = modal_mode if modal_mode in ("coup", "realign") else (mode if mode in ("coup", "realign") else None)
+    post_s0_cid = (
+        int(modal_country_id)
+        if modal_country_id is not None
+        else (int(explicit_targets[0]) if explicit_targets else None)
+    )
     if (
-        modal_mode in ("coup", "realign")
-        and modal_country_id is not None
+        post_s0_mode in ("coup", "realign")
+        and post_s0_cid is not None
         and summary["decision_player"] == "USSR"
         and summary["decision_type"] == "SELECT_OP_MODE"
     ):
         _commit_legal(
             engine_url,
-            lambda a, m=modal_mode: m in str(a.get("semantic_button", "")).lower(),
-            f"PostStage0 Mode={modal_mode}",
+            lambda a, m=post_s0_mode: m in str(a.get("semantic_button", "")).lower(),
+            f"PostStage0 Mode={post_s0_mode}",
         )
         summary = _req(f"{engine_url}/summary")
         if summary["decision_player"] == "USSR" and summary["decision_type"] == "POINT_NODE":
             _commit_legal(
                 engine_url,
-                lambda a, target=int(modal_country_id): a.get("target_country_id") == target,
-                f"PostStage0 Country #{modal_country_id}",
+                lambda a, target=post_s0_cid: a.get("target_country_id") == target,
+                f"PostStage0 Country #{post_s0_cid}",
             )
 
     # 4. Branch / DEFCON / Region choices if USSR event prompted one
