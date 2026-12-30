@@ -9248,6 +9248,20 @@ def test_match33_junta_headline_gamelog_replays_stage0_and_stage1_die(monkeypatc
     assert committed == [("action", 177), ("action", 201), ("action", 364), ("die", 2)]
 
 
+def test_match35_zero_3op_blockade_do_not_discard_when_shadow_at_ar_select_card():
+    """Match 35 T6 AR2 (#10 Blockade with zero >=3-Op cards in US hand) regression:
+    When USSR plays #10 Blockade as Event and US holds only <=2-Op cards (plus China Card),
+    ts_engine auto-resolves Blockade (wiping West Germany) and advances shadow directly to
+    `US SELECT_CARD rcid=0`, while Playdek still displays `Do Not Discard`. The `dnd_hit`
+    guard must allow clicking `Do Not Discard` when `resolving_card_id == 0` (NOT only when
+    `decision_type != 'SELECT_CARD'`), while still blocking it when `rcid in (10, 95)`!"""
+    from pathlib import Path
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert 'shadow["decision_type"] != "SELECT_CARD"\n                        or int(shadow.get("resolving_card_id") or 0) == 0' in us_src
+
+
+
 
 
 

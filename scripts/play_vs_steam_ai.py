@@ -4414,7 +4414,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 None,
             )
             if dnd_hit is not None and (
-                (shadow["decision_player"] == "US" and shadow["decision_type"] != "SELECT_CARD")
+                (
+                    shadow["decision_player"] == "US"
+                    and (
+                        shadow["decision_type"] != "SELECT_CARD"
+                        or int(shadow.get("resolving_card_id") or 0) == 0
+                    )
+                )
                 or (
                     shadow["decision_player"] == "USSR"
                     and shadow["decision_type"] != "SELECT_CARD"
