@@ -8586,18 +8586,33 @@ def test_marathon_hardening_fragmented_mp4_trap_escape_and_eot_gamelog():
 
 
 def test_match25_late_war_stall_recovery_guards():
-    """Match 25 T4 AR2 / T9 Headline / T9 AR3 regressions:
-    1. Missed USSR influence click must switch to a glowing legal country when `retry_cid` is not glowing.
-    2. Headline->AR1 transition guard must recover Headline #98 Aldrich Ames (`Discard a Card from Opponent Hand`).
-    3. US-AR wait guard before USSR SELECT_CARD must recover #95 Latin American Debt Crisis (`doubleinfluence`)
-       and other non-coup US-triggered USSR map prompts via glowing country click."""
+    """Zero-blind-fallback USSR live loop guards (superseding Match 25 heuristic fallbacks):
+    1. Missed USSR influence click retries ONLY the exact glowing model target `retry_cid` (never `glow_inf[0]`).
+    2. Headline/US-AR unaligned USSR prompts (`Cambridge Five`, `Aldrich Ames`, `doubleinfluence` map)
+       refuse blind clicks and pause cleanly rather than bypassing AlphaStruggle.
+    3. Missile Envy (#49) never blindly clicks `clean_me[0]` on tied highest-Op cards.
+    4. Unreadable US Game Log re-imports live Steam state instead of inventing a fake US card (`allow_card_fallback=True`).
+    5. USSR remove-US events (#7, #28, #56, #88, #99) verify live US > 0 on Steam before clicking."""
     from pathlib import Path
 
     ussr_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
-    assert "if glow_inf and (retry_cid is None or retry_cid not in glow_inf):" in ussr_src
-    assert "Recovering Headline Aldrich Ames (#98) discard" in ussr_src
-    assert "Recovering US-AR USSR map prompt" in ussr_src
-    assert '"doubleinfluence"' in ussr_src
+    live_src = ussr_src[ussr_src.index("def run_ussr_vs_steam_ai("):]
+    for forbidden in (
+        "pick_me = clean_me[0]",
+        "allow_card_fallback=True",
+        "Recovering Headline Aldrich Ames (#98) discard",
+        "Recovering skipped Aldrich Ames (#98) discard",
+        "Recovering Headline Cambridge Five (#104)",
+        "Recovering fizzled Cambridge Five (#104",
+        "Recovering skipped Cambridge Five (#104",
+        "Recovering Headline USSR map prompt",
+        "Recovering US-AR USSR map prompt",
+    ):
+        assert forbidden not in live_src, f"Blind fallback `{forbidden}` still present in run_ussr_vs_steam_ai!"
+    assert "if retry_cid is not None and retry_cid in glow_inf" in live_src
+    assert "Refusing blind Missile Envy pick among" in live_src
+    assert "burst_rcid in (7, 28, 56, 88, 99)" in live_src
+    assert "has 0 US influence on Steam" in live_src
 
 
 def test_match26_atomic_ar_scoring_confirm_and_event_burst_spacing():
