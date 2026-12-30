@@ -54,6 +54,7 @@ from alpha_struggle.steam_bridge.playdek_ui import (
     is_player_hand_tab_active,
     match_event_choice_button,
     ocr_roi,
+    read_floating_event_card,
     read_top_hud,
 )
 from alpha_struggle.steam_bridge.shadow_sync import CARDS_BY_ID, COUNTRIES_BY_ID
@@ -2534,6 +2535,65 @@ def run_ussr_vs_steam_ai(
                     pending_ussr_hl_cid = None
                     waits = 0
                     continue
+
+        # Match 35 T6 Headline (#49 Missile Envy -> US revealed #73 Shuttle Diplomacy) regression:
+        # When Steam is STILL in HEADLINE with an active USSR floating-card prompt ('Select Use For Event/Ops Card',
+        # 'Place N More Influence', etc., NO 'waitingforopponent'), while shadow drifted past Headline (e.g. shadow
+        # hallucinated a different stolen card like #56 Muslim Revolution and moved to ACTION_ROUND SELECT_CARD or US),
+        # NEVER play an AR1 hand card or spin on 'Waiting on US AI'!
+        # Read the real floating card via `read_floating_event_card`, click Undo if mid-placement so all Ops reset,
+        # align shadow to `fc_id` in ACTION_ROUND, and let AlphaStruggle play all exact Ops of the real stolen card!
+        if (
+            "headline" in top_flat
+            and "waitingforopponent" not in top_flat
+            and "selectacardtoheadline" not in top_flat
+            and any(k in top_flat for k in ("selectuse", "useforevent", "foroperations", "place", "coup", "realign"))
+            and (
+                shadow.get("decision_player") == "US"
+                or (
+                    shadow.get("phase") == "ACTION_ROUND"
+                    and shadow.get("decision_type") == "SELECT_CARD"
+                    and int(shadow.get("resolving_card_id") or 0) == 0
+                )
+            )
+        ):
+            fc_hl = read_floating_event_card(perceptor, frame)
+            if fc_hl is not None:
+                fc_id, fc_name = int(fc_hl[0]), str(fc_hl[1])
+                print(
+                    f"[vs_ai_ussr] Headline floating-card desync detected (top={top_txt[:45]!r}, floating=#{fc_id} {fc_name}, "
+                    f"shadow={shadow.get('phase')}/{shadow.get('decision_player')}/{shadow.get('decision_type')}) -> aligning shadow to #{fc_id}!",
+                    flush=True,
+                )
+                if re.search(r"place\s*\d+\s*more\s*influence|select\s*coup|attempt\s*realign", top_txt):
+                    print("[vs_ai_ussr] Clicking Undo (0.029, 0.419) to restore full floating-card Ops before shadow alignment", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.029, "ny": 0.419, "label": "Undo Headline Floating Ops"})
+                    time.sleep(0.85)
+                    f_undo = _capture_raw(hud_url)
+                    if f_undo is not None:
+                        frame = f_undo
+                hud_hl = read_top_hud(perceptor, frame)
+                _req(
+                    f"{engine_url}/import_board_state",
+                    {
+                        "turn": int(hud_hl["turn"]) if hud_hl.get("turn") else int(shadow["turn"]),
+                        "ar": 1,
+                        "phase": "ACTION_ROUND",
+                        "decision_player": "USSR",
+                        "vp": int(hud_hl["vp"]) if hud_hl.get("vp") is not None else int(shadow["vp"]),
+                        "defcon": int(hud_hl["defcon"]) if hud_hl.get("defcon") is not None else int(shadow["defcon"]),
+                        "preserve_existing": True,
+                        "ussr_hand": [fc_id],
+                    },
+                )
+                _commit_legal(
+                    engine_url,
+                    lambda a, tc=fc_id: a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
+                    f"USSR Headline Floating Card #{fc_id}",
+                )
+                waits = 0
+                time.sleep(0.4)
+                continue
 
         if shadow.get("decision_player") == "US" or (die_wait and die_wait.get("actor") == "US"):
             # Fast-path: when USSR played an opponent-event card as 'Resolve Event First' (e.g. Independent Reds,

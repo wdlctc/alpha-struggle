@@ -8704,6 +8704,18 @@ def test_match33_star_wars_secondary_event_sync():
     assert 'if summary.get("decision_type") == "SELECT_OP_MODE" and want_mode == "event":' in ussr_src
 
 
+def test_match35_ussr_headline_floating_card_desync_alignment():
+    """Match 35 T6 Headline (#49 Missile Envy -> US gave #73 Shuttle Diplomacy) regression:
+    When Steam is still in HEADLINE with an active USSR floating-card prompt ('Place 2 More Influence' /
+    'Select Use For Operations') while shadow drifted to AR1 SELECT_CARD or US, USSR must read the real
+    floating card via `read_floating_event_card`, click Undo if mid-placement, and align shadow to `fc_id`
+    so AlphaStruggle itself plays all exact Ops (zero blind heuristics)."""
+    ussr_src = Path("scripts/play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "Headline floating-card desync detected" in ussr_src
+    assert "Undo Headline Floating Ops" in ussr_src
+    assert "USSR Headline Floating Card #" in ussr_src
+
+
 def test_match23_us_hardening_mirrors_and_sigterm_recorder_finalization():
     """Verify US-side hardening mirrors + clean SIGTERM MP4 moov-atom finalization:
     1. launch_steam_ai.py installs a SIGTERM handler that raises KeyboardInterrupt so `recorder.stop()`
