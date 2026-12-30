@@ -1250,6 +1250,12 @@ def _sync_us_from_gamelog_lines(
             "space": ("play_mode_space",),
         }
         want_mode = event_followup_mode if (event_followup_mode and summary.get("decision_type") == "SELECT_OP_MODE") else mode
+        if summary.get("decision_type") == "SELECT_OP_MODE" and want_mode == "event":
+            # Match 33 T3 AR6 (#16 Warsaw Pact Formed*) regression: when Event ALREADY resolved and shadow is
+            # strictly at `SELECT_OP_MODE`, `event` is never a legal choice — select `influence` cleanly
+            # without emitting a spurious `US ModeFallback(event)`!
+            want_mode = "influence"
+            mode = "influence"
         want_sems = sem_map.get(want_mode, ("play_mode_ops_influence", "op_mode_influence"))
         hit = _commit_legal(
             engine_url,

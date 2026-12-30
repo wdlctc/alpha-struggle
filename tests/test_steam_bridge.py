@@ -8701,6 +8701,7 @@ def test_match33_star_wars_secondary_event_sync():
     ussr_src = Path("scripts/play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
     assert 'int(sh_sw.get("resolving_card_id") or 0) == 85' in ussr_src
     assert "US StarWars DiscardEvent #" in ussr_src
+    assert 'if summary.get("decision_type") == "SELECT_OP_MODE" and want_mode == "event":' in ussr_src
 
 
 def test_match23_us_hardening_mirrors_and_sigterm_recorder_finalization():
