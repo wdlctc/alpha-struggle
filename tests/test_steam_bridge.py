@@ -8716,6 +8716,16 @@ def test_match35_ussr_headline_floating_card_desync_alignment():
     assert "USSR Headline Floating Card #" in ussr_src
 
 
+def test_match36_ussr_second_headline_set_defcon_handoff_after_us_voa():
+    """Match 36 T6 Headline (#74 VOA vs #46 How I Learned to Stop Worrying) regression:
+    When US finishes a multi-step first Headline (e.g. #74 VOA `POINT_NODE`) and Playdek advances
+    straight to USSR's second Headline `SET DEFCON` modal (with no 'waitingforopponent'), USSR must
+    drain US's finished Headline substeps immediately so AlphaStruggle resolves `SET_DEFCON`."""
+    ussr_src = Path("scripts/play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "USSR 2nd Headline prompt active" in ussr_src
+    assert '"setdefcon", "setthedefcon", "defconstatus", "howilearned"' in ussr_src
+
+
 def test_match23_us_hardening_mirrors_and_sigterm_recorder_finalization():
     """Verify US-side hardening mirrors + clean SIGTERM MP4 moov-atom finalization:
     1. launch_steam_ai.py installs a SIGTERM handler that raises KeyboardInterrupt so `recorder.stop()`

@@ -2635,6 +2635,51 @@ def run_ussr_vs_steam_ai(
                 waits = 0
                 continue
 
+            # Match 36 T6 Headline regression (#74 VOA vs #46 How I Learned to Stop Worrying):
+            # When US finishes a multi-step first Headline (e.g. #74 VOA `POINT_NODE`, #23 Marshall Plan) and
+            # Playdek advances straight to USSR's second Headline prompt (e.g. `SET DEFCON` modal or USSR
+            # Headline map prompt with NO 'waitingforopponent'), drain US's finished Headline substeps so
+            # shadow transitions cleanly to USSR's own Headline decision!
+            if (
+                shadow.get("phase") == "HEADLINE"
+                and shadow.get("decision_player") == "US"
+                and shadow.get("decision_type") != "SELECT_CARD"
+                and int(shadow.get("resolving_card_id") or 0) != 0
+                and "waitingforopponent" not in top_flat
+            ):
+                _hl2_hdr = re.sub(
+                    r"[^a-z]",
+                    "",
+                    " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.18, 0.16, 0.84, 0.34])),
+                )
+                _is_ussr_hl2_modal = any(
+                    k in _hl2_hdr for k in ("setdefcon", "setthedefcon", "defconstatus", "howilearned")
+                )
+                _is_ussr_hl2_map = any(
+                    k in top_flat for k in ("place", "remove", "selectcountry", "selectacountry", "selectcoup", "attemptrealign")
+                )
+                if _is_ussr_hl2_modal or _is_ussr_hl2_map:
+                    print(
+                        f"[vs_ai_ussr] US finished Headline rcid=#{shadow.get('resolving_card_id')} -> USSR 2nd Headline prompt active "
+                        f"(top={top_txt[:40]!r}, hdr={_hl2_hdr[:30]!r}) -> finishing US shadow!",
+                        flush=True,
+                    )
+                    _finish_current_us_card_substeps(engine_url)
+                    sh_hl2 = _req(f"{engine_url}/summary")
+                    if not _is_ussr_hl2_modal:
+                        _align_live_board_in_place(
+                            hud_url,
+                            engine_url,
+                            perceptor,
+                            countries,
+                            sh_hl2,
+                            effect_icon_cache,
+                            last_effect_sigs,
+                            f"AfterUSHeadline-T{sh_hl2['turn']}",
+                        )
+                    waits = 0
+                    continue
+
             # Probe interactive USSR choice dialogs triggered by US AI (e.g. Olympic Games, Warsaw Pact, Summit,
             # Chernobyl, Wargames, or ANY 'Resolving Card / Options / Choose Effect' USSR event triggered by US!)
             # BEFORE dismissing center card previews, since these dialogs contain a white resolving card thumbnail!
