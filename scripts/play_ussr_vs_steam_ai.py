@@ -1336,6 +1336,35 @@ def _sync_us_from_gamelog_lines(
                 f"US UN PairedMode={mode}",
             )
 
+    # Match 33 T8 AR4 regression: Star Wars (#85) lets US pick & trigger any non-scoring card from the
+    # Discard Pile (e.g. ['StarWars*', 'Event:StarWars*', 'Event:TheVoiceofAmerica', 'USSR-2inZaire[0][0]', ...]).
+    # Parse the secondary `Event:<Card>` from `lines` and commit that exact discard-pile card BEFORE Section 4
+    # replays the country influence deltas, so shadow doesn't fall back to legal[0] (#17 De Gaulle)!
+    sh_sw = _req(f"{engine_url}/summary")
+    if (
+        sh_sw.get("decision_player") == "US"
+        and sh_sw.get("decision_type") == "SELECT_CARD"
+        and int(sh_sw.get("resolving_card_id") or 0) == 85
+    ):
+        sw_cid: int | None = None
+        for sw_i, sw_ln in enumerate(lines):
+            if "event:" in re.sub(r"\s+", "", sw_ln.lower()):
+                after_ev = re.sub(r"^.*?event\s*:\s*", "", sw_ln, flags=re.IGNORECASE).strip()
+                cands_sw = [after_ev] + ([f"{after_ev} {lines[sw_i + 1]}".strip()] if sw_i + 1 < len(lines) else [])
+                for ct_sw in cands_sw:
+                    m_sw = _match_card_id(ct_sw, excluded_ids={85}, min_score=0.72)
+                    if m_sw is not None and int(m_sw) != 85:
+                        sw_cid = int(m_sw)
+                        break
+                if sw_cid is not None:
+                    break
+        if sw_cid is not None:
+            _commit_legal(
+                engine_url,
+                lambda a, tc=sw_cid: a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
+                f"US StarWars DiscardEvent #{sw_cid}",
+            )
+
     # 4. Extract target countries from modal / Game Log
     # When US played an opponent-event card for Influence (`OPS_FIRST` / `EVENT_FIRST`, e.g. Warsaw Pact Formed*),
     # isolate ONLY US's `Place Influence` section so USSR's `Event:` placements don't hijack US's Ops!

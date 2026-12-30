@@ -8694,6 +8694,15 @@ def test_match32_ussr_disconnect_relaunch_hand_deal_banner_and_late_gamelog_scro
     assert "n_drags = 2 if int(turn) >= 7 else 1" in ussr_src
 
 
+def test_match33_star_wars_secondary_event_sync():
+    """Match 33 T8 AR4 regression: when US plays #85 Star Wars and triggers a secondary discard-pile event
+    (e.g. 'Event:TheVoiceofAmerica' -> #74), USSR shadow sync must parse and commit that exact discard-pile
+    card instead of falling back to legal[0] (#17 De Gaulle)."""
+    ussr_src = Path("scripts/play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert 'int(sh_sw.get("resolving_card_id") or 0) == 85' in ussr_src
+    assert "US StarWars DiscardEvent #" in ussr_src
+
+
 def test_match23_us_hardening_mirrors_and_sigterm_recorder_finalization():
     """Verify US-side hardening mirrors + clean SIGTERM MP4 moov-atom finalization:
     1. launch_steam_ai.py installs a SIGTERM handler that raises KeyboardInterrupt so `recorder.stop()`
