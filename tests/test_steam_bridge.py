@@ -8676,6 +8676,24 @@ def test_match28_trap_modal_scoring_card_drag_and_safe_preview_dismiss():
     assert "if sc_hit is None and waits < 3:" not in us_src
 
 
+def test_match32_ussr_disconnect_relaunch_hand_deal_banner_and_late_gamelog_scroll():
+    """Match 32 USSR video/log audit regressions:
+    1. When `accept_online_invite` fails on Playdek's blank parchment screen after 'Network Connection Lost',
+       `play_ussr_vs_steam_ai.py` relaunches Twilight Struggle and retries reconnect instead of spinning.
+    2. Turn hand-deal wait clicks 'Banner Continue' and waits up to 20 polls so T8 leftover cards never
+       overwrite T9's real 9-card Headline hand.
+    3. South African Unrest (#53) Choose Effect wait exits fast (3 polls) when Steam is already on
+       'playyouractionround'.
+    4. Late War (turn >= 7) bottom Game Log scroll drags twice per attempt to reach the rightmost entry."""
+    ussr_src = Path("scripts/play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "relaunching Twilight Struggle client!" in ussr_src
+    assert "steam://rungameid/406290" in ussr_src
+    assert "Banner Continue Before Deal" in ussr_src
+    assert "if waits < 20:" in ussr_src
+    assert '"playyouractionround" in top_flat' in ussr_src
+    assert "n_drags = 2 if int(turn) >= 7 else 1" in ussr_src
+
+
 def test_match23_us_hardening_mirrors_and_sigterm_recorder_finalization():
     """Verify US-side hardening mirrors + clean SIGTERM MP4 moov-atom finalization:
     1. launch_steam_ai.py installs a SIGTERM handler that raises KeyboardInterrupt so `recorder.stop()`
