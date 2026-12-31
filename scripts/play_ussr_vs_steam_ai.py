@@ -323,7 +323,9 @@ def _inspect_modal(
             die1 = count_playdek_die_pips(frame, roi=(0.62, 0.28, 0.78, 0.50))
             if die1 is None:
                 die1 = count_playdek_die_pips(frame)
-            die1 = _parse_trap_escape_outcome(lines, die1)
+            right_trap_lines = [ln for ln, _, cxy in items if float(cxy[0]) >= 0.54]
+            right_die = _parse_trap_escape_outcome(right_trap_lines, None) if right_trap_lines else None
+            die1 = right_die if right_die is not None else _parse_trap_escape_outcome(lines, die1)
         else:
             die1 = count_playdek_die_pips(frame)
             if die1 is None and kind == "war_result":
@@ -894,6 +896,37 @@ def _sync_us_from_gamelog_lines(
     low = joined.lower()
     flat = re.sub(r"[^a-z0-9]", "", low)
 
+    # Match 37 T6 AR2 regression: detect US Quagmire trap-discard modals / Game Log entries BEFORE SelectCard
+    # and BEFORE mode selection! A Quagmire discard NEVER triggers the discarded card's Event (e.g. #33
+    # De-Stalinization). If shadow lost QUAGMIRE_ACTIVE (e.g. after an earlier failed roll), restore
+    # QUAGMIRE_ACTIVE before committing US SelectCard so ts_engine takes the true TRAP_ESCAPE discard path!
+    is_trap_discard = (
+        modal_mode == "trap"
+        or any(k in flat for k in ("traproll", "trapescaped", "trapfailed"))
+        or ("usdiscards" in flat and "event:" not in low and any(k in flat for k in ("quagmire", "beartrap", "trap")))
+    )
+    if (
+        is_trap_discard
+        and summary.get("decision_player") == "US"
+        and summary.get("decision_type") == "SELECT_CARD"
+        and int(summary.get("resolving_card_id") or 0) == 0
+    ):
+        eff_us_tr = {str(e).upper() for e in (summary.get("active_effects") or [])}
+        if "QUAGMIRE_ACTIVE" not in eff_us_tr:
+            if modal_mode == "trap" or "quagmire" in flat or "usdiscards" in flat or "traproll" in flat:
+                _req(f"{engine_url}/sync_active_effects", {"active_card_ids": [42], "clear_missing": False})
+                summary = _req(f"{engine_url}/summary")
+                print(
+                    f"[vs_ai_ussr] Restored QUAGMIRE_ACTIVE before US trap-discard SelectCard #{modal_card_id} (preventing phantom Event!)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[vs_ai_ussr] Observed US trap discard while QUAGMIRE_ACTIVE not active -> skipping Event replay (lines={lines[:4]!r})",
+                    flush=True,
+                )
+                return False
+
     # 1. Determine US card ID
     cid = modal_card_id
     if (
@@ -1242,6 +1275,13 @@ def _sync_us_from_gamelog_lines(
         )
         summary = _req(f"{engine_url}/summary")
     if summary.get("decision_player") == "US" and summary.get("decision_type") in ("SELECT_PLAY_MODE", "SELECT_OP_MODE"):
+        if is_trap_discard or mode == "trap":
+            # Never replay a Quagmire trap discard as a phantom card Event (e.g. De-Stalinization #33)!
+            print(
+                f"[vs_ai_ussr] Refusing SELECT_PLAY_MODE Event replay on US trap discard (card=#{cid}, dt={summary.get('decision_type')})",
+                flush=True,
+            )
+            return False
         sem_map = {
             "event": ("play_mode_event", "play_mode_event_first"),
             "influence": ("play_mode_ops_influence", "op_mode_influence", "play_mode_ops_first"),
@@ -1519,8 +1559,11 @@ def _sync_us_from_gamelog_lines(
             # Modal was inspected with roller_side="US" -> (US_die, USSR_die); swap so roller_die is USSR's die!
             d1, d2 = int(modal_opp_die), int(modal_die)
         if d1 is None:
-            m_d = re.search(r"(?:success|fail|roll|die)\s*[:\s]*([1-6])", low)
-            d1 = int(m_d.group(1)) if m_d else 3
+            if str(die_info.get("roll_type", "")).upper() == "TRAP_ESCAPE":
+                d1 = _parse_trap_escape_outcome(lines, None)
+            if d1 is None:
+                m_d = re.search(r"(?:success|fail|roll|die)\s*[:\s]*([1-6])", low)
+                d1 = int(m_d.group(1)) if m_d else 3
         if die_info.get("needs_two_dice") and not d2:
             d2 = 3
         rec = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(d1), "opp_die": int(d2)})["record"]
@@ -2720,10 +2763,23 @@ def run_ussr_vs_steam_ai(
                                 retry_cid = int(m_pn.group(1))
                                 break
                     c_dx, c_dy = detect_camera_offset(frame)
-                    glow_inf = _detect_live_pulsing_countries(hud_url, frame, countries, cam_dy=c_dy, cam_dx=c_dx)
+                    p_d_check: str | None = None
+                    glow_frame = frame
+                    if retry_cid is not None and str(retry_cid) in countries:
+                        rx_chk, ry_chk = countries[str(retry_cid)]
+                        if (float(ry_chk) + c_dy) > 0.75:
+                            # Bottom-edge countries (e.g. Argentina #82, Uruguay #83, South Africa #63) are
+                            # clipped behind the hand tray at default camera -> pan South BEFORE checking glow!
+                            c_dy, p_d_check = _pan_map_for_country(hud_url, float(ry_chk), c_dy)
+                            f_pan_chk = _capture_raw(hud_url)
+                            if f_pan_chk is not None:
+                                glow_frame = f_pan_chk
+                    glow_inf = _detect_live_pulsing_countries(hud_url, glow_frame, countries, cam_dy=c_dy, cam_dx=c_dx)
                     if retry_cid is not None and retry_cid in glow_inf and str(retry_cid) in countries:
                         rx, ry = countries[str(retry_cid)]
-                        c_dy, p_d = _pan_map_for_country(hud_url, ry, c_dy)
+                        p_d = p_d_check
+                        if p_d is None:
+                            c_dy, p_d = _pan_map_for_country(hud_url, ry, c_dy)
                         rx_adj = max(0.02, min(0.98, rx + c_dx))
                         ry_adj = max(0.08, min(0.77, ry + c_dy))
                         print(
@@ -2736,8 +2792,11 @@ def run_ussr_vs_steam_ai(
                         waits = 0
                         time.sleep(0.6)
                         continue
+                    if p_d_check is not None:
+                        _restore_map_pan(hud_url, p_d_check)
+                    retry_name = COUNTRIES_BY_ID.get(retry_cid, {}).get("name", "?") if retry_cid is not None else "?"
                     print(
-                        f"[vs_ai_ussr] Refusing blind missed-influence country pick (model retry_cid=#{retry_cid} not glowing in {glow_inf[:6]}, waits={waits})",
+                        f"[vs_ai_ussr] Refusing blind missed-influence country pick (model retry_cid=#{retry_cid} [{retry_name}] not glowing in {glow_inf[:6]}, waits={waits})",
                         flush=True,
                     )
                     if waits >= 5:
@@ -3030,7 +3089,7 @@ def run_ussr_vs_steam_ai(
                             "scoring_result": "event",
                             "olympic_result": "event",
                             "summit_result": "event",
-                            "trap_result": "event",
+                            "trap_result": "trap",
                         }
                         _sync_us_from_gamelog_lines(
                             engine_url,
