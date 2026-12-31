@@ -30,6 +30,17 @@
 
 ---
 
+## Live Gameplay Highlights (Steam Client, US & USSR)
+
+<div align="center">
+  <a href="https://github.com/wdlctc/alpha-struggle/raw/main/assets/alphastruggle_v7_highlights.mp4">
+    <img src="assets/alphastruggle_v7_highlights_poster.jpg" alt="Watch AlphaStruggle v7 Live Steam Highlights (59s · US & USSR)" width="100%" />
+  </a>
+  <p><em>Click to play/download the 59-second H.264 highlight reel (6.3 MB) — US Turn-4 blitz, Turn-7 Southeast Asia Scoring walk-off, USSR Side-Split Tower Turn-9 <strong>Wargames*</strong> checkmate, and a <code>-10 VP</code> (<code>16.9%</code> win) → <code>+20 VP</code> Turn-8 comeback, all live on Steam with pure single-pass greedy inference (zero search).</em></p>
+</div>
+
+---
+
 ## Latest Model Comparison: AlphaStruggle v7 vs DeepStruggle
 
 > **Evaluation Protocol:** Every benchmark below uses **paired seeds** (each side plays both US and USSR on the exact same deal, `n=200` completely unseen games per rung at `seed_offset=888000`, strictly disjoint from training), **strictly public observations** (`opp_true_hand=None`, zero state leakage), fixed competitive **US +2 handicap**, and **pure Greedy (`argmax`, zero test-time search)**.
