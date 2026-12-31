@@ -36,7 +36,7 @@
   <a href="https://github.com/wdlctc/alpha-struggle/raw/main/assets/alphastruggle_v7_highlights.mp4">
     <img src="assets/alphastruggle_v7_highlights_poster.jpg" alt="Watch AlphaStruggle v7 Unified Live Steam Highlights (2m09s · US & USSR)" width="100%" />
   </a>
-  <p><em>Click to play/download the unified 2m09s H.264 highlight reel (12.3 MB, 1280×800 30fps) — US Turn-4 blitz, Turn-7 Southeast Asia Scoring walk-off, a <code>-10 VP</code> (<code>16.9%</code> win) → <code>+20 VP</code> Turn-8 US comeback, plus the complete Match 33 USSR POV comeback (<code>28.4%</code> win & <code>US +8 VP</code> → Italy <code>10/8 → 0/18</code> Brush War → Turn-9 <strong>Wargames*</strong> checkmate), all live on Steam with pure single-pass greedy inference (zero search).</em></p>
+  <p><em>Click to play/download the 32-second zero-stutter 720p HD highlight reel (7.1 MB) — live Steam self-play (AlphaStruggle v7 US vs USSR): Turn 1 De-Stalinization, Turn 4 Brush War Natural 6 flipping Italy to 0/18, Southeast Asia Scoring + OPEC 12-VP swing, first-roll Bear Trap escape, Star Wars defense, and Turn 9 <strong>Wargames*</strong> checkmate (zero search, zero debug overlays).</em></p>
 </div>
 
 ---
