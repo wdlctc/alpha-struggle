@@ -9585,6 +9585,30 @@ def test_import_live_steam_state_scan_edges_updates_offscreen_argentina(monkeypa
     assert "scan_edges=True," in (root / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
 
 
+def test_find_open_gamelog_popup_spans_survives_retina_dense_bottom_text_columns():
+    """T10 AR3 Marshall Plan Game Log regression (2026-12-31 human match):
+    On crisp 2048x1280 Retina frames, a tall Game Log popup packed with 3 stacked text lines in
+    y=0.945..0.990 can have individual 1px vertical letter-stem columns with raw `m_bot < 0.30`
+    even while smoothed `sm_bot >= 0.55`. `find_open_gamelog_popup_spans` must NOT fracture the
+    popup in half and return []!
+    """
+    from alpha_struggle.steam_bridge.playdek_ui import find_open_gamelog_popup_spans
+
+    frame = np.full((1280, 2048, 3), (140, 130, 120), dtype=np.uint8)
+    # Paint dark-navy US hand tray outside popup (B - R = +45, must be rejected)
+    frame[int(0.76 * 1280) : int(0.995 * 1280), int(0.05 * 2048) : int(0.95 * 2048)] = (75, 45, 30)
+    # Paint realistic warm-charcoal Marshall Plan Game Log popup at x=[0.53..0.725]
+    px0, px1 = int(0.53 * 2048), int(0.725 * 2048)
+    frame[int(0.74 * 1280) : int(0.995 * 1280), px0:px1] = (32, 38, 45)
+    # Paint dense stacked bright-beige vertical text stems right down the middle of y=0.945..0.990
+    # so raw m_bot drops to ~0.18 on those 2px stems while smoothed sm_bot stays > 0.60!
+    mid_x = (px0 + px1) // 2
+    frame[int(0.945 * 1280) : int(0.985 * 1280), mid_x : mid_x + 2] = (150, 210, 235)
+    spans = find_open_gamelog_popup_spans(frame)
+    assert len(spans) == 1
+    assert 0.52 <= spans[0][0] <= 0.54 and 0.715 <= spans[0][1] <= 0.735
+
+
 
 
 

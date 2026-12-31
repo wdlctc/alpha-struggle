@@ -2155,15 +2155,15 @@ def _read_latest_ussr_gamelog(
                     if needs_scroll:
                         try:
                             prev_merged_len = len(page0_lines)
-                            for _scr_i in range(3):
+                            for _scr_i in range(5):
                                 if not _drag_norm(
                                     hud_url,
                                     popup_cx,
-                                    0.92,
+                                    0.93,
                                     popup_cx,
-                                    0.76,
+                                    0.75,
                                     label=f"Scroll Game Log Popup Down #{_scr_i + 1}",
-                                    duration=0.28,
+                                    duration=0.32,
                                 ):
                                     break
                                 time.sleep(0.32)

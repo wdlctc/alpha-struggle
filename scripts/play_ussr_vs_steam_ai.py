@@ -643,21 +643,38 @@ def _read_latest_us_gamelog(
         x0, x1 = span
         top_y = _find_gamelog_popup_top_y(f_pop, x0, x1)
         pages: list[list[str]] = []
-        p1_lines = [t for t, _, _ in ocr_roi(perceptor, f_pop, [x0, top_y, x1, 0.94])]
+        p1_lines = [t for t, _, _ in ocr_roi(perceptor, f_pop, [x0, top_y, x1, 0.985])]
         if p1_lines:
             pages.append(p1_lines)
 
         # Only scroll inside tall Game Log popups that can overflow (top_y <= 0.74 or >= 6 lines);
         # short 2-5 line popups (standard Ops/Space/Coup) have no scrollbar and skipping saves ~1.1s per AR!
         mid_x = 0.5 * (x0 + x1)
-        if top_y <= 0.74 or len(p1_lines) >= 6:
-            _drag_norm(hud_url, mid_x, 0.86, mid_x, 0.74, label="Scroll US Game Log Popup", duration=0.22)
-            time.sleep(0.25)
-            f_pop2 = _capture_raw(hud_url)
-            if f_pop2 is not None:
-                p2_lines = [t for t, _, _ in ocr_roi(perceptor, f_pop2, [x0, top_y, x1, 0.94])]
-                if p2_lines and p2_lines != p1_lines:
-                    pages.append(p2_lines)
+        if ar == 0 or top_y <= 0.74 or len(p1_lines) >= 6:
+            prev_merged_len = len(p1_lines)
+            for _scr_i in range(5):
+                if not _drag_norm(
+                    hud_url,
+                    mid_x,
+                    0.93,
+                    mid_x,
+                    0.75,
+                    label=f"Scroll US Game Log Popup Down #{_scr_i + 1}",
+                    duration=0.32,
+                ):
+                    break
+                time.sleep(0.30)
+                f_pop2 = _capture_raw(hud_url)
+                if f_pop2 is None:
+                    break
+                p2_lines = [t for t, _, _ in ocr_roi(perceptor, f_pop2, [x0, top_y, x1, 0.985])]
+                if not p2_lines:
+                    break
+                pages.append(p2_lines)
+                merged_now = _merge_scrolled_gamelog_pages(pages)
+                if len(merged_now) <= prev_merged_len:
+                    break
+                prev_merged_len = len(merged_now)
 
         # Close popup cleanly: ALWAYS click the opened popup's header directly (even if scrolled dense white text
         # makes `find_open_gamelog_popup_spans(f_pop2)` miss it!), then verify all popups are closed!
