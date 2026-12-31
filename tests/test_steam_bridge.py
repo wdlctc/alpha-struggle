@@ -9506,6 +9506,66 @@ def test_match38_truncated_headline_scoring_and_cross_phase_modal_guard():
     assert "bot_hl_items = ocr_roi(perceptor, f_hl_bright" in us_src
 
 
+def test_salt_discard_confirm_mismatch_guard_and_ussr_trap_modal_die(monkeypatch):
+    """T9 AR3 SALT Negotiations + T5 AR1 Bear Trap regressions (2026-12-31 human match):
+    1) `_confirm_btn_matches_card` rejects clicking 'RecoverSpecial Relationship' when the model
+       wanted #74 (The Voice of America) after an inertial discard-tray scroll drift.
+    2) USSR `trap_result` modal with `modal_die=2` commits `roller_die=2` instead of falling back to 6.
+    """
+    import scripts.play_vs_steam_ai as pvs
+
+    assert pvs._confirm_btn_matches_card("RecoverSpecial Relationship", 74) is False
+    assert pvs._confirm_btn_matches_card("Recover The Voice of America", 74) is True
+    assert pvs._confirm_btn_matches_card("Copy Special Relationship", 105) is True
+    assert pvs._confirm_btn_matches_card("Confirm", 74) is True
+
+    committed_rolls: list[int] = []
+    state = {"waiting_for_die": None, "decision_player": "USSR"}
+
+    def _fake_req(url, body=None, method="POST"):
+        if url.endswith("/summary"):
+            return {
+                "phase": "ACTION_ROUND",
+                "turn": 5,
+                "ar": 1,
+                "decision_player": state["decision_player"],
+                "decision_type": "SELECT_CARD",
+                "resolving_card_id": 0,
+                "pending_op_card_id": 0,
+                "us_hand": [],
+                "active_effects": ["BEAR_TRAP_ACTIVE"],
+                "defcon": 2,
+                "vp": 9,
+                "waiting_for_die": state["waiting_for_die"],
+                "is_terminal": False,
+            }
+        if url.endswith("/ensure_card_in_hand"):
+            return {"ok": True}
+        if url.endswith("/legal_actions"):
+            return {"actions": [{"flat_action_id": 44, "target_card_id": 44, "action_name": "SelectCard #44"}]}
+        if url.endswith("/commit_action"):
+            state["waiting_for_die"] = {"roll_type": "TRAP_ESCAPE", "actor": "USSR"}
+            return {"record": {"action_name": "SelectCard #44", "vp": 9, "defcon": 2}}
+        if url.endswith("/commit_die_roll"):
+            committed_rolls.append(int(body["roller_die"]))
+            state["waiting_for_die"] = None
+            state["decision_player"] = "US"
+            return {"record": {"action_name": f"Roll TRAP_ESCAPE: {body['roller_die']}", "vp": 9, "defcon": 2}}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    ok = pvs._sync_ussr_from_gamelog_lines(
+        "http://fake",
+        ["Bear Trap", "USSR discards a card"],
+        _fake_req("/summary"),
+        modal_card_id=44,
+        modal_mode="trap",
+        modal_die=2,
+    )
+    assert ok is True
+    assert committed_rolls == [2]
+
+
 
 
 
