@@ -247,7 +247,7 @@ def _safe_match_card(
         return None
     if excluded_ids and m[0] in excluded_ids:
         return None
-    if m[0] in SCORING_CARD_IDS and "scoring" not in text.lower():
+    if m[0] in SCORING_CARD_IDS and not ("scoring" in flat or re.search(r"sco(?:r(?:i(?:n(?:g)?)?)?)?$", flat)):
         return None
     return m
 
@@ -839,6 +839,19 @@ def _extract_ussr_headline_card(lines: list[str], excluded_ids: set[int]) -> int
             m = _safe_match_card(cand, min_score=0.72, excluded_ids=excluded_ids)
             if m is not None:
                 return int(m[0])
+        # Playdek's narrow Headline Game Log popup often right-clips long card titles (e.g.
+        # 'USSRHeadlinesAfricaSco' -> 'Africa Scoring', 'USSRHeadlinesMiddleEastSc' -> 'Middle East Scoring').
+        # When `head_part` uniquely prefixes exactly one non-excluded card name, accept it deterministically.
+        head_flat = re.sub(r"[^a-z0-9]", "", head_part.lower())
+        if len(head_flat) >= 7:
+            prefix_hits = [
+                cid_p
+                for cid_p, meta_p in CARDS_BY_ID.items()
+                if cid_p not in excluded_ids
+                and re.sub(r"[^a-z0-9]", "", str(meta_p.get("name", "")).lower()).startswith(head_flat)
+            ]
+            if len(prefix_hits) == 1:
+                return int(prefix_hits[0])
 
     # Pass 2: fallback for combined Headline tab headers like "Captured Nazi Scientist* & CIA Created*"
     for idx, ln in enumerate(lines):
@@ -5500,6 +5513,29 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             )
                         _finish_current_ussr_card_substeps(engine_url)
                         shadow = _req(f"{engine_url}/summary")
+                        if shadow.get("phase") == "HEADLINE" and perceptor is not None:
+                            # Backup: read the untruncated bottom 'Turn N, Headline Phase' tab subtitle
+                            # (e.g. 'Africa Scoring & Defectors') directly if the popup body was right-clipped.
+                            bot_hl_items = ocr_roi(perceptor, f_hl_bright, [0.05, 0.935, 0.995, 0.999])
+                            hl_tx = None
+                            for tb_h, _sb_h, cxy_h in reversed(bot_hl_items):
+                                fl_h = _normalize_gamelog_digits(re.sub(r"[^a-z0-9]", "", tb_h.lower()))
+                                if "headline" in fl_h and f"turn{live_t}" in fl_h:
+                                    hl_tx = float(cxy_h[0])
+                                    break
+                            if hl_tx is not None:
+                                tab_hl_lines = [
+                                    tb_h
+                                    for tb_h, _sb_h, cxy_h in bot_hl_items
+                                    if abs(float(cxy_h[0]) - hl_tx) <= 0.14
+                                    and not ("turn" in tb_h.lower() and "headline" in tb_h.lower())
+                                ]
+                                if tab_hl_lines:
+                                    _sync_ussr_from_gamelog_lines(
+                                        engine_url, tab_hl_lines, shadow, live_defcon=live_defcon_modal
+                                    )
+                                    _finish_current_ussr_card_substeps(engine_url)
+                                    shadow = _req(f"{engine_url}/summary")
                     sync_modal_lines = list(modal_lines)
                     sync_modal_cid = modal_card_id
                     if (
@@ -5524,17 +5560,27 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             )
                             sync_modal_lines.extend(["Event: UN Intervention", f"USSR plays {paired_name}"])
                             sync_modal_cid = 32
-                    _sync_ussr_from_gamelog_lines(
-                        engine_url,
-                        sync_modal_lines,
-                        shadow,
-                        modal_card_id=sync_modal_cid,
-                        modal_mode=modal_mode,
-                        modal_country_id=modal_country_id,
-                        modal_die=modal_die,
-                        modal_opp_die=modal_opp_die,
-                        live_defcon=live_defcon_modal,
-                    )
+                    if (
+                        shadow.get("phase") == "HEADLINE"
+                        and modal_kind in ("coup_result", "realign_result", "space_result", "scoring_result", "war_result", "trap_result")
+                        and (hud.get("ar") or 0) >= 1
+                    ):
+                        print(
+                            f"[vs_ai] Refusing to feed AR{hud.get('ar')} modal '{modal_kind}' card=#{sync_modal_cid} into shadow HEADLINE phase",
+                            flush=True,
+                        )
+                    else:
+                        _sync_ussr_from_gamelog_lines(
+                            engine_url,
+                            sync_modal_lines,
+                            shadow,
+                            modal_card_id=sync_modal_cid,
+                            modal_mode=modal_mode,
+                            modal_country_id=modal_country_id,
+                            modal_die=modal_die,
+                            modal_opp_die=modal_opp_die,
+                            live_defcon=live_defcon_modal,
+                        )
                 if not modal_already_dismissed:
                     mx, my = find_modal_confirm_xy(frame)
                     _ussr_need_uncover = (
