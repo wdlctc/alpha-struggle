@@ -203,6 +203,13 @@ python scripts/steam_passplay.py \
 
 See [README_STEAM_STATUS.md](README_STEAM_STATUS.md) for the Windows 11 + WSL2 dual-environment setup guide.
 
+### 3. Live Steam Self-Play Highlights (`AlphaStruggle v7 Champion SWA`)
+Watch two autonomous `AlphaStruggle v7 Champion SWA` (`1,860.7 Elo`, zero search) agents play a full 9-turn online match on the live Steam *Twilight Struggle* client (`sovietunion_robot` USSR vs `american bot` US — coming back from `28.4%` win prob & `US +8 VP`, flipping Italy `10/8 → 0/18` on a natural-6 Brush War, surviving US's Late War `Star Wars → Voice of America` combo, and closing with Turn 9 `#100 Wargames`):
+
+- **74s Highlight Reel (720p MP4, 7.4 MB):** [`assets/match33_v7_highlights.mp4`](assets/match33_v7_highlights.mp4)
+- **Full 9-Turn Match (2× Speed, YouTube):** [Twilight Struggle AI vs AI on Steam: 9-Turn Wargames Comeback! AlphaStruggle v7 (USSR POV, 2x)](https://youtu.be/ntYG5RA3dew)
+- **Previous Full Matches (US POV, YouTube):** [8-Turn Comeback](https://youtu.be/AsMw444ci7c) • [First Full Match](https://youtu.be/Hhw8AxM9NTo)
+
 ---
 
 ## Repository Structure
