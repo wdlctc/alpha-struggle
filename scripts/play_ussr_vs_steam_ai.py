@@ -2581,21 +2581,23 @@ def run_ussr_vs_steam_ai(
 
         # Match 35 T6 Headline (#49 Missile Envy -> US revealed #73 Shuttle Diplomacy) regression:
         # When Steam is STILL in HEADLINE with an active USSR floating-card prompt ('Select Use For Event/Ops Card',
-        # 'Place N More Influence', etc., NO 'waitingforopponent'), while shadow drifted past Headline (e.g. shadow
-        # hallucinated a different stolen card like #56 Muslim Revolution and moved to ACTION_ROUND SELECT_CARD or US),
-        # NEVER play an AR1 hand card or spin on 'Waiting on US AI'!
-        # Read the real floating card via `read_floating_event_card`, click Undo if mid-placement so all Ops reset,
-        # align shadow to `fc_id` in ACTION_ROUND, and let AlphaStruggle play all exact Ops of the real stolen card!
+        # 'Place N More Influence', etc., NO 'waitingforopponent'), while shadow ALREADY drifted past Headline into
+        # ACTION_ROUND (e.g. shadow hallucinated a different stolen card like #56 Muslim Revolution), NEVER play an
+        # AR1 hand card or spin on 'Waiting on US AI'!
+        # Match 38 T8 Headline (#89 KAL-007 -> USSR 2nd Headline #30 Decolonization) guard: ONLY fire when
+        # `shadow["phase"] == "ACTION_ROUND"`! When `shadow["phase"] == "HEADLINE"` and `decision_player == "US"`,
+        # let the normal 2nd-Headline US-drain handler below finish US's 1st Headline so shadow transitions
+        # naturally into USSR's real 2nd Headline (`POINT_NODE`) without clobbering phase/hand into ACTION_ROUND!
         if (
             "headline" in top_flat
             and "waitingforopponent" not in top_flat
             and "selectacardtoheadline" not in top_flat
             and any(k in top_flat for k in ("selectuse", "useforevent", "foroperations", "place", "coup", "realign"))
+            and shadow.get("phase") == "ACTION_ROUND"
             and (
                 shadow.get("decision_player") == "US"
                 or (
-                    shadow.get("phase") == "ACTION_ROUND"
-                    and shadow.get("decision_type") == "SELECT_CARD"
+                    shadow.get("decision_type") == "SELECT_CARD"
                     and int(shadow.get("resolving_card_id") or 0) == 0
                 )
             )
@@ -2687,7 +2689,7 @@ def run_ussr_vs_steam_ai(
                 shadow.get("phase") == "HEADLINE"
                 and shadow.get("decision_player") == "US"
                 and shadow.get("decision_type") != "SELECT_CARD"
-                and int(shadow.get("resolving_card_id") or 0) != 0
+                and (int(shadow.get("resolving_card_id") or 0) != 0 or int(shadow.get("pending_op_card_id") or 0) != 0)
                 and "waitingforopponent" not in top_flat
             ):
                 _hl2_hdr = re.sub(

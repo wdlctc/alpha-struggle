@@ -9436,6 +9436,20 @@ def test_match38_windows_window_finder_checks_twilightstruggle_exe():
     assert "found_exact_exe" in wio_src
 
 
+def test_match38_ussr_second_headline_not_hijacked_by_action_round_floating_desync():
+    """Match 38 T8 Headline (#89 KAL-007 vs USSR 2nd Headline #30 Decolonization) regression:
+    1. Match 35's Headline floating-card ACTION_ROUND fallback MUST require `shadow.get('phase') == 'ACTION_ROUND'`
+       so it never clobbers `HEADLINE / US / SELECT_OP_MODE` into `ACTION_ROUND / SELECT_PLAY_MODE` when
+       USSR's 2nd Headline (`#30 Decolonization` -> 'Place 4 Influence') is simply waiting for US's 1st
+       Headline (`#89 KAL-007`) to be drained.
+    2. The 2nd-Headline US-drain handler must accept either `resolving_card_id != 0` or `pending_op_card_id != 0`."""
+    from pathlib import Path
+
+    ussr_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert 'and shadow.get("phase") == "ACTION_ROUND"\n            and (\n                shadow.get("decision_player") == "US"' in ussr_src
+    assert 'int(shadow.get("resolving_card_id") or 0) != 0 or int(shadow.get("pending_op_card_id") or 0) != 0' in ussr_src
+
+
 def test_match34_35_quagmire_banner_icon_check_runs_after_continue_dismissal():
     """Match 34 T5 AR1 & Match 35 T6 AR4 regression:
     When Playdek already moved to the blue `TURN N ROUND M` Continue banner (occluding the top-left
