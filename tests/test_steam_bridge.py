@@ -9415,6 +9415,48 @@ def test_match37_missed_influence_pans_bottom_edge_country_before_glow_check():
     assert "Refusing blind missed-influence country pick" in ussr_src
 
 
+def test_match38_truncated_headline_scoring_and_cross_phase_modal_guard():
+    """Match 38 T5 Headline regression:
+    1) Right-clipped Scoring titles in Playdek's narrow Headline Game Log popup (e.g.
+       'USSRHeadlinesAfricaSco' -> #79 Africa Scoring, 'USSRHeadlinesMiddleEastSc' -> #3)
+       must match deterministically while bare map region names ('Africa', 'Europe') remain blocked.
+    2) An AR >= 1 modal (e.g. T5 AR1 #105 Special Relationship coup_result) must NEVER be fed into
+       shadow's HEADLINE phase if Headline sync failed to advance shadow out of HEADLINE.
+    """
+    from pathlib import Path
+    import scripts.play_vs_steam_ai as pvs
+
+    # Bare map labels must still be rejected as Scoring cards
+    assert pvs._safe_match_card("Africa", min_score=0.72) is None
+    assert pvs._safe_match_card("Europe", min_score=0.72) is None
+    assert pvs._safe_match_card("Middle East", min_score=0.72) is None
+
+    # Right-clipped Scoring titles in Headline Game Log must match
+    m_af = pvs._safe_match_card("AfricaSco", min_score=0.72)
+    assert m_af is not None and int(m_af[0]) == 79
+    m_eu = pvs._safe_match_card("EuropeScor", min_score=0.72)
+    assert m_eu is not None and int(m_eu[0]) == 2
+
+    assert (
+        pvs._extract_ussr_headline_card(
+            ["Continue", "DEFCONimprovest03", "USSRHeadlinesAfricaSco", "USHeadlinesDefectors", "Event:Defectors"],
+            excluded_ids={103},
+        )
+        == 79
+    )
+    assert (
+        pvs._extract_ussr_headline_card(
+            ["USSRHeadlinesMiddleEastSc", "USHeadlinesDefectors"],
+            excluded_ids={103},
+        )
+        == 3
+    )
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "Refusing to feed AR{hud.get('ar')} modal" in us_src
+    assert "bot_hl_items = ocr_roi(perceptor, f_hl_bright" in us_src
+
+
 
 
 
