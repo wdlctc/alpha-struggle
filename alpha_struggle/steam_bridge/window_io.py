@@ -245,7 +245,28 @@ def find_twilight_window(title_keywords: tuple[str, ...] = ("twilight struggle",
             import ctypes.wintypes as wt
 
             user32 = ctypes.windll.user32
-            found: list[WindowRect] = []
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            found_exact_exe: list[WindowRect] = []
+            found_fallback: list[WindowRect] = []
+
+            def _get_window_exe(hwnd: int) -> tuple[int, str]:
+                pid = wt.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                pid_int = int(pid.value)
+                if pid_int <= 0:
+                    return 0, ""
+                hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
+                if not hproc:
+                    return pid_int, ""
+                try:
+                    pbuf = ctypes.create_unicode_buffer(1024)
+                    plen = wt.DWORD(len(pbuf))
+                    if kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(plen)):
+                        return pid_int, Path(pbuf.value).name
+                    return pid_int, ""
+                finally:
+                    kernel32.CloseHandle(hproc)
 
             @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
             def enum_cb(hwnd: int, _lparam: int) -> bool:
@@ -258,6 +279,13 @@ def find_twilight_window(title_keywords: tuple[str, ...] = ("twilight struggle",
                 user32.GetWindowTextW(hwnd, buf, length + 1)
                 title = buf.value
                 if any(k in title.lower() for k in title_keywords):
+                    pid_int, exe_name = _get_window_exe(hwnd)
+                    exe_low = exe_name.lower()
+                    # Reject non-game windows (e.g. maximized browser/Antigravity/IDE tabs titled
+                    # "Twilight Struggle ...") that previously beat the 1600x900 TwilightStruggle.exe
+                    # window via `max(area)`!
+                    if exe_low and exe_low != "twilightstruggle.exe":
+                        return True
                     crect = wt.RECT()
                     if user32.GetClientRect(hwnd, ctypes.byref(crect)):
                         pt = wt.POINT(0, 0)
@@ -265,22 +293,26 @@ def find_twilight_window(title_keywords: tuple[str, ...] = ("twilight struggle",
                         w_px = int(crect.right - crect.left)
                         h_px = int(crect.bottom - crect.top)
                         if w_px >= 300 and h_px >= 200:
-                            found.append(
-                                WindowRect(
-                                    x=int(pt.x),
-                                    y=int(pt.y),
-                                    width=w_px,
-                                    height=h_px,
-                                    title=title,
-                                    owner="TwilightStruggle.exe",
-                                    hwnd=int(hwnd),
-                                )
+                            wr = WindowRect(
+                                x=int(pt.x),
+                                y=int(pt.y),
+                                width=w_px,
+                                height=h_px,
+                                title=title,
+                                owner=exe_name or "TwilightStruggle.exe",
+                                hwnd=int(hwnd),
+                                pid=pid_int,
                             )
+                            if exe_low == "twilightstruggle.exe":
+                                found_exact_exe.append(wr)
+                            elif title.strip().lower() in ("twilightstruggle", "twilight struggle"):
+                                found_fallback.append(wr)
                 return True
 
             user32.EnumWindows(enum_cb, 0)
-            if found:
-                return max(found, key=lambda r: r.width * r.height)
+            candidates = found_exact_exe or found_fallback
+            if candidates:
+                return max(candidates, key=lambda r: r.width * r.height)
         except Exception:
             return None
 

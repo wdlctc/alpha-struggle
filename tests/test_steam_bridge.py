@@ -9423,6 +9423,19 @@ def test_match37_missed_influence_pans_bottom_edge_country_before_glow_check():
     assert "Refusing blind missed-influence country pick" in ussr_src
 
 
+def test_match38_windows_window_finder_checks_twilightstruggle_exe():
+    """Match 38 T3 AR1 regression: on Windows, `find_twilight_window` must verify the window's
+    owning process executable via `QueryFullProcessImageNameW` (`twilightstruggle.exe`) so a
+    maximized browser/IDE/Antigravity window titled 'Twilight Struggle ...' never hijacks capture
+    from the real 1600x900 `TwilightStruggle.exe` client."""
+    from pathlib import Path
+
+    wio_src = (Path(__file__).resolve().parents[1] / "alpha_struggle" / "steam_bridge" / "window_io.py").read_text(encoding="utf-8")
+    assert "QueryFullProcessImageNameW" in wio_src
+    assert 'if exe_low and exe_low != "twilightstruggle.exe":' in wio_src
+    assert "found_exact_exe" in wio_src
+
+
 def test_match34_35_quagmire_banner_icon_check_runs_after_continue_dismissal():
     """Match 34 T5 AR1 & Match 35 T6 AR4 regression:
     When Playdek already moved to the blue `TURN N ROUND M` Continue banner (occluding the top-left
