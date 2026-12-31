@@ -54,6 +54,7 @@ from alpha_struggle.steam_bridge.playdek_ui import (
     is_player_hand_tab_active,
     match_event_choice_button,
     ocr_roi,
+    read_floating_event_card,
     read_top_hud,
 )
 from alpha_struggle.steam_bridge.shadow_sync import CARDS_BY_ID, COUNTRIES_BY_ID
@@ -2578,6 +2579,67 @@ def run_ussr_vs_steam_ai(
                     waits = 0
                     continue
 
+        # Match 35 T6 Headline (#49 Missile Envy -> US revealed #73 Shuttle Diplomacy) regression:
+        # When Steam is STILL in HEADLINE with an active USSR floating-card prompt ('Select Use For Event/Ops Card',
+        # 'Place N More Influence', etc., NO 'waitingforopponent'), while shadow ALREADY drifted past Headline into
+        # ACTION_ROUND (e.g. shadow hallucinated a different stolen card like #56 Muslim Revolution), NEVER play an
+        # AR1 hand card or spin on 'Waiting on US AI'!
+        # Match 38 T8 Headline (#89 KAL-007 -> USSR 2nd Headline #30 Decolonization) guard: ONLY fire when
+        # `shadow["phase"] == "ACTION_ROUND"`! When `shadow["phase"] == "HEADLINE"` and `decision_player == "US"`,
+        # let the normal 2nd-Headline US-drain handler below finish US's 1st Headline so shadow transitions
+        # naturally into USSR's real 2nd Headline (`POINT_NODE`) without clobbering phase/hand into ACTION_ROUND!
+        if (
+            "headline" in top_flat
+            and "waitingforopponent" not in top_flat
+            and "selectacardtoheadline" not in top_flat
+            and any(k in top_flat for k in ("selectuse", "useforevent", "foroperations", "place", "coup", "realign"))
+            and shadow.get("phase") == "ACTION_ROUND"
+            and (
+                shadow.get("decision_player") == "US"
+                or (
+                    shadow.get("decision_type") == "SELECT_CARD"
+                    and int(shadow.get("resolving_card_id") or 0) == 0
+                )
+            )
+        ):
+            fc_hl = read_floating_event_card(perceptor, frame)
+            if fc_hl is not None:
+                fc_id, fc_name = int(fc_hl[0]), str(fc_hl[1])
+                print(
+                    f"[vs_ai_ussr] Headline floating-card desync detected (top={top_txt[:45]!r}, floating=#{fc_id} {fc_name}, "
+                    f"shadow={shadow.get('phase')}/{shadow.get('decision_player')}/{shadow.get('decision_type')}) -> aligning shadow to #{fc_id}!",
+                    flush=True,
+                )
+                if re.search(r"place\s*\d+\s*more\s*influence|select\s*coup|attempt\s*realign", top_txt):
+                    print("[vs_ai_ussr] Clicking Undo (0.029, 0.419) to restore full floating-card Ops before shadow alignment", flush=True)
+                    _req(f"{hud_url}/api/click_norm", {"nx": 0.029, "ny": 0.419, "label": "Undo Headline Floating Ops"})
+                    time.sleep(0.85)
+                    f_undo = _capture_raw(hud_url)
+                    if f_undo is not None:
+                        frame = f_undo
+                hud_hl = read_top_hud(perceptor, frame)
+                _req(
+                    f"{engine_url}/import_board_state",
+                    {
+                        "turn": int(hud_hl["turn"]) if hud_hl.get("turn") else int(shadow["turn"]),
+                        "ar": 1,
+                        "phase": "ACTION_ROUND",
+                        "decision_player": "USSR",
+                        "vp": int(hud_hl["vp"]) if hud_hl.get("vp") is not None else int(shadow["vp"]),
+                        "defcon": int(hud_hl["defcon"]) if hud_hl.get("defcon") is not None else int(shadow["defcon"]),
+                        "preserve_existing": True,
+                        "ussr_hand": [fc_id],
+                    },
+                )
+                _commit_legal(
+                    engine_url,
+                    lambda a, tc=fc_id: a.get("ui_intent") == "select_card" and a.get("target_card_id") == tc,
+                    f"USSR Headline Floating Card #{fc_id}",
+                )
+                waits = 0
+                time.sleep(0.4)
+                continue
+
         if shadow.get("decision_player") == "US" or (die_wait and die_wait.get("actor") == "US"):
             # Fast-path: when USSR played an opponent-event card as 'Resolve Event First' (e.g. Independent Reds,
             # Marshall Plan, East European Unrest, Voice of America), shadow briefly gives `decision_player == "US"`
@@ -2617,6 +2679,51 @@ def run_ussr_vs_steam_ai(
                 )
                 waits = 0
                 continue
+
+            # Match 36 T6 Headline regression (#74 VOA vs #46 How I Learned to Stop Worrying):
+            # When US finishes a multi-step first Headline (e.g. #74 VOA `POINT_NODE`, #23 Marshall Plan) and
+            # Playdek advances straight to USSR's second Headline prompt (e.g. `SET DEFCON` modal or USSR
+            # Headline map prompt with NO 'waitingforopponent'), drain US's finished Headline substeps so
+            # shadow transitions cleanly to USSR's own Headline decision!
+            if (
+                shadow.get("phase") == "HEADLINE"
+                and shadow.get("decision_player") == "US"
+                and shadow.get("decision_type") != "SELECT_CARD"
+                and (int(shadow.get("resolving_card_id") or 0) != 0 or int(shadow.get("pending_op_card_id") or 0) != 0)
+                and "waitingforopponent" not in top_flat
+            ):
+                _hl2_hdr = re.sub(
+                    r"[^a-z]",
+                    "",
+                    " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, frame, [0.18, 0.16, 0.84, 0.34])),
+                )
+                _is_ussr_hl2_modal = any(
+                    k in _hl2_hdr for k in ("setdefcon", "setthedefcon", "defconstatus", "howilearned")
+                )
+                _is_ussr_hl2_map = any(
+                    k in top_flat for k in ("place", "remove", "selectcountry", "selectacountry", "selectcoup", "attemptrealign")
+                )
+                if _is_ussr_hl2_modal or _is_ussr_hl2_map:
+                    print(
+                        f"[vs_ai_ussr] US finished Headline rcid=#{shadow.get('resolving_card_id')} -> USSR 2nd Headline prompt active "
+                        f"(top={top_txt[:40]!r}, hdr={_hl2_hdr[:30]!r}) -> finishing US shadow!",
+                        flush=True,
+                    )
+                    _finish_current_us_card_substeps(engine_url)
+                    sh_hl2 = _req(f"{engine_url}/summary")
+                    if not _is_ussr_hl2_modal:
+                        _align_live_board_in_place(
+                            hud_url,
+                            engine_url,
+                            perceptor,
+                            countries,
+                            sh_hl2,
+                            effect_icon_cache,
+                            last_effect_sigs,
+                            f"AfterUSHeadline-T{sh_hl2['turn']}",
+                        )
+                    waits = 0
+                    continue
 
             # Probe interactive USSR choice dialogs triggered by US AI (e.g. Olympic Games, Warsaw Pact, Summit,
             # Chernobyl, Wargames, or ANY 'Resolving Card / Options / Choose Effect' USSR event triggered by US!)
