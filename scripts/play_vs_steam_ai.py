@@ -1109,7 +1109,8 @@ def _sync_ussr_from_gamelog_lines(
     # (e.g. "Ask Not What Your Country Can Do For You..." #77) is NEVER replayed as Mode=event!
     low_ns = re.sub(r"[^a-z0-9:\-\+\(\)\*]", "", low)
     is_trap_discard = (
-        any(k in low_ns for k in ("traproll", "trapescaped", "trapfailed"))
+        modal_mode == "trap"
+        or any(k in low_ns for k in ("traproll", "trapescaped", "trapfailed"))
         or ("ussrdiscards" in low_ns and "event:" not in low_ns and any(k in low_ns for k in ("beartrap", "quagmire", "trap")))
     )
 
@@ -1119,11 +1120,24 @@ def _sync_ussr_from_gamelog_lines(
         eff_u = {str(e).upper() for e in (summary.get("active_effects") or [])}
         in_shadow_trap = ("BEAR_TRAP_ACTIVE" in eff_u) or (int(summary.get("resolving_card_id", 0)) == 44)
         if not in_shadow_trap:
-            print(
-                f"[vs_ai] Observed USSR Bear Trap discard in Game Log while Bear Trap not active in shadow -> skipping Event replay (lines={lines})",
-                flush=True,
-            )
-            return False
+            if (
+                modal_mode == "trap"
+                and summary.get("decision_player") == "USSR"
+                and summary.get("decision_type") == "SELECT_CARD"
+                and int(summary.get("resolving_card_id", 0)) == 0
+            ):
+                _req(f"{engine_url}/sync_active_effects", {"active_card_ids": [44], "clear_missing": False})
+                summary = _req(f"{engine_url}/summary")
+                print(
+                    f"[vs_ai] Restored BEAR_TRAP_ACTIVE before USSR trap-discard modal (card=#{modal_card_id}) to prevent phantom Event!",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[vs_ai] Observed USSR Bear Trap discard in Game Log while Bear Trap not active in shadow -> skipping Event replay (lines={lines})",
+                    flush=True,
+                )
+                return False
 
     if summary["decision_player"] == "USSR" and summary["decision_type"] == "SELECT_CARD":
         cur_rcid = int(summary.get("resolving_card_id", 0))
@@ -3749,18 +3763,34 @@ def _parse_trap_escape_outcome(trap_lines: list[str], pip_die: int | None) -> in
         ln_flat = re.sub(r"[^a-z0-9]", "", ln_low)
         if any(
             noise in ln_flat
-            for noise in ("defcon", "willremain", "roll14", "14toescape", "56", "discarda", "operationsvalue")
+            for noise in (
+                "defcon",
+                "willremain",
+                "roll14",
+                "14toescape",
+                "56",
+                "discarda",
+                "discardan",
+                "operationsvalue",
+                "untilsuccessful",
+                "cancels",
+                "cancelthis",
+                "scoringcards",
+                "noappropriate",
+                "untilthe",
+            )
         ):
             continue
         outcome_lines.append(ln)
     trap_flat = re.sub(r"[^a-z]", "", " ".join(outcome_lines).lower())
     has_escaped = any(
         k in trap_flat
-        for k in ("escaped", "escape", "cancel", "broken", "success", "ended", "nolongerinplay", "cleared", "removed", "lifted")
+        for k in ("trapescaped", "escaped", "escape", "cancel", "broken", "success", "ended", "nolongerinplay", "cleared", "removed", "lifted")
     )
     has_trapped = any(
         k in trap_flat
         for k in (
+            "trapfailed",
             "stilltrapped",
             "failed",
             "failure",
@@ -5292,6 +5322,12 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             cv2.imwrite(str(ROOT / "cache" / "last_realign_modal.png"), frame)
                         except Exception:
                             pass
+                    elif modal_kind == "trap_result":
+                        modal_mode = "trap"
+                        modal_die = count_playdek_die_pips(frame, roi=(0.62, 0.28, 0.78, 0.50))
+                        if modal_die is None:
+                            modal_die = count_playdek_die_pips(frame)
+                        modal_die = _parse_trap_escape_outcome(modal_lines, modal_die)
                     else:
                         modal_mode = "event"
                         modal_die = count_playdek_die_pips(frame)

@@ -9283,6 +9283,147 @@ def test_match35_zero_3op_blockade_do_not_discard_when_shadow_at_ar_select_card(
     assert 'shadow["decision_type"] != "SELECT_CARD"\n                        or int(shadow.get("resolving_card_id") or 0) == 0' in us_src
 
 
+def test_match37_quagmire_modal_beats_war_card_and_parses_failed_die():
+    """Match 37 T6 AR1 regression:
+    1. Discarding a War card (e.g. Brush War / Korean War) while trapped in Quagmire/Bear Trap
+       must classify as `trap_result` (NEVER `war_result`, where 'Failed' -> die=1 inverted TRAP_ESCAPE!).
+    2. `_parse_trap_escape_outcome` must ignore Quagmire/Bear Trap card rules text ('until successful',
+       'to cancel this event') and return 5 (still trapped) on Failed / Remains in play.
+    3. Couping / Spacing / Realigning WITH Quagmire/Bear Trap must still classify as coup/space/realign."""
+    from alpha_struggle.steam_bridge.playdek_ui import classify_playdek_modal
+    from scripts.play_vs_steam_ai import _parse_trap_escape_outcome
+
+    failed_quagmire_war = [
+        "BRUSH WAR",
+        "QUAGMIRE",
+        "On next action round, US player must discard an Operations card",
+        "and roll 1-4 to cancel this event. Repeat until successful",
+        "Failed",
+        "Quagmire remains in play",
+    ]
+    assert classify_playdek_modal(failed_quagmire_war) == "trap_result"
+    assert _parse_trap_escape_outcome(failed_quagmire_war, pip_die=None) == 5
+
+    escaped_quagmire = [
+        "DE-STALINIZATION",
+        "US discards De-Stalinization*",
+        "Trap Roll: 3 <= 4 -- Trap Escaped",
+        "Quagmire* is no longer in play.",
+    ]
+    assert classify_playdek_modal(escaped_quagmire) == "trap_result"
+    assert _parse_trap_escape_outcome(escaped_quagmire, pip_die=None) == 2
+
+    # Couping / Realigning / Spacing WITH Quagmire as Ops must NOT be stolen by trap_result
+    assert classify_playdek_modal(["QUAGMIRE", "MILITARY COUP", "Result Summary", "Success"]) == "coup_result"
+    assert classify_playdek_modal(["BEAR TRAP", "SPACE RACE", "Failure"]) == "space_result"
+    assert classify_playdek_modal(["QUAGMIRE", "REALIGNMENT", "Result Summary", "No Change"]) == "realign_result"
+
+
+def test_match37_us_quagmire_trap_discard_never_triggers_phantom_destalinization(monkeypatch):
+    """Match 37 T6 AR2 regression:
+    When Playdek shows a US `trap_result` modal for #33 De-Stalinization while shadow lost
+    `QUAGMIRE_ACTIVE`, `_sync_us_from_gamelog_lines` must restore `QUAGMIRE_ACTIVE` ([42]) BEFORE
+    committing `SelectCard #33`, execute the true `TRAP_ESCAPE` die roll, and NEVER trigger
+    `play_mode_event` (which previously caused a phantom De-Stalinization into off-screen Argentina #82!)."""
+    from pathlib import Path
+    import scripts.play_ussr_vs_steam_ai as pussr
+    import scripts.play_vs_steam_ai as pvs
+
+    state = {
+        "turn": 6,
+        "ar": 2,
+        "phase": "ACTION_ROUND",
+        "decision_player": "US",
+        "decision_type": "SELECT_CARD",
+        "resolving_card_id": 0,
+        "pending_op_card_id": 0,
+        "vp": -11,
+        "defcon": 2,
+        "waiting_for_die": None,
+        "ussr_hand": [],
+        "us_hand": [{"id": 33, "name": "De-Stalinization"}],
+        "active_effects": [],
+    }
+    calls = []
+
+    def fake_req(url, payload=None):
+        if url.endswith("/summary"):
+            return dict(state)
+        if url.endswith("/sync_active_effects"):
+            calls.append(("sync_active_effects", payload))
+            if 42 in (payload.get("active_card_ids") or []):
+                state["active_effects"] = ["QUAGMIRE_ACTIVE"]
+            return {"added": ["QUAGMIRE_ACTIVE"], "cleared": []}
+        if url.endswith("/ensure_card_in_hand"):
+            return {"ok": True}
+        if url.endswith("/legal_actions"):
+            if state["decision_type"] == "SELECT_CARD":
+                return {"actions": [
+                    {"flat_action_id": 33, "ui_intent": "select_card", "target_card_id": 33, "action_name": "SelectCard #33 (De-Stalinization)"},
+                ]}
+            if state["decision_type"] == "SELECT_PLAY_MODE":
+                return {"actions": [
+                    {"flat_action_id": 500, "ui_intent": "play_mode", "semantic_button": "play_mode_event", "action_name": "Resolution: EVENT"},
+                ]}
+            return {"actions": []}
+        if url.endswith("/commit_action"):
+            aid = int(payload["flat_action_id"])
+            calls.append(("commit_action", aid))
+            if aid == 33:
+                if "QUAGMIRE_ACTIVE" in state["active_effects"]:
+                    state["decision_type"] = "WAIT_DIE"
+                    state["waiting_for_die"] = {"roll_type": "TRAP_ESCAPE", "actor": "US", "needs_two_dice": False}
+                else:
+                    state["decision_type"] = "SELECT_PLAY_MODE"
+            return {"record": {"action_name": f"aid={aid}", "vp": -11, "defcon": 2}}
+        if url.endswith("/commit_die_roll"):
+            calls.append(("commit_die_roll", int(payload["roller_die"])))
+            state["waiting_for_die"] = None
+            state["active_effects"] = []
+            state["decision_player"] = "USSR"
+            return {"record": {"action_name": f"Roll TRAP_ESCAPE: {payload['roller_die']}", "vp": -11, "defcon": 2}}
+        return {"ok": True}
+
+    monkeypatch.setattr(pussr, "_req", fake_req)
+    monkeypatch.setattr(pvs, "_req", fake_req)
+    ok = pussr._sync_us_from_gamelog_lines(
+        "http://mock",
+        ["De-Stalinization*", "Quagmire", "Escaped"],
+        dict(state),
+        modal_card_id=33,
+        modal_mode="trap",
+        modal_die=2,
+    )
+    assert ok is True
+    assert calls == [
+        ("sync_active_effects", {"active_card_ids": [42], "clear_missing": False}),
+        ("commit_action", 33),
+        ("commit_die_roll", 2),
+    ]
+
+    # Also verify mode_map in USSR driver & trap_result handling in US driver never map trap_result -> "event"
+    root = Path(__file__).resolve().parents[1]
+    ussr_src = (root / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    us_src = (root / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert '"trap_result": "trap"' in ussr_src
+    assert '"trap_result": "event"' not in ussr_src
+    assert 'elif modal_kind == "trap_result":' in us_src
+    assert "Restored BEAR_TRAP_ACTIVE before USSR trap-discard modal" in us_src
+
+
+def test_match37_missed_influence_pans_bottom_edge_country_before_glow_check():
+    """Verify USSR missed-influence recovery pans South before running `_detect_live_pulsing_countries`
+    when `retry_cid` sits behind the bottom hand tray (e.g. Argentina #82, Uruguay #83, South Africa #63),
+    and still refuses blind clicks when the model's target is genuinely unlit on Steam."""
+    from pathlib import Path
+
+    ussr_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "if (float(ry_chk) + c_dy) > 0.75:" in ussr_src
+    assert "c_dy, p_d_check = _pan_map_for_country(hud_url, float(ry_chk), c_dy)" in ussr_src
+    assert "Refusing blind missed-influence country pick" in ussr_src
+
+
+
 
 
 

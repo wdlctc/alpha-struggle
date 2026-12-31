@@ -1028,6 +1028,17 @@ def classify_playdek_modal(modal_lines: list[str]) -> str | None:
             return "coup_result"
         if "resultpreview" not in flat:
             return "coup_result"
+    if "realignment" in flat and any(k in flat for k in ("resultsummary", "success", "failed", "failure", "nochange")):
+        return "realign_result"
+    # Match 37 T6 AR1 regression: check Quagmire / Bear Trap escape modals BEFORE war/olympic/summit!
+    # When a trapped player discards a War card (e.g. Brush War, Korean War, Indo-Pakistani War) or
+    # Olympic/Summit to roll for escape, Playdek renders BOTH the discarded card and Quagmire/Bear Trap
+    # + Failed/Escaped/Remains. Checking war_result first misclassified a failed Quagmire roll as
+    # `war_result` (Failed -> die=1), which inverted TRAP_ESCAPE (1=escaped instead of 5=failed)!
+    if any(k in flat for k in ("quagmire", "beartrap")) and any(
+        k in flat for k in ("escaped", "remains", "result", "failed", "failure", "success", "traproll")
+    ):
+        return "trap_result"
     if any(
         k in flat
         for k in (
@@ -1049,16 +1060,12 @@ def classify_playdek_modal(modal_lines: list[str]) -> str | None:
     ):
         if any(k in flat for k in ("resultsummary", "failed", "failure", "success", "targetsummary", "victory", "defeat")):
             return "war_result"
-    if "realignment" in flat and any(k in flat for k in ("resultsummary", "success", "failed", "failure", "nochange")):
-        return "realign_result"
     if "olympicgames" in flat and any(k in flat for k in ("result", "wins", "victory", "boycott", "reroll")):
         # Do NOT misclassify the active "Participate in Olympic Games?" choice dialog as a result summary!
         if not ("participate" in flat and "boycott" in flat and ("options" in flat or "participatein" in flat)):
             return "olympic_result"
     if "summit" in flat and any(k in flat for k in ("result", "wins", "victory", "tie")):
         return "summit_result"
-    if any(k in flat for k in ("quagmire", "beartrap")) and any(k in flat for k in ("escaped", "remains", "result", "failed", "failure", "success")):
-        return "trap_result"
     if any(k in flat for k in ("opponentshand", "ussrhand", "ushand", "revealedhand", "soviethand", "americanhand")):
         return "view_hand"
     if any(k in flat for k in ("militaryoperations", "requiredmilitary", "endofturn", "turnsummary", "turnactiontrack")):
