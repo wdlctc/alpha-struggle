@@ -810,6 +810,36 @@ def _extract_paired_card_from_gamelog(lines: list[str], excluded_ids: set[int]) 
     return None
 
 
+def _confirm_btn_matches_card(btn_text: str, expected_cid: int) -> bool:
+    """Verify Playdek's right-hand discard/event confirm button (e.g. 'RecoverSpecial Relationship',
+    'Copy The Voice of America') actually matches `expected_cid` before clicking Confirm!
+
+    Prevents inertia-scroll clicks in SALT Negotiations / Star Wars from confirming the wrong
+    adjacent card and silently desyncing US's hand vs shadow engine.
+    """
+    raw = str(btn_text or "").strip()
+    if not raw:
+        return True
+    stripped = re.sub(
+        r"^\s*(?:recover|copy|play|discard|select|choose|return|reveal|trigger|use|headline)\s*",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).strip()
+    flat = re.sub(r"[^a-z0-9]", "", stripped.lower())
+    # Generic buttons without a card title (e.g. "Confirm", "Continue", "OK") are allowed
+    if len(flat) < 4 or flat in ("confirm", "continue", "done", "accept", "yes", "ok"):
+        return True
+    exp_name = str(CARDS_BY_ID.get(int(expected_cid), {}).get("name", ""))
+    exp_flat = re.sub(r"[^a-z0-9]", "", exp_name.lower())
+    if exp_flat and (flat in exp_flat or exp_flat in flat):
+        return True
+    m = _safe_match_card(stripped, min_score=0.68)
+    if m is not None:
+        return int(m[0]) == int(expected_cid)
+    return True
+
+
 def _extract_ussr_headline_card(lines: list[str], excluded_ids: set[int]) -> int | None:
     """Extract USSR's Headline card from Playdek's Headline Game Log, handling wrapped 2-line titles
     (e.g. ['RHeadlinesCaptured Nazi', 'itist*']) and ignoring CIA Created 'reveals...' lines."""
@@ -1215,8 +1245,11 @@ def _sync_ussr_from_gamelog_lines(
         if is_trap_discard:
             sh_trap = _req(f"{engine_url}/summary")
             if sh_trap.get("waiting_for_die"):
-                m_td = re.search(r"trap\s*roll\s*[:=]?\s*([1-6])", low)
-                trap_die = int(m_td.group(1)) if m_td else (3 if "escaped" in low_ns else 6)
+                if modal_die is not None and 1 <= int(modal_die) <= 6:
+                    trap_die = int(modal_die)
+                else:
+                    m_td = re.search(r"trap\s*roll\s*[:=]?\s*([1-6])", low)
+                    trap_die = int(m_td.group(1)) if m_td else (3 if "escaped" in low_ns else 6)
                 rec_td = _req(f"{engine_url}/commit_die_roll", {"roller_die": trap_die, "opp_die": 0})["record"]
                 print(f"[vs_ai] Synced USSR Bear Trap roll -> {rec_td['action_name']} (VP={rec_td['vp']}, DEFCON={rec_td['defcon']})", flush=True)
             sh_trap_after = _req(f"{engine_url}/summary")
@@ -4268,7 +4301,9 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     prev_sig: tuple[int, ...] = tuple(sorted(int(c["card_id"]) for c in disc_cands))
                     for _sw_i in range(4):
                         _drag_norm(hud_url, sx0, 0.888, sx1, 0.888, label=f"Scroll Discard {swipe_dir}", duration=0.35)
-                        time.sleep(0.40)
+                        # Playdek's discard tray uses inertial momentum scrolling: wait 0.85s so cards come to
+                        # a complete stop before OCR captures click coordinates (prevents clicking an adjacent card!).
+                        time.sleep(0.85)
                         f_sw = _capture_raw(hud_url)
                         if f_sw is None:
                             break
@@ -4276,6 +4311,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         disc_cands = _scan_disc_cards(frame)
                         pick = next((c for c in disc_cands if int(c["card_id"]) == wanted_disc_cid), None)
                         if pick is not None:
+                            # Double-check after 0.35s so residual scroll drift never shifts the target slot
+                            time.sleep(0.35)
+                            f_settle = _capture_raw(hud_url)
+                            if f_settle is not None:
+                                frame = f_settle
+                                settled_cands = _scan_disc_cards(frame)
+                                settled_pick = next(
+                                    (c for c in settled_cands if int(c["card_id"]) == wanted_disc_cid),
+                                    None,
+                                )
+                                if settled_pick is not None:
+                                    pick = settled_pick
+                                    disc_cands = settled_cands
                             break
                         cur_sig = tuple(sorted(int(c["card_id"]) for c in disc_cands))
                         if cur_sig == prev_sig:
@@ -4329,6 +4377,16 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     r_items = ocr_roi(perceptor, f_after, [0.65, 0.22, 0.99, 0.75])
                     btn = match_event_choice_button(r_items, "event_confirm_card")
                     if btn is not None:
+                        if not _confirm_btn_matches_card(btn[0], pick_cid):
+                            print(
+                                f"[vs_ai] Discard-pile confirm mismatch! Wanted #{pick_cid} ({pick['name']}) "
+                                f"but Steam opened '{btn[0]}' -> dismissing preview & retrying",
+                                flush=True,
+                            )
+                            _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Dismiss Wrong Discard Preview"})
+                            waits += 1
+                            time.sleep(0.55)
+                            continue
                         print(f"[vs_ai] Confirming discard-pile pick -> '{btn[0]}' at {btn[1]}", flush=True)
                         _req(f"{hud_url}/api/click_norm", {"nx": btn[1][0], "ny": btn[1][1], "label": f"ConfirmDiscardPick {btn[0]}"})
                         confirmed = True
