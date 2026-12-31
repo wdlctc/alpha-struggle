@@ -3849,6 +3849,9 @@ def test_import_live_steam_state_preserves_offscreen_edge_countries(monkeypatch)
         def ocr_roi(self, _f, _roi):
             return []
 
+        def ocr_roi(self, _f, _roi):
+            return []
+
     monkeypatch.setattr(iss, "ScreenPerceptor", _FakePerceptor)
     monkeypatch.setattr(iss.time, "sleep", lambda _s: None)
     monkeypatch.setattr(iss, "_req", _fake_req)
@@ -9515,6 +9518,71 @@ def test_salt_discard_confirm_mismatch_guard_and_ussr_trap_modal_die(monkeypatch
     )
     assert ok is True
     assert committed_rolls == [2]
+
+
+def test_import_live_steam_state_scan_edges_updates_offscreen_argentina(monkeypatch):
+    """T10 AR3 Marshall Plan missed-Game-Log regression (2026-12-31 human match):
+    When `import_live_steam_state(..., full_scan=False, scan_edges=True)` runs after a missed
+    opponent Game Log, it must pan North/South via `_scan_edge_map_countries` so off-screen
+    edge countries (Argentina #82, Uruguay #83, Nordics) are refreshed from live Steam (e.g.
+    updating stale shadow Argentina 0/2 -> live 0/3) instead of keeping stale shadow values.
+    """
+    from pathlib import Path
+    import scripts.import_steam_state as iss
+
+    frame = np.full((1280, 2048, 3), 120, dtype=np.uint8)
+    imported_payloads: list[dict] = []
+    edge_scan_called = {"n": 0}
+
+    def _fake_req(url, body=None, method="POST"):
+        if url.endswith("/api/state"):
+            return {}
+        if url.endswith("/summary"):
+            return {
+                "turn": 10,
+                "ar": 3,
+                "phase": "ACTION_ROUND",
+                "countries": {"82": [0, 2], "83": [2, 0], "1": [6, 0]},
+            }
+        if url.endswith("/import_board_state"):
+            imported_payloads.append(dict(body or {}))
+            return {"ok": True, "legal_count": 7}
+        return {"ok": True}
+
+    class _FakePerceptor:
+        def detect_hand_cards(self, _f, _roi):
+            return []
+
+        def ocr_roi(self, _f, _roi):
+            return []
+
+    monkeypatch.setattr(iss, "_req", _fake_req)
+    monkeypatch.setattr(iss, "_capture_raw", lambda _u: frame)
+    monkeypatch.setattr(iss, "ScreenPerceptor", _FakePerceptor)
+    monkeypatch.setattr(iss, "ocr_roi", lambda *_a, **_kw: [])
+    monkeypatch.setattr(iss, "has_modal_confirm_circle", lambda _f: False)
+    monkeypatch.setattr(iss, "has_center_card_preview", lambda _f: False)
+    monkeypatch.setattr(iss, "is_player_hand_tab_active", lambda _f: True)
+    monkeypatch.setattr(iss, "detect_camera_dy", lambda _f: 0.0)
+    monkeypatch.setattr(iss, "read_top_hud", lambda _p, _f: {"turn": 10, "ar": 3, "is_headline": False, "active_side": "US", "vp": 5, "defcon": 2})
+    monkeypatch.setattr(iss, "read_china_card_and_hand_counts", lambda _p, _f: {"china_card_holder": "US", "china_card_playable": True})
+    monkeypatch.setattr(iss, "read_space_and_milops", lambda _f: {"us_space": 7, "ussr_space": 6, "us_mil_ops": 2, "ussr_mil_ops": 3})
+    monkeypatch.setattr(iss, "read_board_countries_from_frame", lambda *a, **kw: {1: (6, 0)})
+
+    def _fake_edge_scan(_hud, _p, _xy, board):
+        edge_scan_called["n"] += 1
+        out = dict(board)
+        out[82] = (0, 3)  # Live Steam Argentina is 0/3, NOT stale shadow 0/2!
+        return out
+
+    monkeypatch.setattr(iss, "_scan_edge_map_countries", _fake_edge_scan)
+    iss.import_live_steam_state("http://hud", "http://eng", full_scan=False, scan_edges=True)
+    assert edge_scan_called["n"] == 1
+    assert imported_payloads and imported_payloads[-1]["countries"]["82"] == [0, 3]
+
+    root = Path(__file__).resolve().parents[1]
+    assert "import_live_steam_state(hud_url, engine_url, scan_edges=True)" in (root / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "scan_edges=True," in (root / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
 
 
 

@@ -929,6 +929,7 @@ def import_live_steam_state(
     min_turn: int | None = None,
     allow_turn_regression: bool = False,
     full_scan: bool = False,
+    scan_edges: bool = False,
     my_side: str = "US",
     forced_card_id: int | None = None,
     forced_card_player: str | None = None,
@@ -1143,6 +1144,9 @@ def import_live_steam_state(
             f"Effects ({len(active_effect_cids)}): {[CARDS_BY_ID.get(c, {}).get('name', f'#{c}') for c in active_effect_cids]}",
             flush=True,
         )
+    elif scan_edges:
+        print("[import_steam] Edge-country scan: panning Nordics & far South (Argentina/Uruguay) to refresh off-screen tiles...", flush=True)
+        board = _scan_edge_map_countries(hud_url, perceptor, countries_xy, board)
 
     # Summarize non-zero countries
     populated = [(cid, COUNTRIES_BY_ID[cid]["name"], uv, rv) for cid, (uv, rv) in sorted(board.items()) if uv > 0 or rv > 0]
