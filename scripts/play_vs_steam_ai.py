@@ -6080,7 +6080,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         flush=True,
                     )
                     try:
-                        import_live_steam_state(hud_url, engine_url)
+                        import_live_steam_state(hud_url, engine_url, scan_edges=True)
                         f_eff = _capture_raw(hud_url)
                         if f_eff is not None:
                             sh_imp = _req(f"{engine_url}/summary")
@@ -6167,7 +6167,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         flush=True,
                     )
                     try:
-                        import_live_steam_state(hud_url, engine_url)
+                        import_live_steam_state(hud_url, engine_url, scan_edges=True)
                         f_eff = _capture_raw(hud_url)
                         if f_eff is not None:
                             sh_imp = _req(f"{engine_url}/summary")
