@@ -34,9 +34,9 @@
 
 <div align="center">
   <a href="https://github.com/wdlctc/alpha-struggle/raw/main/assets/alphastruggle_v7_highlights.mp4">
-    <img src="assets/alphastruggle_v7_highlights_poster.jpg" alt="Watch AlphaStruggle v7 Live Steam Highlights (59s · US & USSR)" width="100%" />
+    <img src="assets/alphastruggle_v7_highlights_poster.jpg" alt="Watch AlphaStruggle v7 Unified Live Steam Highlights (2m09s · US & USSR)" width="100%" />
   </a>
-  <p><em>Click to play/download the 59-second H.264 highlight reel (6.3 MB) — US Turn-4 blitz, Turn-7 Southeast Asia Scoring walk-off, USSR Side-Split Tower Turn-9 <strong>Wargames*</strong> checkmate, and a <code>-10 VP</code> (<code>16.9%</code> win) → <code>+20 VP</code> Turn-8 comeback, all live on Steam with pure single-pass greedy inference (zero search).</em></p>
+  <p><em>Click to play/download the unified 2m09s H.264 highlight reel (12.3 MB, 1280×800 30fps) — US Turn-4 blitz, Turn-7 Southeast Asia Scoring walk-off, a <code>-10 VP</code> (<code>16.9%</code> win) → <code>+20 VP</code> Turn-8 US comeback, plus the complete Match 33 USSR POV comeback (<code>28.4%</code> win & <code>US +8 VP</code> → Italy <code>10/8 → 0/18</code> Brush War → Turn-9 <strong>Wargames*</strong> checkmate), all live on Steam with pure single-pass greedy inference (zero search).</em></p>
 </div>
 
 ---
@@ -204,9 +204,9 @@ python scripts/steam_passplay.py \
 See [README_STEAM_STATUS.md](README_STEAM_STATUS.md) for the Windows 11 + WSL2 dual-environment setup guide.
 
 ### 3. Live Steam Self-Play Highlights (`AlphaStruggle v7 Champion SWA`)
-Watch two autonomous `AlphaStruggle v7 Champion SWA` (`1,860.7 Elo`, zero search) agents play a full 9-turn online match on the live Steam *Twilight Struggle* client (`sovietunion_robot` USSR vs `american bot` US — coming back from `28.4%` win prob & `US +8 VP`, flipping Italy `10/8 → 0/18` on a natural-6 Brush War, surviving US's Late War `Star Wars → Voice of America` combo, and closing with Turn 9 `#100 Wargames`):
+Watch two autonomous `AlphaStruggle v7 Champion SWA` (`1,860.7 Elo`, zero search) agents play live online matches on the Steam *Twilight Struggle* client (`american bot` US vs `sovietunion_robot` USSR — including US's Turn-4 blitz, Turn-7 SEA Scoring walk-off, Turn-8 `-10 → +20 VP` comeback, and USSR's full Match 33 comeback from `28.4%` win prob & `US +8 VP`, flipping Italy `10/8 → 0/18` on a natural-6 Brush War, surviving `Star Wars → Voice of America`, and closing with Turn 9 `#100 Wargames`):
 
-- **74s Highlight Reel (720p MP4, 7.4 MB):** [`assets/match33_v7_highlights.mp4`](assets/match33_v7_highlights.mp4)
+- **Unified Highlight Reel (2m09s, 1280×800 30fps MP4, 12.3 MB):** [`assets/alphastruggle_v7_highlights.mp4`](assets/alphastruggle_v7_highlights.mp4)
 - **Full 9-Turn Match (2× Speed, YouTube):** [Twilight Struggle AI vs AI on Steam: 9-Turn Wargames Comeback! AlphaStruggle v7 (USSR POV, 2x)](https://youtu.be/ntYG5RA3dew)
 - **Previous Full Matches (US POV, YouTube):** [8-Turn Comeback](https://youtu.be/AsMw444ci7c) • [First Full Match](https://youtu.be/Hhw8AxM9NTo)
 
