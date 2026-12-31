@@ -4352,7 +4352,13 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             if cont_hit is not None:
                 # If US is waiting on a Quagmire/Bear Trap escape die roll (`TRAP_ESCAPE`) and Playdek shows
                 # the result banner with a blue Continue button, read the die / escape outcome BEFORE dismissing!
+                # Match 34 T5 AR1 & Match 35 T6 AR4 regression: if Playdek already transitioned to the blue
+                # `TURN N ROUND M` banner, that banner covers the top-left active-effect icons! When OCR
+                # cannot read explicit escape/fail text or die pips on the banner, click `Banner Continue`
+                # FIRST, wait 0.75s for the banner to slide off-screen, and THEN scan the uncovered live
+                # active-effect icon tray to determine with 100% accuracy whether `QUAGMIRE_ACTIVE` cleared!
                 w_cont = shadow.get("waiting_for_die")
+                defer_trap_icon_check = False
                 if w_cont and w_cont.get("roll_type") == "TRAP_ESCAPE" and w_cont.get("actor") == "US":
                     # Trap escape (Quagmire / Bear Trap) is purely binary (1-4 escaped, 5-6 still trapped):
                     # check Playdek's explicit result banner text FIRST so a false pip count or bare map digit
@@ -4362,21 +4368,6 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     if trap_pip_raw is None:
                         trap_pip_raw = count_playdek_die_pips(frame, roi=(0.14, 0.12, 0.88, 0.68))
                     trap_pip = _parse_trap_escape_outcome(trap_lines, trap_pip_raw)
-                    if trap_pip is None:
-                        # Ground-truth fallback via live active-effect icon tray (e.g. Playdek already moved
-                        # to the next-turn Continue banner after resolving the Quagmire escape roll):
-                        try:
-                            _sync_active_effect_icons(
-                                hud_url, engine_url, perceptor, frame, effect_icon_cache, [], shadow=shadow
-                            )
-                            sh_tr_b = _req(f"{engine_url}/summary")
-                            trap_pip = (
-                                6
-                                if "QUAGMIRE_ACTIVE" in {str(e).upper() for e in (sh_tr_b.get("active_effects") or [])}
-                                else 3
-                            )
-                        except Exception:
-                            trap_pip = 3
                     if trap_pip is not None:
                         rec_tr = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(trap_pip), "opp_die": 0})["record"]
                         print(
@@ -4384,6 +4375,8 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             f"{rec_tr['action_name']} (VP={rec_tr['vp']}, DEFCON={rec_tr['defcon']})",
                             flush=True,
                         )
+                    else:
+                        defer_trap_icon_check = True
                 if has_center_card_preview(frame):
                     print("[vs_ai] Closing zoomed card preview before Banner Continue -> (0.500, 0.450)", flush=True)
                     _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Banner Continue"})
@@ -4392,8 +4385,29 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 _req(f"{hud_url}/api/click_norm", {"nx": cont_hit[0], "ny": cont_hit[1], "label": "Banner Continue"})
                 waits = 0
                 # Playdek's TURN/ROUND banner takes ~0.7s to slide off-screen; dragging the bottom Game Log bar
-                # before the banner clears gets swallowed!
+                # (or reading the top-left active-effect icons) before the banner clears is occluded!
                 time.sleep(0.75)
+                if defer_trap_icon_check:
+                    try:
+                        f_tr_after = _capture_raw(hud_url)
+                        if f_tr_after is not None:
+                            last_effect_sigs = _sync_active_effect_icons(
+                                hud_url, engine_url, perceptor, f_tr_after, effect_icon_cache, [], shadow=shadow
+                            )
+                        sh_tr_b = _req(f"{engine_url}/summary")
+                        trap_pip_after = (
+                            6
+                            if "QUAGMIRE_ACTIVE" in {str(e).upper() for e in (sh_tr_b.get("active_effects") or [])}
+                            else 3
+                        )
+                    except Exception:
+                        trap_pip_after = 3
+                    rec_tr = _req(f"{engine_url}/commit_die_roll", {"roller_die": int(trap_pip_after), "opp_die": 0})["record"]
+                    print(
+                        f"[vs_ai] US Trap Escape Post-Banner icon check -> die={trap_pip_after} "
+                        f"({rec_tr['action_name']}, VP={rec_tr['vp']}, DEFCON={rec_tr['defcon']})",
+                        flush=True,
+                    )
                 if pending_camera_restore is not None:
                     # Restore map camera deferred from an edge-country Coup/Realign/War (which locked the
                     # camera behind its Die Preview modal until now!)

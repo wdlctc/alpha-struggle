@@ -9423,6 +9423,20 @@ def test_match37_missed_influence_pans_bottom_edge_country_before_glow_check():
     assert "Refusing blind missed-influence country pick" in ussr_src
 
 
+def test_match34_35_quagmire_banner_icon_check_runs_after_continue_dismissal():
+    """Match 34 T5 AR1 & Match 35 T6 AR4 regression:
+    When Playdek already moved to the blue `TURN N ROUND M` Continue banner (occluding the top-left
+    active-effect icon tray), `run_vs_steam_ai` must click `Banner Continue` and wait for the banner
+    to clear BEFORE running `_sync_active_effect_icons` to determine `TRAP_ESCAPE` outcome (3 vs 6)."""
+    from pathlib import Path
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    idx_cont = us_src.index('"Banner Continue"')
+    idx_post = us_src.index("if defer_trap_icon_check:")
+    assert idx_post > idx_cont, "Quagmire icon fallback must run AFTER Banner Continue clears!"
+    assert "US Trap Escape Post-Banner icon check" in us_src
+
+
 
 
 
