@@ -1323,10 +1323,12 @@ def find_open_gamelog_popup_spans(frame: np.ndarray) -> list[tuple[float, float,
     k_bot = max(5, int(0.007 * ww) | 1)
     kern_bot = np.ones(k_bot, dtype=np.float32) / float(k_bot)
     sm_bot = np.convolve(m_bot.astype(np.float32), kern_bot, mode="same")
-    # Scrolled dense-text popups (e.g. CIA Created* revealing 6 USSR cards or Camp David Accords*) fill
-    # y=0.945..0.990 with bright white text strokes (~35-45% of pixels), so sm_bot >= 0.50 & m_bot >= 0.30
-    # reliably keeps them detected while m_mid >= 0.40 + non-blue (B-R <= 6) still rejects the navy hand tray!
-    core = (m_mid >= 0.40) & (sm_bot >= 0.50) & (m_bot >= 0.30)
+    # Scrolled dense-text popups (e.g. Marshall Plan* with 7 US + 4 USSR lines, CIA Created*, or Camp David Accords*)
+    # pack 3 stacked lines of bright beige text into y=0.945..0.990: on crisp 2048x1280 Retina frames, a single
+    # 1px vertical column through stacked letter stems can dip raw `m_bot` to ~0.25 even while smoothed `sm_bot` >= 0.55.
+    # Rely on `sm_bot >= 0.48` (not unsmoothed `m_bot >= 0.30`) so dense text never fractures a popup in half,
+    # while unsmoothed `m_mid >= 0.40` + non-blue (B-R <= 6) still splits adjacent popups and rejects the navy hand tray!
+    core = (m_mid >= 0.40) & (sm_bot >= 0.48)
     # Exclude left/right vertical region bars (CA/SA/Af and Eu/ME/As)
     x_min_px = int(0.038 * ww)
     x_max_px = int(0.965 * ww)
