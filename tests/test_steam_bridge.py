@@ -9581,8 +9581,9 @@ def test_import_live_steam_state_scan_edges_updates_offscreen_argentina(monkeypa
     assert imported_payloads and imported_payloads[-1]["countries"]["82"] == [0, 3]
 
     root = Path(__file__).resolve().parents[1]
-    assert "import_live_steam_state(hud_url, engine_url, scan_edges=True)" in (root / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "import_live_steam_state(hud_url, engine_url, scan_edges=True, scan_piles=True)" in (root / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
     assert "scan_edges=True," in (root / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "scan_piles=True," in (root / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
 
 
 def test_find_open_gamelog_popup_spans_survives_retina_dense_bottom_text_columns():
@@ -9668,11 +9669,15 @@ def test_t7_headline_salt_empty_discard_reshuffle_and_continue_banner_guards():
     for cid_d in (23, 36, 47):
         assert br.state.get_card_location(cid_d) == ts.CardLocation.DRAW_DECK
 
-    # Also verify forced_card_id preservation in import_board_state does not crash on CardLocation.USSR_HAND
+    # Also verify forced_card_id preservation AND discard/removed pile accuracy in import_board_state:
+    # (a) Explicit empty `discard_pile=[]` must NOT re-copy stale DISCARD_PILE cards from `prev_st`!
+    br.state.set_card_location(23, ts.CardLocation.DISCARD_PILE)
+    br.state.set_card_location(36, ts.CardLocation.REMOVED_FROM_GAME)
     br.state.forced_card_id = 49
     br.state.forced_card_player = ts.Player.USSR
     br.state.set_card_location(49, ts.CardLocation.HAND_USSR_UNKNOWN)
-    imp = br.import_board_state(
+    base_countries = {"1": [4, 0], "7": [0, 4], "8": [4, 0], "10": [0, 4], "14": [0, 6], "15": [0, 7], "25": [2, 4], "40": [2, 0]}
+    imp_empty = br.import_board_state(
         {
             "turn": 7,
             "ar": 1,
@@ -9680,16 +9685,59 @@ def test_t7_headline_salt_empty_discard_reshuffle_and_continue_banner_guards():
             "decision_player": "USSR",
             "vp": -8,
             "defcon": 5,
-            "countries": {"1": [4, 0], "7": [0, 4], "8": [4, 0], "10": [0, 4], "14": [0, 6], "15": [0, 7], "25": [2, 4], "40": [2, 0]},
+            "countries": base_countries,
             "us_hand": [62, 73, 70, 79, 108, 63, 53, 74],
+            "discard_pile": [],
             "preserve_existing": True,
         }
     )
-    assert imp["ok"] is True
+    assert imp_empty["ok"] is True
+    assert br.state.get_card_location(23) == ts.CardLocation.DRAW_DECK  # honored explicit []!
+    assert br.state.get_card_location(36) == ts.CardLocation.REMOVED_FROM_GAME  # preserved REMOVED!
+
+    # (b) 1-turn rollback (`prev_st.turn == turn + 1`) with `discard_pile=None` preserves both DISCARD and REMOVED!
+    br.state.set_card_location(23, ts.CardLocation.DISCARD_PILE)
+    br.state.set_card_location(47, ts.CardLocation.DISCARD_PILE)
+    imp_rb = br.import_board_state(
+        {
+            "turn": 6,
+            "ar": 7,
+            "phase": "ACTION_ROUND",
+            "decision_player": "US",
+            "vp": -8,
+            "defcon": 2,
+            "countries": base_countries,
+            "us_hand": [62, 73, 70],
+            "preserve_existing": True,
+        }
+    )
+    assert imp_rb["ok"] is True
+    assert br.state.get_card_location(23) == ts.CardLocation.DISCARD_PILE
+    assert br.state.get_card_location(47) == ts.CardLocation.DISCARD_PILE
+    assert br.state.get_card_location(36) == ts.CardLocation.REMOVED_FROM_GAME
+
+    # (c) Re-import where a previously discarded card (#23) re-appears in `us_hand` detects *RESHUFFLE*
+    #     and clears remaining stale DISCARD_PILE (#47 -> DRAW_DECK) while keeping REMOVED (#36)!
+    imp_shuf = br.import_board_state(
+        {
+            "turn": 7,
+            "ar": 0,
+            "phase": "HEADLINE",
+            "decision_player": "US",
+            "vp": -8,
+            "defcon": 3,
+            "countries": base_countries,
+            "us_hand": [23, 62, 73, 70, 79, 108, 63, 53, 74],
+            "preserve_existing": True,
+        }
+    )
+    assert imp_shuf["ok"] is True
+    assert br.state.get_card_location(47) == ts.CardLocation.DRAW_DECK
+    assert br.state.get_card_location(36) == ts.CardLocation.REMOVED_FROM_GAME
 
     us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
     assert "Discard-pile event blocked by 'Continue' banner" in us_src
-    assert "Discard pile is empty (no recoverable cards) -> clicking Pass" in us_src
+    assert "Empty DiscardPile Pass" not in us_src  # zero blind Pass fallback!
     assert "if not is_shadow_discard_pick and shadow.get(\"decision_player\") == \"USSR\":" in us_src
 
 

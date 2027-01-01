@@ -679,17 +679,22 @@ def _scan_card_pile_tab(
     exclude_ids: set[int] | None = None,
     max_scrolls: int = 5,
     turn: int = 10,
-) -> list[int]:
-    """Click Playdek's DISCARD or REMOVED tab, scroll BOTH left and right to cover the full tray,
-    filter out impossible future-era OCR glitches, and return all unique card IDs.
+) -> list[int] | None:
+    """Click Playdek's DISCARD or REMOVED tab, verify the tab actually switched off PLAYER HAND
+    (returning None if occluded by a modal so an unreadable tab never falsely wipes DISCARD_PILE to []),
+    scroll BOTH left and right to cover the full tray, filter out impossible future-era OCR glitches,
+    and return all unique card IDs.
     """
     excl = set(exclude_ids or set()) | {6}
     _req(f"{hud_url}/api/click_norm", {"nx": float(tab_x), "ny": 0.798, "label": f"Open {tab_label} Tab"})
     time.sleep(0.45)
+    f_chk_tab = _capture_raw(hud_url)
+    if f_chk_tab is None or (f_chk_tab.size > 0 and int(f_chk_tab.max()) > 0 and is_player_hand_tab_active(f_chk_tab)):
+        return None
     found: set[int] = set()
 
-    def _collect_page() -> int:
-        f_tab = _capture_raw(hud_url)
+    def _collect_page(prefetched: np.ndarray | None = None) -> int:
+        f_tab = prefetched if prefetched is not None else _capture_raw(hud_url)
         if f_tab is None:
             return 0
         raw = [c.to_dict() for c in perceptor.detect_hand_cards(f_tab, [0.04, 0.81, 0.96, 0.95])]
@@ -703,7 +708,7 @@ def _scan_card_pile_tab(
                 found.add(cid)
         return len(clean)
 
-    first_cnt = _collect_page()
+    first_cnt = _collect_page(f_chk_tab)
     if first_cnt >= 9:
         # 1. Scroll ALL THE WAY LEFT first (Playdek remembers prior scroll position!)
         for l_idx in range(3):
@@ -930,6 +935,7 @@ def import_live_steam_state(
     allow_turn_regression: bool = False,
     full_scan: bool = False,
     scan_edges: bool = False,
+    scan_piles: bool = False,
     my_side: str = "US",
     forced_card_id: int | None = None,
     forced_card_player: str | None = None,
@@ -1129,7 +1135,7 @@ def import_live_steam_state(
             us_hand_set.add(int(floating_card[0]))
         discard_pile = _scan_card_pile_tab(hud_url, perceptor, 0.276, "DISCARD", exclude_ids=us_hand_set, turn=turn)
         removed_pile = _scan_card_pile_tab(
-            hud_url, perceptor, 0.439, "REMOVED", exclude_ids=us_hand_set | set(discard_pile), turn=turn
+            hud_url, perceptor, 0.439, "REMOVED", exclude_ids=us_hand_set | set(discard_pile or []), turn=turn
         )
         # Always switch back to PLAYER HAND tab cleanly before scanning active effect icons / starting play!
         _req(f"{hud_url}/api/click_norm", {"nx": 0.112, "ny": 0.798, "label": "Return To Player Hand Tab"})
@@ -1139,14 +1145,32 @@ def import_live_steam_state(
             active_effect_info = _scan_active_effect_card_ids(hud_url, perceptor, f_back)
         active_effect_cids = active_effect_info.get("active_card_ids") or []
         print(
-            f"[import_steam] Full scan piles -> DISCARD ({len(discard_pile)}): {[CARDS_BY_ID.get(c, {}).get('name', f'#{c}') for c in discard_pile]} | "
-            f"REMOVED ({len(removed_pile)}): {[CARDS_BY_ID.get(c, {}).get('name', f'#{c}') for c in removed_pile]} | "
+            f"[import_steam] Full scan piles -> DISCARD ({len(discard_pile) if discard_pile is not None else 'skip'}): "
+            f"{[CARDS_BY_ID.get(c, {}).get('name', f'#{c}') for c in (discard_pile or [])]} | "
+            f"REMOVED ({len(removed_pile) if removed_pile is not None else 'skip'}): "
+            f"{[CARDS_BY_ID.get(c, {}).get('name', f'#{c}') for c in (removed_pile or [])]} | "
             f"Effects ({len(active_effect_cids)}): {[CARDS_BY_ID.get(c, {}).get('name', f'#{c}') for c in active_effect_cids]}",
             flush=True,
         )
-    elif scan_edges:
-        print("[import_steam] Edge-country scan: panning Nordics & far South (Argentina/Uruguay) to refresh off-screen tiles...", flush=True)
-        board = _scan_edge_map_countries(hud_url, perceptor, countries_xy, board)
+    else:
+        if scan_edges:
+            print("[import_steam] Edge-country scan: panning Nordics & far South (Argentina/Uruguay) to refresh off-screen tiles...", flush=True)
+            board = _scan_edge_map_countries(hud_url, perceptor, countries_xy, board)
+        if scan_piles:
+            us_hand_set = set(us_hand)
+            if floating_card is not None:
+                us_hand_set.add(int(floating_card[0]))
+            discard_pile = _scan_card_pile_tab(hud_url, perceptor, 0.276, "DISCARD", exclude_ids=us_hand_set, turn=turn)
+            removed_pile = _scan_card_pile_tab(
+                hud_url, perceptor, 0.439, "REMOVED", exclude_ids=us_hand_set | set(discard_pile or []), turn=turn
+            )
+            _req(f"{hud_url}/api/click_norm", {"nx": 0.112, "ny": 0.798, "label": "Return To Player Hand Tab"})
+            time.sleep(0.38)
+            print(
+                f"[import_steam] Live pile sync -> DISCARD ({len(discard_pile) if discard_pile is not None else 'skip'}), "
+                f"REMOVED ({len(removed_pile) if removed_pile is not None else 'skip'})",
+                flush=True,
+            )
 
     # Summarize non-zero countries
     populated = [(cid, COUNTRIES_BY_ID[cid]["name"], uv, rv) for cid, (uv, rv) in sorted(board.items()) if uv > 0 or rv > 0]

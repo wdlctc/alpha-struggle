@@ -4381,30 +4381,6 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         break
 
             if pick is None:
-                if not disc_cands and not is_player_hand_tab_active(frame):
-                    # Discard pile is genuinely empty (e.g. T7 Headline SALT right after deck reshuffle):
-                    # Pass is the ONLY legal action!
-                    empty_pass_items = ocr_roi(perceptor, frame, [0.78, 0.66, 0.99, 0.79])
-                    empty_pass_hit = next(
-                        (
-                            cxy
-                            for t, _, cxy in empty_pass_items
-                            if any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("pass", "decline", "done", "skip"))
-                        ),
-                        None,
-                    )
-                    if empty_pass_hit is not None:
-                        print(
-                            f"[vs_ai] Discard pile is empty (no recoverable cards) -> clicking Pass at {empty_pass_hit}",
-                            flush=True,
-                        )
-                        _req(f"{hud_url}/api/click_norm", {"nx": empty_pass_hit[0], "ny": empty_pass_hit[1], "label": "Empty DiscardPile Pass"})
-                        if is_shadow_discard_pick:
-                            _commit_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done", "Empty DiscardPile Pass")
-                            steps += 1
-                        waits = 0
-                        time.sleep(0.85)
-                        continue
                 waits += 1
                 print(
                     f"[vs_ai] Refusing blind discard-pile pick (wanted=#{wanted_disc_cid}, shadow_aligned={is_shadow_discard_pick}, visible={[c['name'] for c in disc_cands]}, waits={waits})",
@@ -6134,7 +6110,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         flush=True,
                     )
                     try:
-                        import_live_steam_state(hud_url, engine_url, scan_edges=True)
+                        import_live_steam_state(hud_url, engine_url, scan_edges=True, scan_piles=True)
                         f_eff = _capture_raw(hud_url)
                         if f_eff is not None:
                             sh_imp = _req(f"{engine_url}/summary")
@@ -6221,7 +6197,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         flush=True,
                     )
                     try:
-                        import_live_steam_state(hud_url, engine_url, scan_edges=True)
+                        import_live_steam_state(hud_url, engine_url, scan_edges=True, scan_piles=True)
                         f_eff = _capture_raw(hud_url)
                         if f_eff is not None:
                             sh_imp = _req(f"{engine_url}/summary")

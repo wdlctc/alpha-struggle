@@ -523,27 +523,55 @@ class ShadowEngineBridge:
                 st.set_space_turns_used(pl_enum, min(2, recorded))
 
         # Apply discard & removed piles (preserve prior discard/removed history on re-import so Star Wars / SALT / deck tracking stay accurate!)
+        # CRITICAL: Check `is None` (NOT truthiness!) so an explicit empty `discard_pile=[]` observed after a
+        # deck *RESHUFFLE* is honored as 0 cards instead of re-copying stale pre-reshuffle cards from `prev_st`!
         explicit_discard = data.get("discard_pile")
         explicit_removed = data.get("removed_pile")
         obs_us_set = {int(c) for c in (data.get("us_hand") or []) if int(c) != 6}
         obs_ussr_set = {int(c) for c in (data.get("ussr_hand") or []) if int(c) != 6}
         obs_any_hand = obs_us_set | obs_ussr_set
-        if preserve_any and not explicit_discard and not explicit_removed:
+        # Preserve pile history even across a 1-turn rollback re-import (`prev_st.turn == turn + 1`)!
+        preserve_piles = (
+            bool(data.get("preserve_existing", True))
+            and prev_st is not None
+            and int(prev_st.turn) <= turn + 1
+        )
+        if preserve_piles and explicit_removed is None:
             for cid in range(1, 111):
                 if cid == 6 or cid in obs_any_hand:
                     continue
-                prev_loc = prev_st.get_card_location(cid)
-                if prev_loc == ts.CardLocation.REMOVED_FROM_GAME:
+                if prev_st.get_card_location(cid) == ts.CardLocation.REMOVED_FROM_GAME:
                     st.set_card_location(cid, ts.CardLocation.REMOVED_FROM_GAME)
-                elif prev_loc == ts.CardLocation.DISCARD_PILE:
-                    # Only preserve discard if we didn't cross a deck-reshuffle turn with previously discarded cards re-entering US hand
-                    st.set_card_location(cid, ts.CardLocation.DISCARD_PILE)
-        for cid in explicit_discard or []:
-            if 1 <= int(cid) <= 110 and int(cid) != 6:
-                st.set_card_location(int(cid), ts.CardLocation.DISCARD_PILE)
-        for cid in explicit_removed or []:
-            if 1 <= int(cid) <= 110 and int(cid) != 6:
-                st.set_card_location(int(cid), ts.CardLocation.REMOVED_FROM_GAME)
+        if preserve_piles and explicit_discard is None:
+            # If ANY card currently in the observed live hand was in `prev_st`'s DISCARD_PILE, Steam just
+            # performed a deck *RESHUFFLE* — do NOT copy stale pre-reshuffle DISCARD_PILE cards into `st`!
+            reshuffled_on_import = any(
+                prev_st.get_card_location(cid) == ts.CardLocation.DISCARD_PILE for cid in obs_any_hand
+            )
+            if not reshuffled_on_import:
+                for cid in range(1, 111):
+                    if cid == 6 or cid in obs_any_hand:
+                        continue
+                    if (
+                        prev_st.get_card_location(cid) == ts.CardLocation.DISCARD_PILE
+                        and st.get_card_location(cid) != ts.CardLocation.REMOVED_FROM_GAME
+                    ):
+                        st.set_card_location(cid, ts.CardLocation.DISCARD_PILE)
+        if explicit_removed is not None:
+            for cid in explicit_removed:
+                cid_i = int(cid)
+                if 1 <= cid_i <= 110 and cid_i != 6 and cid_i not in obs_any_hand:
+                    st.set_card_location(cid_i, ts.CardLocation.REMOVED_FROM_GAME)
+        if explicit_discard is not None:
+            for cid in explicit_discard:
+                cid_i = int(cid)
+                if (
+                    1 <= cid_i <= 110
+                    and cid_i != 6
+                    and cid_i not in obs_any_hand
+                    and st.get_card_location(cid_i) != ts.CardLocation.REMOVED_FROM_GAME
+                ):
+                    st.set_card_location(cid_i, ts.CardLocation.DISCARD_PILE)
 
         # Position decision context cleanly at SELECT_CARD for `decision_player`
         ctx = st.ctx()
