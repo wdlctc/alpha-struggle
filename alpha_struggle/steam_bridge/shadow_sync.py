@@ -565,8 +565,12 @@ class ShadowEngineBridge:
         elif preserve_any and int(getattr(prev_st, "forced_card_id", 0) or 0) > 0:
             prev_fc = int(prev_st.forced_card_id)
             prev_fp = prev_st.forced_card_player
-            want_loc = ts.CardLocation.USSR_HAND if prev_fp == ts.Player.USSR else ts.CardLocation.US_HAND
-            if st.get_card_location(prev_fc) == want_loc:
+            want_locs = (
+                (ts.CardLocation.HAND_USSR_UNKNOWN, ts.CardLocation.HAND_USSR_KNOWN)
+                if prev_fp == ts.Player.USSR
+                else (ts.CardLocation.HAND_US_UNKNOWN, ts.CardLocation.HAND_US_KNOWN)
+            )
+            if st.get_card_location(prev_fc) in want_locs:
                 st.forced_card_id = prev_fc
                 st.forced_card_player = prev_fp
 
@@ -773,6 +777,34 @@ class ShadowEngineBridge:
         removed_from_hand = sorted(cur_hand - obs_set)
         added_to_hand = sorted(obs_set - cur_hand)
 
+        # Deck *RESHUFFLE* detector: at the start of a new Turn (HEADLINE, turn >= 2), if ANY newly dealt
+        # hand card was sitting in shadow's DISCARD_PILE, Steam definitely just reshuffled the discard pile
+        # back into the draw deck! Clear ALL remaining shadow DISCARD_PILE cards back into DRAW_DECK so the
+        # model knows the discard pile is actually empty (prevents headlining SALT/Star Wars into an empty pile!).
+        reshuffled_discard_cleared = 0
+        if (
+            not mark_known
+            and not preserve_min_size
+            and int(self.state.turn) >= 2
+            and self.state.current_phase == ts.Phase.HEADLINE
+            and int(self.state.action_round) == 0
+        ):
+            reshuffled_hits = [
+                cid for cid in added_to_hand if self.state.get_card_location(cid) == ts.CardLocation.DISCARD_PILE
+            ]
+            if reshuffled_hits:
+                for cid_d in range(1, 111):
+                    if cid_d == 6:
+                        continue
+                    if self.state.get_card_location(cid_d) == ts.CardLocation.DISCARD_PILE:
+                        self.state.set_card_location(cid_d, ts.CardLocation.DRAW_DECK)
+                        reshuffled_discard_cleared += 1
+                print(
+                    f"[shadow_sync] Detected deck *RESHUFFLE* on T{int(self.state.turn)} "
+                    f"(re-dealt from discard: {reshuffled_hits}) -> cleared {reshuffled_discard_cleared} DISCARD_PILE cards back to DRAW_DECK!",
+                    flush=True,
+                )
+
         # If preserve_min_size=True and observed cards are fewer than current hand (e.g. scrolled CIA Created*
         # Game Log missed 1-2 cards), keep enough existing non-scoring cards as UNKNOWN so hand size never shrinks!
         keep_unknown: list[int] = []
@@ -838,6 +870,7 @@ class ShadowEngineBridge:
             "turn": int(self.state.turn),
             "hand_size": len(self.get_hand_ids(side)),
             "mark_known": bool(mark_known),
+            "reshuffled_discard_cleared": reshuffled_discard_cleared,
             "added": [CARDS_BY_ID[c]["name"] for c in added_to_hand],
             "removed": [CARDS_BY_ID[c]["name"] for c in removed_from_hand],
             "swapped_from_opp": [CARDS_BY_ID[c]["name"] for c in swapped_from_opp],
