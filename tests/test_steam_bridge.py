@@ -9790,6 +9790,156 @@ def test_t7_headline_salt_empty_discard_reshuffle_and_continue_banner_guards():
     assert "if not is_shadow_discard_pick and shadow.get(\"decision_player\") == \"USSR\":" in us_src
 
 
+def test_extract_gamelog_exact_vp_handles_wrapped_and_even_lines():
+    """Exact Jan 1 live match regression (L916/L1118/L1392): Game Log `Score is ...` lines
+    must parse wrapped US/USSR scores, `Score is even.`, and ignore terminal >=20 scores."""
+    from scripts import play_vs_steam_ai as pvs
+
+    assert pvs._extract_gamelog_exact_vp(["USgains3VP.ScoreisUS4."]) == 4
+    assert pvs._extract_gamelog_exact_vp(["Event:CampDavidAccords*", "USgains1VP.Scoreiseven."]) == 0
+    assert pvs._extract_gamelog_exact_vp(["Turn6,USSRAR2", "ArmsRace", "Event:ArmsRace", "USSRgains3VP.Score isUS", "2."]) == 2
+    assert pvs._extract_gamelog_exact_vp(["USSRgains5VP.ScoreisUSSR", "12."]) == -12
+    assert pvs._extract_gamelog_exact_vp(["USgains 1 VP.Score isUS 1."]) == 1
+    # Multiple VP lines in one Headline -> take the LAST final score
+    assert pvs._extract_gamelog_exact_vp(["USgains2VP.ScoreisUS4.", "USSRgains5VP.ScoreisUSSR1."]) == -1
+    # Terminal score >= 20 must NOT be synced via scalar sync
+    assert pvs._extract_gamelog_exact_vp(["USgains5VP.ScoreisUS20."]) is None
+    assert pvs._extract_gamelog_exact_vp(["PlaceInfluence(3Ops):", "USSR+3inChile[0][3]"]) is None
+
+
+def test_sync_live_hud_scalars_preserves_persistent_vp_drift_across_ars(monkeypatch):
+    """Exact Jan 1 live match regression (T6 AR1..T7 AR4): a genuine persistent -7 VP drift
+    must NOT be starved across 10 ARs when each US AR transitions through resolving_card_id != 0
+    and USSR opponent turns, even as real gameplay shifts both shadow & live VP in lockstep!"""
+    from scripts import play_vs_steam_ai as pvs
+
+    pvs._PENDING_VP_JUMP = None
+    pvs._PENDING_VP_DELTA = None
+    pvs._PENDING_VP_JUMP_COUNT = 0
+    pvs._PENDING_DEFCON_JUMP = None
+    synced: list[dict] = []
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/sync_scalars"):
+            synced.append(dict(body))
+            return {"changed": body}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    # Simulate 4 consecutive ARs with persistent -7 VP drift (12 vs 5, 9 vs 2, 6 vs -1, 6 vs -1),
+    # interleaved with resolving_card_id != 0 and USSR opponent turns every AR!
+    ar_pairs = [(12, 5), (9, 2), (6, -1), (6, -1)]
+    for idx, (sh_vp, live_vp) in enumerate(ar_pairs, 1):
+        sh_us = {
+            "decision_player": "US",
+            "waiting_for_die": None,
+            "resolving_card_id": 0,
+            "vp": sh_vp,
+            "defcon": 2,
+            "turn": 6,
+            "phase": "ACTION_ROUND",
+        }
+        pvs._sync_live_hud_scalars(
+            "http://eng",
+            {"vp": live_vp, "defcon": 2, "turn": 6, "ar": idx, "active_side": "US", "is_headline": False},
+            sh_us,
+        )
+        if idx < 4:
+            assert synced == [], f"Should still wait for 4th frame at AR{idx}, got {synced}"
+            # Interleaved mid-card resolution + USSR turn must NOT wipe the pending VP drift counter!
+            sh_mid = dict(sh_us, resolving_card_id=107)
+            pvs._sync_live_hud_scalars(
+                "http://eng",
+                {"vp": live_vp, "defcon": 2, "turn": 6, "ar": idx, "active_side": "US", "is_headline": False},
+                sh_mid,
+            )
+            sh_opp = dict(sh_us, decision_player="USSR")
+            pvs._sync_live_hud_scalars(
+                "http://eng",
+                {"vp": live_vp, "defcon": 2, "turn": 6, "ar": idx, "active_side": "USSR", "is_headline": False},
+                sh_opp,
+            )
+    assert synced == [{"vp": -1}], f"Expected persistent -7 VP drift to sync on AR4, got {synced}"
+
+
+def test_space_box4_headline_scoring_thumbnail_and_gamelog_vp_sync(monkeypatch):
+    """Exact Jan 1 T6 Headline regression (L870-L885 & L916):
+    1. Top-right Headline thumbnail reading bare 'EUROPE' (gold 'SCORING' clipped/faint) must match #2 Europe Scoring
+       instead of committing dummy #30 Decolonization.
+    2. `_sync_ussr_from_gamelog_lines` must immediately sync shadow VP to explicit Game Log `Score is ...`.
+    3. Both US & USSR drivers wire Game Log exact VP sync and Space Box 4 preview handoff."""
+    from pathlib import Path
+    from scripts import play_vs_steam_ai as pvs
+
+    committed: list[int] = []
+    ensured: list[int] = []
+
+    def _fake_req_align(url: str, body=None, timeout=10.0):
+        if url.endswith("/ensure_card_in_hand"):
+            ensured.append(int(body["card_id"]))
+            return {"ok": True}
+        if url.endswith("/legal_actions"):
+            return {
+                "actions": [
+                    {"flat_action_id": 10, "target_card_id": 2, "action_name": "SelectCard #2 (Europe Scoring)"},
+                    {"flat_action_id": 20, "target_card_id": 30, "action_name": "SelectCard #30 (Decolonization)"},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            committed.append(int(body["flat_action_id"]))
+            return {"record": {"action_name": "SelectCard #2 (Europe Scoring)", "vp": 5, "defcon": 3}}
+        if url.endswith("/summary"):
+            return {
+                "phase": "HEADLINE",
+                "turn": 6,
+                "ar": 0,
+                "decision_player": "US",
+                "decision_type": "SELECT_CARD",
+                "resolving_card_id": 0,
+                "vp": 5,
+                "defcon": 3,
+                "is_terminal": False,
+                "us_hand": [{"id": 30}, {"id": 70}],
+                "history": [],
+            }
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req_align)
+    monkeypatch.setattr(pvs, "ocr_roi", lambda perc, frame, roi: [("EUROPE", 0.92, [0.85, 0.08])] if roi == [0.78, 0.03, 0.92, 0.22] else [])
+    monkeypatch.setattr(pvs, "read_floating_event_card", lambda perc, frame: None)
+    monkeypatch.setattr(pvs, "_capture_raw", lambda hud_url: None)
+
+    shadow_hl = {
+        "phase": "HEADLINE",
+        "turn": 6,
+        "ar": 0,
+        "decision_player": "USSR",
+        "decision_type": "SELECT_CARD",
+        "resolving_card_id": 0,
+        "vp": 12,
+        "defcon": 3,
+        "us_hand": [{"id": 30}, {"id": 70}],
+        "history": [],
+    }
+    ok = pvs._align_shadow_to_us_event(
+        "http://hud", "http://eng", None, np.zeros((640, 1024, 3), dtype=np.uint8), {}, {"ar": 0}, shadow_hl
+    )
+    assert ok is True
+    assert ensured == [2], f"Must identify #2 Europe Scoring from top-right 'EUROPE', got {ensured}"
+    assert committed == [10], f"Must commit #2 Europe Scoring (flat_action_id=10), got {committed}"
+
+    # Verify structural wiring in both US and USSR drivers
+    root = Path(__file__).resolve().parents[1]
+    us_src = (root / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    ussr_src = (root / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "ev_cid_hint=sb4_hint" in us_src
+    assert "Cached Headline preview card #" in us_src
+    assert "Missed USSR Headline Scoring modal card=#" in us_src
+    assert "Game Log exact VP sync ->" in us_src
+    assert "Game Log exact VP sync ->" in ussr_src
+
+
+
 
 
 
