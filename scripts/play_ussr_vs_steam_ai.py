@@ -3451,6 +3451,7 @@ def run_ussr_vs_steam_ai(
                     allow_turn_regression=False,
                     full_scan=False,
                     scan_edges=True,
+                    scan_piles=True,
                     my_side="USSR",
                 )
                 waits = 0
