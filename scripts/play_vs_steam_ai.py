@@ -2846,15 +2846,24 @@ def _align_shadow_to_us_event(
                     _for_ops_only = "foroperations" in top_me_flat
                     pre_stolen_cid: int | None = None
                     fc_pre_me = read_floating_event_card(perceptor, frame)
+                    if fc_pre_me is None and _for_ops_only:
+                        # Card may still be finishing its slide-down animation into the lower-right floating dock
+                        time.sleep(0.45)
+                        f_me_retry = _capture_raw(hud_url)
+                        if f_me_retry is not None:
+                            fc_pre_me = read_floating_event_card(perceptor, f_me_retry)
+                    # Under Missile Envy (#49), Playdek ONLY prompts 'Select Use For Operations' when USSR
+                    # handed US a strictly USSR-aligned card (both US AND Neutral cards like #24 Indo-Pakistani
+                    # War trigger their Event immediately!). Reject ANY non-USSR card when `_for_ops_only`.
                     if fc_pre_me is not None:
                         _fc_id = int(fc_pre_me[0])
                         _fc_side = str(CARDS_BY_ID.get(_fc_id, {}).get("side", "")).upper()
-                        if _fc_id != 49 and _fc_id not in us_hand_ids and _fc_id != ussr_hl_cid and not (_for_ops_only and _fc_side == "US"):
+                        if _fc_id != 49 and _fc_id not in us_hand_ids and _fc_id != ussr_hl_cid and not (_for_ops_only and _fc_side != "USSR"):
                             pre_stolen_cid = _fc_id
                     if pre_stolen_cid is None and pre_stolen_cid_hint is not None:
                         _h_id = int(pre_stolen_cid_hint)
                         _h_side = str(CARDS_BY_ID.get(_h_id, {}).get("side", "")).upper()
-                        if _h_id != 49 and _h_id not in us_hand_ids and _h_id != ussr_hl_cid and not (_for_ops_only and _h_side == "US"):
+                        if _h_id != 49 and _h_id not in us_hand_ids and _h_id != ussr_hl_cid and not (_for_ops_only and _h_side != "USSR"):
                             pre_stolen_cid = _h_id
                     if pre_stolen_cid is None:
                         _gs_id = _read_grain_sales_stolen_card(
@@ -2864,7 +2873,7 @@ def _align_shadow_to_us_event(
                         )
                         if _gs_id is not None:
                             _gs_side = str(CARDS_BY_ID.get(int(_gs_id), {}).get("side", "")).upper()
-                            if not (_for_ops_only and _gs_side == "US"):
+                            if not (_for_ops_only and _gs_side != "USSR"):
                                 pre_stolen_cid = int(_gs_id)
                     if (
                         pre_stolen_cid is not None
@@ -5005,7 +5014,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
             if not _right_menu_ready and has_center_card_preview(frame):
                 print("[vs_ai] Closing zoomed card preview before 'Select Use' floating card -> (0.500, 0.450)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview For Floating Card"})
-                time.sleep(0.4)
+                time.sleep(0.60)
                 f_new = _capture_raw(hud_url)
                 if f_new is not None:
                     frame = f_new

@@ -9658,6 +9658,23 @@ def test_find_open_gamelog_popup_spans_survives_retina_dense_bottom_text_columns
     assert 0.52 <= spans[0][0] <= 0.54 and 0.715 <= spans[0][1] <= 0.735
 
 
+def test_missile_envy_for_operations_rejects_neutral_cards_and_retries_floating_dock():
+    """T4 Headline Missile Envy regression (2027-01-01 vs Kongie):
+    When Playdek prompts 'Select Use For Operations' for Missile Envy (#49), ONLY strictly
+    USSR-aligned cards (e.g. #56 Muslim Revolution) can produce that prompt — both US AND
+    Neutral cards (e.g. #24 Indo-Pakistani War) fire their Event immediately! The alignment
+    guard must require `side == 'USSR'` (not merely `side != 'US'`) and retry reading the
+    floating dock once if the card is still finishing its slide-down animation.
+    """
+    from pathlib import Path
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert 'not (_for_ops_only and _fc_side != "USSR")' in us_src
+    assert 'not (_for_ops_only and _h_side != "USSR")' in us_src
+    assert 'not (_for_ops_only and _gs_side != "USSR")' in us_src
+    assert "if fc_pre_me is None and _for_ops_only:" in us_src
+
+
 
 
 
