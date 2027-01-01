@@ -4267,6 +4267,27 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 if f_d is not None:
                     frame = f_d
 
+            # If a DEFCON CHANGE / info 'Continue' banner is blocking the screen, dismiss it BEFORE scanning DISCARD!
+            _disc_cont_items = ocr_roi(perceptor, frame, [0.80, 0.67, 0.99, 0.78])
+            _disc_cont_hit = next((cxy for t, _, cxy in _disc_cont_items if "continue" in t.lower()), None)
+            if _disc_cont_hit is not None:
+                print(f"[vs_ai] Discard-pile event blocked by 'Continue' banner -> clicking {_disc_cont_hit}", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": _disc_cont_hit[0], "ny": _disc_cont_hit[1], "label": "Dismiss Banner Before Discard Pick"})
+                waits = 0
+                time.sleep(0.85)
+                continue
+
+            # If US Headlined SALT (#43) / Star Wars (#85) first while shadow still awaits USSR's Headline card,
+            # align shadow into US's discard-pile decision BEFORE querying AlphaStruggle!
+            if not is_shadow_discard_pick and shadow.get("decision_player") == "USSR":
+                if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
+                    shadow = _req(f"{engine_url}/summary")
+                    is_shadow_discard_pick = (
+                        shadow.get("decision_player") == "US"
+                        and int(shadow.get("resolving_card_id") or 0) in (43, 85)
+                        and shadow.get("decision_type") == "SELECT_CARD"
+                    )
+
             # Ask AlphaStruggle what card it wants to retrieve from the Discard Pile (or Pass)!
             disc_prop = _req(f"{engine_url}/propose_action").get("proposal") if is_shadow_discard_pick else None
             if disc_prop is not None and disc_prop.get("ui_intent") == "confirm_done":
@@ -4360,6 +4381,30 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         break
 
             if pick is None:
+                if not disc_cands and not is_player_hand_tab_active(frame):
+                    # Discard pile is genuinely empty (e.g. T7 Headline SALT right after deck reshuffle):
+                    # Pass is the ONLY legal action!
+                    empty_pass_items = ocr_roi(perceptor, frame, [0.78, 0.66, 0.99, 0.79])
+                    empty_pass_hit = next(
+                        (
+                            cxy
+                            for t, _, cxy in empty_pass_items
+                            if any(k in re.sub(r"[^a-z]", "", t.lower()) for k in ("pass", "decline", "done", "skip"))
+                        ),
+                        None,
+                    )
+                    if empty_pass_hit is not None:
+                        print(
+                            f"[vs_ai] Discard pile is empty (no recoverable cards) -> clicking Pass at {empty_pass_hit}",
+                            flush=True,
+                        )
+                        _req(f"{hud_url}/api/click_norm", {"nx": empty_pass_hit[0], "ny": empty_pass_hit[1], "label": "Empty DiscardPile Pass"})
+                        if is_shadow_discard_pick:
+                            _commit_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done", "Empty DiscardPile Pass")
+                            steps += 1
+                        waits = 0
+                        time.sleep(0.85)
+                        continue
                 waits += 1
                 print(
                     f"[vs_ai] Refusing blind discard-pile pick (wanted=#{wanted_disc_cid}, shadow_aligned={is_shadow_discard_pick}, visible={[c['name'] for c in disc_cands]}, waits={waits})",

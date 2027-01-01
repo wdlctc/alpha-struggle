@@ -9675,6 +9675,73 @@ def test_missile_envy_for_operations_rejects_neutral_cards_and_retries_floating_
     assert "if fc_pre_me is None and _for_ops_only:" in us_src
 
 
+def test_t7_headline_salt_empty_discard_reshuffle_and_continue_banner_guards():
+    """T7 Headline SALT Negotiations regression (2027-01-01 vs Kongie):
+    1) `ShadowEngineBridge.sync_observed_hand` at new-turn HEADLINE must detect a deck *RESHUFFLE*
+       whenever any newly dealt hand card was sitting in shadow's DISCARD_PILE, moving ALL remaining
+       DISCARD_PILE cards back into DRAW_DECK so the model knows the discard pile is empty before
+       deciding whether to headline SALT (#43) / Star Wars (#85).
+    2) `import_board_state` with `preserve_existing=True` and `forced_card_id > 0` must use
+       `HAND_USSR_UNKNOWN`/`HAND_US_UNKNOWN` (not nonexistent `CardLocation.USSR_HAND`).
+    3) `play_vs_steam_ai.py` discard-pile handler must dismiss blocking 'Continue' banners (e.g.
+       SALT 'DEFCON CHANGE: 5'), align shadow to USSR's Headline card, and click 'Pass' when the
+       DISCARD pile is genuinely empty.
+    """
+    from pathlib import Path
+    from alpha_struggle.steam_bridge.shadow_sync import ShadowEngineBridge, _get_ts
+
+    ts = _get_ts()
+    br = ShadowEngineBridge.__new__(ShadowEngineBridge)
+    br.state = ts.GameState()
+    ts.Engine.init_game(br.state, 2026)
+    br.synced_turns = {"US": 0, "USSR": 0}
+    br.history = []
+    br._autosave = lambda: None
+    br.model_update = 0
+    br.model_label = "test"
+    br.backend_kind = "test"
+    br.device = "cpu"
+    br.use_mcts = False
+    br.macro_influence = False
+
+    # Set up T7 HEADLINE with 5 cards in shadow DISCARD_PILE (including #43 SALT and #74 VOA)
+    br.state.turn = 7
+    br.state.action_round = 0
+    br.state.current_phase = ts.Phase.HEADLINE
+    for cid_d in (43, 74, 23, 36, 47):
+        br.state.set_card_location(cid_d, ts.CardLocation.DISCARD_PILE)
+
+    # Steam deals #43 SALT Negotiations (previously in DISCARD_PILE!) into US's T7 hand -> proves *RESHUFFLE*!
+    res = br.sync_observed_hand("US", [43, 62, 73, 70, 79, 108, 63, 53, 74])
+    assert res["reshuffled_discard_cleared"] >= 5
+    for cid_d in (23, 36, 47):
+        assert br.state.get_card_location(cid_d) == ts.CardLocation.DRAW_DECK
+
+    # Also verify forced_card_id preservation in import_board_state does not crash on CardLocation.USSR_HAND
+    br.state.forced_card_id = 49
+    br.state.forced_card_player = ts.Player.USSR
+    br.state.set_card_location(49, ts.CardLocation.HAND_USSR_UNKNOWN)
+    imp = br.import_board_state(
+        {
+            "turn": 7,
+            "ar": 1,
+            "phase": "ACTION_ROUND",
+            "decision_player": "USSR",
+            "vp": -8,
+            "defcon": 5,
+            "countries": {"1": [4, 0], "7": [0, 4], "8": [4, 0], "10": [0, 4], "14": [0, 6], "15": [0, 7], "25": [2, 4], "40": [2, 0]},
+            "us_hand": [62, 73, 70, 79, 108, 63, 53, 74],
+            "preserve_existing": True,
+        }
+    )
+    assert imp["ok"] is True
+
+    us_src = (Path(__file__).resolve().parents[1] / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "Discard-pile event blocked by 'Continue' banner" in us_src
+    assert "Discard pile is empty (no recoverable cards) -> clicking Pass" in us_src
+    assert "if not is_shadow_discard_pick and shadow.get(\"decision_player\") == \"USSR\":" in us_src
+
+
 
 
 
