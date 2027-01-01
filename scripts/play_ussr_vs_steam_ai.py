@@ -72,6 +72,7 @@ from scripts.play_vs_steam_ai import (
     _era_excluded_card_ids,
     _execute_cmc_cancel_or_pass,
     _extract_gamelog_exact_countries,
+    _extract_gamelog_exact_vp,
     _find_gamelog_popup_top_y,
     _find_glowing_with_dy,
     _find_opened_gamelog_popup_xspan,
@@ -1615,6 +1616,21 @@ def _sync_us_from_gamelog_lines(
         return True
 
     _finish_current_us_card_substeps(engine_url)
+    if modal_card_id is None:
+        gl_vp = _extract_gamelog_exact_vp(lines)
+        if gl_vp is not None:
+            summary_vp = _req(f"{engine_url}/summary")
+            if (
+                not summary_vp.get("is_terminal")
+                and summary_vp.get("waiting_for_die") is None
+                and int(summary_vp.get("vp", 0)) != gl_vp
+            ):
+                try:
+                    res_vp = _req(f"{engine_url}/sync_scalars", {"vp": gl_vp})
+                    if res_vp.get("changed"):
+                        print(f"[vs_ai_ussr] Game Log exact VP sync -> {res_vp['changed']}", flush=True)
+                except Exception:
+                    pass
     return True
 
 

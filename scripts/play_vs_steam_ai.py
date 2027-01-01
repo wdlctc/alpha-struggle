@@ -470,6 +470,7 @@ def _is_own_just_played_card_modal(
 
 _PENDING_DEFCON_JUMP: int | None = None
 _PENDING_VP_JUMP: int | None = None
+_PENDING_VP_DELTA: int | None = None
 _PENDING_VP_JUMP_COUNT: int = 0
 
 
@@ -480,12 +481,15 @@ def _sync_live_hud_scalars(
     my_side: str = "US",
 ) -> None:
     """Sync live Steam top-HUD VP and DEFCON into shadow engine whenever they diverge."""
-    global _PENDING_DEFCON_JUMP, _PENDING_VP_JUMP, _PENDING_VP_JUMP_COUNT
+    global _PENDING_DEFCON_JUMP, _PENDING_VP_JUMP, _PENDING_VP_DELTA, _PENDING_VP_JUMP_COUNT
     my_side_u = str(my_side or "US").upper()
     opp_side_u = "USSR" if my_side_u == "US" else "US"
     # Never prematurely sync VP/DEFCON while shadow awaits opponent's card replay, ANY pending die roll
     # (TURN_CLEANUP, COUP, WAR_EVENT, etc.), OR an active mid-event prompt (`resolving_card_id != 0`, e.g.
     # Special Relationship #105 awards +2 VP at event entry in ts_engine before Playdek commits the target click!):
+    # NOTE: preserve `_PENDING_VP_JUMP` / `_PENDING_VP_DELTA` / `_PENDING_VP_JUMP_COUNT` across AR transitions
+    # so a genuine persistent >=6 VP drift (e.g. missed Headline Scoring) isn't starved across 10 ARs when each
+    # US turn only stays at `resolving_card_id == 0` for 1 frame before clicking SelectCard!
     if (
         shadow.get("decision_player") == opp_side_u
         or shadow.get("waiting_for_die") is not None
@@ -496,8 +500,6 @@ def _sync_live_hud_scalars(
         )
     ):
         _PENDING_DEFCON_JUMP = None
-        _PENDING_VP_JUMP = None
-        _PENDING_VP_JUMP_COUNT = 0
         return
 
     payload: dict[str, Any] = {}
@@ -507,6 +509,7 @@ def _sync_live_hud_scalars(
     # Only sync non-terminal values (-19..19, DEFCON 2..5) so a misread digit never terminates the engine
     if live_vp is not None and -19 <= int(live_vp) <= 19 and int(live_vp) != cur_vp:
         lvp = int(live_vp)
+        vp_delta = lvp - cur_vp
         # Filter 2-digit VP OCR single-digit drops (4 frames), Playdek's floating red/blue "+1/+2 VP" gain
         # animation covering the scoreboard (4 frames for ANY >=6 VP jump, whether same-sign like -8 -> -1 on
         # Match 25 T9 AR3 USSR Brush War or sign-flipping like +16 -> -1!), AND general >=3 VP single-frame misreads!
@@ -515,24 +518,35 @@ def _sync_live_hud_scalars(
             and (cur_vp * lvp > 0)
             and (abs(cur_vp) - abs(lvp) == 10 or abs(lvp) == abs(cur_vp) // 10)
         )
-        is_huge_vp_jump = abs(lvp - cur_vp) >= 6
-        needed_frames = 4 if (is_single_digit_drop or is_huge_vp_jump) else (3 if abs(lvp - cur_vp) >= 3 else 1)
+        is_huge_vp_jump = abs(vp_delta) >= 6
+        needed_frames = 4 if (is_single_digit_drop or is_huge_vp_jump) else (3 if abs(vp_delta) >= 3 else 1)
         if needed_frames > 1:
-            if _PENDING_VP_JUMP == lvp:
+            same_pending = (
+                _PENDING_VP_JUMP_COUNT > 0
+                and _PENDING_VP_JUMP is not None
+                and (_PENDING_VP_JUMP == lvp or (_PENDING_VP_DELTA is not None and _PENDING_VP_DELTA == vp_delta))
+            )
+            if same_pending:
                 _PENDING_VP_JUMP_COUNT += 1
+                _PENDING_VP_JUMP = lvp
+                _PENDING_VP_DELTA = vp_delta
             else:
                 _PENDING_VP_JUMP = lvp
+                _PENDING_VP_DELTA = vp_delta
                 _PENDING_VP_JUMP_COUNT = 1
             if _PENDING_VP_JUMP_COUNT >= needed_frames:
                 payload["vp"] = lvp
                 _PENDING_VP_JUMP = None
+                _PENDING_VP_DELTA = None
                 _PENDING_VP_JUMP_COUNT = 0
         else:
             payload["vp"] = lvp
             _PENDING_VP_JUMP = None
+            _PENDING_VP_DELTA = None
             _PENDING_VP_JUMP_COUNT = 0
     else:
         _PENDING_VP_JUMP = None
+        _PENDING_VP_DELTA = None
         _PENDING_VP_JUMP_COUNT = 0
 
     cur_defcon = int(shadow.get("defcon", 5))
@@ -598,6 +612,37 @@ def _commit_legal(engine_url: str, predicate, desc: str) -> dict[str, Any] | Non
     rec = _req(f"{engine_url}/commit_action", {"flat_action_id": hit["flat_action_id"]})["record"]
     print(f"[vs_ai] Synced USSR -> {desc}: {rec['action_name']} (VP={rec['vp']}, DEFCON={rec['defcon']})", flush=True)
     return rec
+
+
+def _extract_gamelog_exact_vp(lines: list[str]) -> int | None:
+    """Extract the final post-move signed VP (+US / -USSR / 0=even) explicitly printed in Playdek's Game Log.
+
+    Handles OCR spacing & line wraps such as:
+      - `USgains3VP.ScoreisUS4.` -> +4
+      - `USgains1VP.Scoreiseven.` -> 0
+      - `['USSRgains3VP.Score isUS', '2.']` -> +2
+      - `['USSRgains5VP.ScoreisUSSR', '12.']` -> -12
+    Returns None if no valid non-terminal (-19..19) `Score is ...` clause is found.
+    """
+    if not lines:
+        return None
+    joined = " ".join(str(ln).strip() for ln in lines if str(ln).strip())
+    if not joined:
+        return None
+    last_vp: int | None = None
+    for m in re.finditer(r"score\s*is\s*(even|ussr\s*(\d{1,2})|us\s*(\d{1,2}))\b", joined, flags=re.IGNORECASE):
+        tok = m.group(1).lower()
+        if tok == "even":
+            last_vp = 0
+        elif m.group(2) is not None:
+            v = int(m.group(2))
+            if 1 <= v <= 19:
+                last_vp = -v
+        elif m.group(3) is not None:
+            v = int(m.group(3))
+            if 1 <= v <= 19:
+                last_vp = v
+    return last_vp
 
 
 def _extract_gamelog_exact_countries(lines: list[str]) -> dict[int, tuple[int, int]]:
@@ -1627,6 +1672,21 @@ def _sync_ussr_from_gamelog_lines(
             summary = _req(f"{engine_url}/summary")
         except Exception:
             pass
+    if (
+        modal_card_id is None
+        and not summary.get("is_terminal")
+        and summary.get("waiting_for_die") is None
+        and (summary["decision_player"] != "USSR" or (phase == "HEADLINE" and summary.get("phase") != "HEADLINE"))
+    ):
+        gl_vp = _extract_gamelog_exact_vp(lines)
+        if gl_vp is not None and int(summary.get("vp", 0)) != gl_vp:
+            try:
+                res_vp = _req(f"{engine_url}/sync_scalars", {"vp": gl_vp})
+                if res_vp.get("changed"):
+                    print(f"[vs_ai] Game Log exact VP sync -> {res_vp['changed']}", flush=True)
+                    summary = _req(f"{engine_url}/summary")
+            except Exception:
+                pass
     return (
         summary["decision_player"] != "USSR"
         or (phase == "HEADLINE" and summary.get("phase") != "HEADLINE")
@@ -2777,11 +2837,11 @@ def _align_shadow_to_us_event(
                                 break
                         if ussr_hl_cid is not None:
                             break
-            # 1. Prioritize the top-right USSR Headline thumbnail [0.78..0.92, 0.03..0.18] FIRST!
-            #    Join wrapped 2/3-line titles (e.g. ["LONE", "GUNMAN*"] -> "LONE GUNMAN*" #62, ["ABM", "TREATY"] -> #57)
-            #    and also check the lower-right floating card dock (Space Box 4) before falling back to bottom bar!
+            # 1. Prioritize the top-right USSR Headline thumbnail [0.78..0.92, 0.03..0.22] FIRST!
+            #    Join wrapped 2/3-line titles (e.g. ["LONE", "GUNMAN*"] -> "LONE GUNMAN*" #62, ["ABM", "TREATY"] -> #57,
+            #    ["EUROPE", "SCORING"] -> #2) and also check the lower-right floating card dock (Space Box 4) before bottom bar!
             if ussr_hl_cid is None and live_ar_align == 0:
-                tr_lines = [t.strip() for t, _, _ in ocr_roi(perceptor, frame, [0.78, 0.03, 0.92, 0.18]) if t.strip()]
+                tr_lines = [t.strip() for t, _, _ in ocr_roi(perceptor, frame, [0.78, 0.03, 0.92, 0.22]) if t.strip()]
                 tr_cands: list[str] = []
                 if len(tr_lines) >= 2:
                     tr_cands.append(" ".join(tr_lines))
@@ -2793,6 +2853,24 @@ def _align_shadow_to_us_event(
                     if m is not None:
                         ussr_hl_cid = int(m[0])
                         break
+                # Dedicated top-right USSR Headline thumbnail fallback for Scoring cards whose gold "SCORING"
+                # sub-banner fails OCR and leaves only the exact region name ("EUROPE", "ASIA", "AFRICA", etc.).
+                if ussr_hl_cid is None:
+                    _tr_region_scoring = {
+                        "asia": 1,
+                        "europe": 2,
+                        "middleeast": 3,
+                        "centralamerica": 37,
+                        "southeastasia": 38,
+                        "africa": 79,
+                        "southamerica": 81,
+                    }
+                    for cand in tr_cands:
+                        cf = re.sub(r"[^a-z]", "", cand.lower())
+                        sc_cid = _tr_region_scoring.get(cf)
+                        if sc_cid is not None and sc_cid not in excluded:
+                            ussr_hl_cid = sc_cid
+                            break
             if ussr_hl_cid is None and live_ar_align == 0 and us_hl_id not in (49, 67):
                 fc_hl = read_floating_event_card(perceptor, frame)
                 if fc_hl is not None and int(fc_hl[0]) not in excluded:
@@ -4734,12 +4812,30 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     else:
                         if shadow.get("phase") == "HEADLINE" and shadow.get("decision_player") == "USSR":
                             try:
-                                us_h_prev = {int(c["id"]) for c in (shadow.get("us_hand") or [])} | {49}
+                                # On Space Box 4 (before US has selected its own Headline card this turn), shadow's
+                                # `us_hand` may still hold leftover Turn T-1 cards that were reshuffled into USSR's
+                                # hand — do NOT exclude those stale cards when caching USSR's revealed Headline preview!
+                                _has_us_hl_this_turn = any(
+                                    int(rec_h.get("turn", 0)) == int(shadow.get("turn", 0))
+                                    and int(rec_h.get("ar", 0)) == 0
+                                    and rec_h.get("side") == "US"
+                                    and "SelectCard #" in str(rec_h.get("action_name", ""))
+                                    for rec_h in (shadow.get("history") or [])[-8:]
+                                )
+                                us_h_prev = (
+                                    ({int(c["id"]) for c in (shadow.get("us_hand") or [])} | {49})
+                                    if _has_us_hl_this_turn
+                                    else set()
+                                )
                                 prev_me_cid = _read_grain_sales_stolen_card(
                                     perceptor, frame, us_hand_ids=us_h_prev, top_txt=top_txt
                                 )
                                 if prev_me_cid is not None:
                                     last_headline_preview_cid = (int(shadow["turn"]), int(prev_me_cid))
+                                    print(
+                                        f"[vs_ai] Cached Headline preview card #{prev_me_cid} ({CARDS_BY_ID.get(prev_me_cid, {}).get('name', '?')})",
+                                        flush=True,
+                                    )
                             except Exception:
                                 pass
                         # Click strictly outside upper-right-offset card previews (x=[0.495..0.70], e.g. Missile Envy
@@ -5555,11 +5651,31 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     )
                 )
                 modal_already_dismissed = False
+                missed_hl_scoring_cid: int | None = None
                 if is_lingering_hl or is_dup_modal_card:
-                    print(
-                        f"[vs_ai] Skipping duplicate/lingering USSR modal '{modal_kind}' card=#{modal_card_id} (hl={is_lingering_hl}, dup={is_dup_modal_card}) -> dismissing only",
-                        flush=True,
-                    )
+                    if (
+                        is_lingering_hl
+                        and not is_dup_modal_card
+                        and modal_kind == "scoring_result"
+                        and modal_card_id is not None
+                        and int(modal_card_id) in SCORING_CARD_IDS
+                        and not any(
+                            int(rec_h.get("turn", 0)) == int(shadow.get("turn", 0))
+                            and int(rec_h.get("ar", 0)) == 0
+                            and f"SelectCard #{int(modal_card_id)}" in str(rec_h.get("action_name", ""))
+                            for rec_h in (shadow.get("history") or [])[-16:]
+                        )
+                    ):
+                        missed_hl_scoring_cid = int(modal_card_id)
+                        print(
+                            f"[vs_ai] Missed USSR Headline Scoring modal card=#{missed_hl_scoring_cid} -> dismissing & forcing immediate VP sync!",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[vs_ai] Skipping duplicate/lingering USSR modal '{modal_kind}' card=#{modal_card_id} (hl={is_lingering_hl}, dup={is_dup_modal_card}) -> dismissing only",
+                            flush=True,
+                        )
                 else:
                     live_defcon_modal = detect_defcon_from_top_bar(frame)
                     # Do NOT feed an AR >= 1 Coup/War/Realign/Space modal into shadow's HEADLINE phase!
@@ -5696,6 +5812,27 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                             time.sleep(0.55)
                     _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss USSR {modal_kind}"})
                     time.sleep(0.9)
+                if missed_hl_scoring_cid is not None:
+                    try:
+                        f_sc_vp = _capture_raw(hud_url)
+                        if f_sc_vp is not None:
+                            hud_sc_vp = read_top_hud(perceptor, f_sc_vp)
+                            lvp_sc = hud_sc_vp.get("vp")
+                            sh_sc_vp = _req(f"{engine_url}/summary")
+                            if (
+                                lvp_sc is not None
+                                and -19 <= int(lvp_sc) <= 19
+                                and int(lvp_sc) != int(sh_sc_vp.get("vp", 0))
+                                and not sh_sc_vp.get("is_terminal")
+                            ):
+                                res_sc = _req(f"{engine_url}/sync_scalars", {"vp": int(lvp_sc)})
+                                if res_sc.get("changed"):
+                                    print(
+                                        f"[vs_ai] Missed USSR Headline Scoring #{missed_hl_scoring_cid} -> immediate Top-HUD VP sync {res_sc['changed']}",
+                                        flush=True,
+                                    )
+                    except Exception:
+                        pass
                 waits = 0
                 continue
 
@@ -5809,10 +5946,32 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     continue
                 if "selectacardtoheadline" in top_flat and shadow.get("phase") == "HEADLINE" and waits >= 2:
                     # Space Race Box 4 ("Opponent reveals Headline first"): USSR already committed its Headline card
-                    # and Steam is prompting US to pick Headline! Sync USSR's revealed Headline card in-place FIRST so
-                    # shadow keeps full deck/hand/effects AND AlphaStruggle sees USSR's actual revealed Headline!
-                    print("[vs_ai] Steam is on 'Select a Card to Headline' while shadow awaits USSR -> syncing USSR revealed Headline (Space Box 4) first", flush=True)
-                    aligned_hl = _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow)
+                    # and Steam is prompting US to pick Headline! Sync US's freshly dealt hand FIRST (so dummy fallback
+                    # can never pick a card US holds), pass any cached Headline preview card ID (`last_headline_preview_cid`),
+                    # and sync USSR's revealed Headline card in-place so AlphaStruggle sees USSR's actual revealed Headline!
+                    cur_t_sb4 = int(shadow.get("turn", 0))
+                    try:
+                        raw_sb4 = [c.to_dict() for c in perceptor.detect_hand_cards(frame, [0.06, 0.77, 0.94, 0.95])]
+                        clean_sb4 = _dedup_cards(raw_sb4)
+                        dealt_sb4 = [int(c["card_id"]) for c in clean_sb4 if int(c["card_id"]) != 6]
+                        min_sb4 = 7 if cur_t_sb4 <= 3 else 8
+                        if len(dealt_sb4) >= min_sb4:
+                            _req(f"{engine_url}/sync_observed_hand", {"side": "US", "card_ids": dealt_sb4})
+                            shadow = _req(f"{engine_url}/summary")
+                    except Exception:
+                        pass
+                    sb4_hint = (
+                        int(last_headline_preview_cid[1])
+                        if (last_headline_preview_cid is not None and last_headline_preview_cid[0] == cur_t_sb4)
+                        else None
+                    )
+                    print(
+                        f"[vs_ai] Steam is on 'Select a Card to Headline' while shadow awaits USSR -> syncing USSR revealed Headline (Space Box 4, hint=#{sb4_hint}) first",
+                        flush=True,
+                    )
+                    aligned_hl = _align_shadow_to_us_event(
+                        hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=sb4_hint
+                    )
                     if not aligned_hl:
                         print("[vs_ai] In-place Headline handoff did not reach US -> falling back to import_live_steam_state", flush=True)
                         try:
