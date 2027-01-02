@@ -1723,6 +1723,7 @@ class ShadowEngineBridge:
             "turn": int(st.turn),
             "ar": int(st.action_round),
             "phase": str(st.current_phase).split(".")[-1],
+            "phasing_player": "US" if st.phasing_player == ts.Player.US else ("USSR" if st.phasing_player == ts.Player.USSR else "NONE"),
             "decision_player": "US" if ctx.decision_player == ts.Player.US else ("USSR" if ctx.decision_player == ts.Player.USSR else "NONE"),
             "decision_type": str(ctx.decision_type).split(".")[-1],
             "resolving_card_id": rcid,
