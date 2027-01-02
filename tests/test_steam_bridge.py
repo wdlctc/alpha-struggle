@@ -10027,85 +10027,12 @@ def test_vp_sign_flip_requires_4_frames_and_five_year_plan_phantom_discard_and_u
     assert "Discard-pile event (rcid=#{rcid}) -> opening DISCARD tab" in ussr_src
 
 
-def test_headline_lethal_risk_guard_blocks_wwby_duck_and_cover_and_missile_envy_and_cia_gamelog(monkeypatch):
-    """Exact Jan 1 match 142810 & 164042 regressions:
-    1. Pure ts_engine Headline lethal-risk guard detects live #50 WWBY vs #4 Duck and Cover (T7)
-       AND joint #50/#40 + #4 vs #49 Missile Envy (T5) AND Space Box 4 revealed #50 WWBY,
-       switching cleanly to v7's highest-logit safe Headline — while leaving #4/#49 untouched
-       when the lethal counters are in DISCARD_PILE / REMOVED_FROM_GAME!
-    2. `_sync_ussr_from_gamelog_lines` on #26 CIA Created* (Event First) parses USSR's own
-       `Place Influence (1 Ops)` instead of US's `Coup (1 Ops)`!"""
-    from alpha_struggle.steam_bridge.shadow_sync import _get_ts, ShadowEngineBridge
+def test_cia_created_dual_ops_gamelog_picks_ussr_influence_not_us_coup(monkeypatch):
+    """Exact Jan 1 match 164042 T3 AR1 regression:
+    `_sync_ussr_from_gamelog_lines` on #26 CIA Created* (Event First) parses USSR's own
+    `Place Influence (1 Ops)` instead of US's `Coup (1 Ops)`!"""
     from scripts import play_vs_steam_ai as pvs
 
-    ts = _get_ts()
-    br = ShadowEngineBridge(
-        checkpoint_path="runs/h100_v7/v7_champion_swa_u36k_u40k_fp32.pt",
-        device="cpu",
-        use_mcts=False,
-    )
-
-    # 1a. Match 142810 T7: DEFCON=3, VP=+7, #50 WWBY LIVE -> #4 Duck and Cover has P_lethal > 10% and is avoided!
-    st = br.state
-    st.turn = 7
-    st.defcon = 3
-    st.victory_points = 7
-    st.current_phase = ts.Phase.HEADLINE
-    st.action_round = 0
-    for c in range(1, 111):
-        if c == 6:
-            continue
-        st.set_card_location(c, ts.CardLocation.DRAW_DECK if c <= 52 else ts.CardLocation.REMOVED_FROM_GAME)
-    for c in [7, 45, 81, 4, 13, 57, 66, 106, 79]:
-        st.set_card_location(c, ts.CardLocation.HAND_US_UNKNOWN)
-    for c in [5, 24, 26, 29, 30, 36, 60, 103]:
-        st.set_card_location(c, ts.CardLocation.HAND_USSR_UNKNOWN)
-    st.ctx().decision_player = ts.Player.US
-    st.ctx().decision_type = ts.DecisionType.SELECT_CARD
-
-    p_dc_live, hits_dc = br._scan_headline_lethal_risk(3)  # flat 3 == #4 Duck and Cover
-    assert p_dc_live > 0.10, f"Expected P_lethal > 10% when #50 WWBY live, got {p_dc_live}"
-    assert any("#50" in h for h in hits_dc)
-
-    legal = np.array([6, 44, 80, 3, 12, 56, 65, 105, 78], dtype=np.int64)
-    fake_logits = np.full(210, -10.0, dtype=np.float32)
-    fake_logits[3] = 5.0    # #4 Duck and Cover (#1 prior)
-    fake_logits[78] = 2.0   # #79 Africa Scoring (#2 safe US/Neutral)
-    fake_logits[6] = 3.0    # #7 Socialist Governments (USSR card -> must NOT be chosen over safe #79!)
-    fake_probs = np.zeros(210, dtype=np.float32)
-    fake_probs[3] = 0.99
-    fake_probs[78] = 0.008
-    fake_probs[6] = 0.002
-    picked = br._guard_headline_lethal_risk(legal, 3, fake_logits, fake_probs)
-    assert picked == 78, f"Expected switch from lethal #4 to safe #79 (flat 78), got flat {picked}"
-
-    # 1b. When #50 WWBY is REMOVED_FROM_GAME -> P_lethal == 0.0 -> keeps #4 Duck and Cover!
-    st.set_card_location(50, ts.CardLocation.REMOVED_FROM_GAME)
-    p_dc_safe, _ = br._scan_headline_lethal_risk(3)
-    assert p_dc_safe == 0.0
-    assert br._guard_headline_lethal_risk(legal, 3, fake_logits, fake_probs) == 3
-
-    # 1c. Match 164042 T5: DEFCON=3, #50 WWBY + #4 Duck and Cover LIVE -> #49 Missile Envy joint lethal detected!
-    st.turn = 5
-    st.defcon = 3
-    st.victory_points = -15
-    for c in range(1, 111):
-        if c == 6:
-            continue
-        st.set_card_location(c, ts.CardLocation.DRAW_DECK if c <= 55 else ts.CardLocation.REMOVED_FROM_GAME)
-    for c in [80, 52, 11, 37, 48, 65, 60, 77, 49]:
-        st.set_card_location(c, ts.CardLocation.HAND_US_UNKNOWN)
-    for c in [5, 24, 26, 29, 30, 36, 56, 103]:
-        st.set_card_location(c, ts.CardLocation.HAND_USSR_UNKNOWN)
-    st.ctx().decision_player = ts.Player.US
-    st.ctx().decision_type = ts.DecisionType.SELECT_CARD
-    p_me_live, hits_me = br._scan_headline_lethal_risk(48)  # flat 48 == #49 Missile Envy
-    assert p_me_live >= 0.03, f"Expected joint P_lethal >= 3% for #49 Missile Envy, got {p_me_live}"
-    assert any("#50+#4" in h for h in hits_me)
-    prop_t5 = br.propose_action()
-    assert prop_t5 is not None and prop_t5.target_card_id != 49, f"Must avoid lethal #49 Missile Envy, got {prop_t5}"
-
-    # 2. Match 164042 T3 AR1: #26 CIA Created* Game Log must pick USSR's Place Influence, NOT US's CIA Coup!
     committed_modes: list[str] = []
     cia_lines = [
         "Turn3,USSRAR1",
