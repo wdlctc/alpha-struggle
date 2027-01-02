@@ -3893,7 +3893,7 @@ def run_ussr_vs_steam_ai(
                 time.sleep(0.6)
                 waits = 0
                 continue
-            if not is_opp_hand_pick and rcid not in (43, 85) and not is_player_hand_tab_active(frame):
+            if not is_opp_hand_pick and rcid not in (43, 85) and not is_player_hand_tab_active(frame) and not _has_colored_continue_btn(frame):
                 print("[vs_ai_ussr] Bottom tray is on DISCARD/REMOVED tab -> switching back to PLAYER HAND (0.115, 0.798)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.115, "ny": 0.798, "label": "Switch To Player Hand Tab"})
                 time.sleep(0.55)

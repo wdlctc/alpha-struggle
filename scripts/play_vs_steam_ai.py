@@ -4679,7 +4679,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                         steps += 1
                 waits = 0
                 continue
-        elif not is_player_hand_tab_active(frame):
+        elif not is_player_hand_tab_active(frame) and not _has_colored_continue_btn(frame):
             if has_center_card_preview(frame):
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Discard Card Preview"})
                 time.sleep(0.45)
