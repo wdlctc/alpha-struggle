@@ -447,26 +447,43 @@ def read_floating_event_card(perceptor: ScreenPerceptor, frame: np.ndarray) -> t
     boxes = ocr_roi(perceptor, frame, [x0, 0.68, x1, 0.81])
     if not boxes:
         return None
-    clean_lines: list[str] = []
-    for t, _sc, _cxy in boxes:
-        s = t.strip()
-        sf = re.sub(r"[^a-z]", "", s.lower())
-        if not sf or sf in ("earlywar", "midwar", "latewar", "optional", "event"):
-            continue
-        clean_lines.append(s)
-    for win in (1, 2, 3):
-        for i in range(max(0, len(clean_lines) - win + 1)):
-            cand = " ".join(clean_lines[i : i + win])
-            if len(cand) > 64:
+    # Split side-by-side dual floating cards (e.g. T10 AR7 `#5 Five-Year Plan` at x~0.70 beside
+    # `#63 Colonial Rear Guards` at x~0.79) by x-center so two adjacent cards never merge into a bogus match!
+    # When two side-by-side cards appear, prioritize the RIGHT card (the newly triggered secondary event)
+    # and then the LEFT card (the primary played card).
+    def _match_box_group(grp: list[tuple[str, float, list[float]]]) -> tuple[int, str] | None:
+        clean_lines: list[str] = []
+        for t, _sc, _cxy in grp:
+            s = t.strip()
+            sf = re.sub(r"[^a-z]", "", s.lower())
+            if not sf or sf in ("earlywar", "midwar", "latewar", "optional", "event"):
                 continue
-            m = match_card_title(cand, min_score=0.72 if win == 1 else 0.70)
-            if m is not None:
-                return int(m[0]), str(m[1])
-    joined = " ".join(clean_lines or [t for t, _, _ in boxes])
-    m = match_card_title(joined, min_score=0.65)
-    if m is not None:
-        return int(m[0]), str(m[1])
-    return None
+            clean_lines.append(s)
+        for win in (1, 2, 3):
+            for i in range(max(0, len(clean_lines) - win + 1)):
+                cand = " ".join(clean_lines[i : i + win])
+                if len(cand) > 64:
+                    continue
+                m = match_card_title(cand, min_score=0.72 if win == 1 else 0.70)
+                if m is not None:
+                    return int(m[0]), str(m[1])
+        joined = " ".join(clean_lines or [t for t, _, _ in grp])
+        m = match_card_title(joined, min_score=0.68)
+        if m is not None:
+            return int(m[0]), str(m[1])
+        return None
+
+    xs = [float(cxy[0]) for _t, _sc, cxy in boxes]
+    if len(boxes) >= 2 and (max(xs) - min(xs)) >= 0.055:
+        mid_x = 0.5 * (min(xs) + max(xs))
+        left_grp = [b for b in boxes if float(b[2][0]) <= mid_x]
+        right_grp = [b for b in boxes if float(b[2][0]) > mid_x]
+        for grp in (right_grp, left_grp):
+            if grp:
+                hit = _match_box_group(grp)
+                if hit is not None:
+                    return hit
+    return _match_box_group(boxes)
 
 
 def is_map_influence_prompt(top_txt: str) -> bool:
