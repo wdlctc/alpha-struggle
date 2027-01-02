@@ -310,8 +310,8 @@ class _TurnHistoryEncoder(nn.Module):
         )
         e_cont = self.cont_proj(cont)
 
-        x = e_pos + e_mode + e_cont + e_card + e_country + e_region
-        tok = self.norm(x + self.fuse(x))
+        x = (e_pos + e_mode) + (e_cont + e_card + e_country + e_region).to(dtype)
+        tok = self.norm(x + self.fuse(x).to(dtype))
         return tok, valid
 
 
@@ -641,7 +641,7 @@ class AlphaStruggleNet(nn.Module):
         country_e = self.board_feat_proj(board) + self.kind_emb.weight[KIND_COUNTRY].view(1, 1, -1)
         c_id: torch.Tensor | None = None
         if self.cfg.use_entity_identities or self.cfg.use_turn_history:
-            c_id = self.country_id_emb.weight + self.country_content_proj(self.country_content.to(dtype))
+            c_id = self.country_id_emb.weight.to(dtype) + self.country_content_proj(self.country_content.to(dtype)).to(dtype)
         if self.cfg.use_entity_identities:
             assert c_id is not None
             country_e = country_e + c_id.unsqueeze(0)
@@ -663,7 +663,7 @@ class AlphaStruggleNet(nn.Module):
         card_e = self.card_feat_proj(cards) + self.kind_emb.weight[KIND_CARD].view(1, 1, -1)
         k_id: torch.Tensor | None = None
         if self.cfg.use_entity_identities or self.cfg.use_turn_history:
-            k_id = self.card_id_emb.weight + self.card_content_proj(self.card_content.to(dtype))
+            k_id = self.card_id_emb.weight.to(dtype) + self.card_content_proj(self.card_content.to(dtype)).to(dtype)
         if self.cfg.use_entity_identities:
             assert k_id is not None
             card_e = card_e + k_id.unsqueeze(0)
