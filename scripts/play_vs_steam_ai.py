@@ -3281,11 +3281,13 @@ def _align_shadow_to_us_event(
             or (hud.get("ar") is not None and int(hud["ar"]) < int(shadow.get("ar", 1)))
         ):
             return False
-        ev_cid = ev_cid_hint
+        ev_cid: int | None = ev_cid_hint if ev_cid_hint in (10, 49) else None
         if ev_cid is None:
             ev_info = read_floating_event_card(perceptor, frame)
-            if ev_info is not None:
+            if ev_info is not None and int(ev_info[0]) not in us_hand_ids:
                 ev_cid = int(ev_info[0])
+        if ev_cid is None and ev_cid_hint is not None:
+            ev_cid = ev_cid_hint
         if ev_cid is None:
             # Check bottom Game Log tab subtitle for current USSR AR
             live_ar = int(hud["ar"]) if hud.get("ar") is not None else int(shadow.get("ar", 1))
@@ -6041,7 +6043,11 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     continue
                 _map_ev_hint = (
                     int(last_headline_preview_cid[1])
-                    if (last_headline_preview_cid is not None and int(last_headline_preview_cid[0]) == int(shadow.get("turn", 0)))
+                    if (
+                        shadow.get("phase") == "HEADLINE"
+                        and last_headline_preview_cid is not None
+                        and int(last_headline_preview_cid[0]) == int(shadow.get("turn", 0))
+                    )
                     else None
                 )
                 if _align_shadow_to_us_event(
