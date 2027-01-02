@@ -3804,7 +3804,7 @@ def _resolve_unexpected_discard_prompt(
     time.sleep(0.55)
     f_after = _capture_raw(hud_url)
     if f_after is not None:
-        r_items = ocr_roi(perceptor, f_after, [0.65, 0.22, 0.99, 0.75])
+        r_items = ocr_roi(perceptor, f_after, [0.75, 0.22, 0.99, 0.75])
         btn = match_event_choice_button(r_items, "event_confirm_card")
         if btn is not None:
             _req(f"{hud_url}/api/click_norm", {"nx": btn[1][0], "ny": btn[1][1], "label": f"Confirm {btn[0]}"})
@@ -4647,7 +4647,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 f_after = _capture_raw(hud_url)
                 confirmed = False
                 if f_after is not None:
-                    r_items = ocr_roi(perceptor, f_after, [0.65, 0.22, 0.99, 0.75])
+                    r_items = ocr_roi(perceptor, f_after, [0.75, 0.22, 0.99, 0.75])
                     btn = match_event_choice_button(r_items, "event_confirm_card")
                     if btn is not None:
                         if not _confirm_btn_matches_card(btn[0], pick_cid):
