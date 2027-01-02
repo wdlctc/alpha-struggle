@@ -3383,6 +3383,23 @@ def run_ussr_vs_steam_ai(
                 and "waitingforopponent" not in top_flat
                 and ("selectuseforoperations" in top_flat or "selectuseforeventcard" in top_flat)
             ):
+                # Mirror US T8 AR7 #98 Aldrich Ames fix: if US has a forced sole CONFIRM_DONE / PASS substep
+                # (0 legal discardable cards/targets), auto-commit that forced PASS to hand control back to USSR!
+                try:
+                    _leg_us_fc = (_req(f"{engine_url}/legal_actions") or {}).get("actions") or []
+                    if len(_leg_us_fc) == 1 and _leg_us_fc[0].get("ui_intent") == "confirm_done":
+                        _rec_us_fc = _req(
+                            f"{engine_url}/commit_action",
+                            {"flat_action_id": int(_leg_us_fc[0]["flat_action_id"])},
+                        )["record"]
+                        print(
+                            f"[vs_ai_ussr] Auto-committed forced sole US CONFIRM_DONE (rcid={shadow.get('resolving_card_id', 0)}) -> {_rec_us_fc['action_name']} (VP={_rec_us_fc['vp']}, DEFCON={_rec_us_fc['defcon']})",
+                            flush=True,
+                        )
+                        waits = 0
+                        continue
+                except Exception:
+                    pass
                 excl_flt = _era_excluded_card_ids(int(shadow["turn"]))
                 flt_items = ocr_roi(perceptor, frame, [0.64, 0.66, 0.80, 0.83])
                 flt_txt = " ".join(t for t, _, _ in flt_items)

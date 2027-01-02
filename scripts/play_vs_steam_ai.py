@@ -5308,6 +5308,24 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 rec_w = _req(f"{engine_url}/commit_die_roll", {"roller_die": 3, "opp_die": 3})["record"]
                 print(f"[vs_ai] Auto-completed resolved USSR event die before 'Select Use' -> {rec_w['action_name']}", flush=True)
                 shadow = _req(f"{engine_url}/summary")
+            # If USSR has a forced sole CONFIRM_DONE / PASS substep (e.g. T8 AR7 #98 Aldrich Ames Remix
+            # played EVENT_FIRST when US has 0 discardable cards left besides China Card!), auto-commit that
+            # deterministic forced PASS in shadow so control hands straight back to US SELECT_OP_MODE!
+            if shadow["decision_player"] == "USSR" and not shadow.get("waiting_for_die"):
+                try:
+                    _leg_u_fc = (_req(f"{engine_url}/legal_actions") or {}).get("actions") or []
+                    if len(_leg_u_fc) == 1 and _leg_u_fc[0].get("ui_intent") == "confirm_done":
+                        _rec_u_fc = _req(
+                            f"{engine_url}/commit_action",
+                            {"flat_action_id": int(_leg_u_fc[0]["flat_action_id"])},
+                        )["record"]
+                        print(
+                            f"[vs_ai] Auto-committed forced sole USSR CONFIRM_DONE (rcid={shadow.get('resolving_card_id', 0)}) -> {_rec_u_fc['action_name']} (VP={_rec_u_fc['vp']}, DEFCON={_rec_u_fc['defcon']})",
+                            flush=True,
+                        )
+                        shadow = _req(f"{engine_url}/summary")
+                except Exception:
+                    pass
             # If USSR played a card granting US free Ops (e.g. CIA Created* #26 or Missile Envy #49 stealing a USSR card), hand off to shadow US SELECT_OP_MODE first!
             if shadow["decision_player"] == "USSR":
                 if _align_shadow_to_us_event(
