@@ -17,7 +17,9 @@ from alpha_struggle.steam_bridge.perception import ScreenPerceptor, match_card_t
 from alpha_struggle.steam_bridge.shadow_sync import COUNTRIES_BY_ID
 
 
-def ocr_roi(perceptor: ScreenPerceptor, frame: np.ndarray, roi: list[float]) -> list[tuple[str, float, list[float]]]:
+def ocr_roi(perceptor: ScreenPerceptor | None, frame: np.ndarray, roi: list[float]) -> list[tuple[str, float, list[float]]]:
+    if perceptor is None:
+        return []
     boxes = perceptor.ocr_roi(frame, roi)
     return [
         (b.text.strip(), float(b.score), [round(float(b.center_norm[0]), 4), round(float(b.center_norm[1]), 4)])

@@ -329,6 +329,59 @@ def _read_grain_sales_stolen_card(
         "commityourdecision",
     )
 
+    _map_country_noise = {
+        "france",
+        "pakistan",
+        "israel",
+        "egypt",
+        "india",
+        "panama",
+        "cuba",
+        "vietnam",
+        "korea",
+        "nkorea",
+        "skorea",
+        "northkorea",
+        "southkorea",
+        "egermany",
+        "wgermany",
+        "eastgermany",
+        "westgermany",
+        "poland",
+        "austria",
+        "italy",
+        "greece",
+        "turkey",
+        "iran",
+        "iraq",
+        "syria",
+        "libya",
+        "japan",
+        "taiwan",
+        "burma",
+        "thailand",
+        "malaysia",
+        "indonesia",
+        "australia",
+        "mexico",
+        "brazil",
+        "argentina",
+        "chile",
+        "venezuela",
+        "colombia",
+        "nigeria",
+        "zaire",
+        "angola",
+        "southafrica",
+        "europe",
+        "asia",
+        "africa",
+        "southamerica",
+        "centralamerica",
+        "middleeast",
+        "southeastasia",
+    }
+
     def _match_lines_window(ocr_items: list[tuple[str, float, list[float]]]) -> int | None:
         clean_lines: list[str] = []
         for t, _sc, _cxy in ocr_items:
@@ -336,7 +389,7 @@ def _read_grain_sales_stolen_card(
             if not s or len(s) > 48:
                 continue
             sf = re.sub(r"[^a-z]", "", s.lower())
-            if not sf or any(b in sf for b in _boilerplate):
+            if not sf or sf in _map_country_noise or any(b in sf for b in _boilerplate):
                 continue
             clean_lines.append(s)
         # Try exact/single-line title match first, then 2-line and 3-line adjacent windows (handles wrapped titles!)
@@ -368,16 +421,23 @@ def _read_grain_sales_stolen_card(
     gs_fl = read_floating_event_card(perceptor, frame)
     if gs_fl is not None and int(gs_fl[0]) not in excluded:
         return int(gs_fl[0])
-    # 3. Centered / left-shifted card preview [0.16..0.82, 0.12..0.62] ONLY when a card preview overlay is
-    #    actually present (either has_center_card_preview or an explicit card header like EARLY/MID/LATE WAR) —
-    #    NEVER match bare world-map country labels ('Pakistan'+'India' -> false Indo-Pakistani War #24)!
+    # 3. Centered / left-shifted card preview ONLY when a card preview overlay is actually present
+    #    (either has_center_card_preview or an explicit card header like EARLY/MID/LATE WAR).
+    #    Scan the TIGHT center card preview box [0.34..0.68, 0.12..0.62] FIRST so surrounding world-map
+    #    labels ('France' -> #17, 'Pakistan' -> #24, 'Eastern Europe' -> #29) can never hijack the preview!
     has_preview = has_center_card_preview(frame)
+    _hdr_keys = ("earlywar", "midwar", "latewar", "optionalcard", "maynotbe", "notbeheld", "notbehelo")
+    if has_preview:
+        c_tight = ocr_roi(perceptor, frame, [0.34, 0.12, 0.68, 0.62])
+        hit_tight = _match_lines_window(c_tight)
+        if hit_tight is not None:
+            return hit_tight
     roi_gs = [0.16, 0.12, 0.82, 0.62] if has_preview else [0.22, 0.12, 0.72, 0.60]
     c_gs = ocr_roi(perceptor, frame, roi_gs)
     if has_preview or any(
         k in re.sub(r"[^a-z]", "", t.lower())
         for t, _, _ in c_gs
-        for k in ("earlywar", "midwar", "latewar", "optionalcard", "maynotbe", "notbeheld", "notbehelo")
+        for k in _hdr_keys
     ):
         hit_c = _match_lines_window(c_gs)
         if hit_c is not None:
@@ -2807,9 +2867,14 @@ def _align_shadow_to_us_event(
             if us_hl_id is not None:
                 excluded.add(us_hl_id)
             live_ar_align = int(hud.get("ar") or 0)
-            ussr_hl_cid = (
-                ev_cid_hint
-                if (ev_cid_hint is not None and ev_cid_hint not in excluded and live_ar_align == 0)
+            # ALWAYS read live on-screen Headline sources (bottom Headline tab, top-right USSR Headline
+            # thumbnail, floating card dock) FIRST; only fall back to `ev_cid_hint` (cached preview) if
+            # live OCR finds nothing! A stale/misread cached preview (e.g. #29 East European Unrest)
+            # must NEVER override the live revealed USSR Headline card (#33 De-Stalinization*)!
+            ussr_hl_cid: int | None = None
+            _hl_hint_fallback = (
+                int(ev_cid_hint)
+                if (ev_cid_hint is not None and int(ev_cid_hint) not in excluded and live_ar_align == 0)
                 else None
             )
             # When Steam is ALREADY in AR1+ while shadow is still in HEADLINE (e.g. USSR headlined #49
@@ -2901,6 +2966,8 @@ def _align_shadow_to_us_event(
                             break
                     if ussr_hl_cid is not None:
                         break
+            if ussr_hl_cid is None and _hl_hint_fallback is not None:
+                ussr_hl_cid = _hl_hint_fallback
             # Special case: when US headlined #49 Missile Envy and Playdek's zoomed preview or floating dock
             # already reveals the card USSR gave to US (e.g. #28 Suez Crisis / #56 Muslim Revolution), ensure
             # that stolen card is in USSR's shadow hand AND cap other USSR cards <= its Ops BEFORE committing
