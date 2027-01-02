@@ -17,6 +17,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from .card_tracker import PublicCardBeliefTracker
 from .engine_loader import PROJECT_ROOT, ensure_deepstruggle_on_path, load_ts_engine
@@ -223,6 +224,7 @@ def evaluate_vs_ladder_opponent_batched(
     temperature: float = 1.0,
     model_obs_features: int = 0,
     max_steps: int = 2500,
+    ddp: bool = False,
 ) -> EvalResult:
     """Fast vectorized paired-seed match: `2 * num_seed_pairs` games (US & USSR on every seed)."""
     ts = load_ts_engine()
@@ -232,15 +234,28 @@ def evaluate_vs_ladder_opponent_batched(
     opponent.model.eval()
 
     # Build paired game schedule: (seed, model_is_us)
-    schedule: list[tuple[int, bool]] = []
+    full_schedule: list[tuple[int, bool]] = []
     for k in range(num_seed_pairs):
         s = seed_offset + k
-        schedule.append((s, True))
-        schedule.append((s, False))
+        full_schedule.append((s, True))
+        full_schedule.append((s, False))
+
+    ddp_active = bool(ddp) and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    if ddp_active:
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        schedule = full_schedule[rank::world_size]
+    else:
+        schedule = full_schedule
 
     n_total = len(schedule)
-    n_envs = min(batch_envs, n_total)
-    runner = ts.VectorizedBatchRunner(n_envs, seed_offset)
+    n_global_total = len(full_schedule)
+    if n_total > 0:
+        n_envs = min(batch_envs, n_total)
+        runner = ts.VectorizedBatchRunner(n_envs, seed_offset)
+    else:
+        n_envs = 0
+        runner = None
 
     # Active game state per slot
     slot_active = np.zeros(n_envs, dtype=bool)
@@ -338,20 +353,41 @@ def evaluate_vs_ladder_opponent_batched(
     if was_training:
         model.train()
 
+    if ddp_active:
+        vec = torch.tensor(
+            [float(us_wins), float(ussr_wins), float(sum(turns)), float(len(turns))],
+            dtype=torch.float64,
+            device=dev,
+        )
+        dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+        us_wins = float(vec[0].item())
+        ussr_wins = float(vec[1].item())
+        mean_end_turn = float(vec[2].item()) / max(float(vec[3].item()), 1.0)
+        gathered_reasons: list[dict[str, int] | None] = [None] * dist.get_world_size()
+        dist.all_gather_object(gathered_reasons, dict(reasons))
+        merged_reasons: Counter[str] = Counter()
+        for r_dict in gathered_reasons:
+            if r_dict:
+                merged_reasons.update(r_dict)
+        final_reasons = dict(merged_reasons)
+    else:
+        mean_end_turn = float(np.mean(turns)) if turns else 0.0
+        final_reasons = dict(reasons)
+
     total_wins = us_wins + ussr_wins
-    wr = total_wins / max(n_total, 1)
-    lo, hi = wilson_ci(total_wins, n_total)
+    wr = total_wins / max(n_global_total, 1)
+    lo, hi = wilson_ci(total_wins, n_global_total)
     return EvalResult(
         opponent=opponent.label,
-        games=n_total,
+        games=n_global_total,
         wins=total_wins,
         win_rate=wr,
         ci_low=lo,
         ci_high=hi,
         us_win_rate=us_wins / max(num_seed_pairs, 1),
         ussr_win_rate=ussr_wins / max(num_seed_pairs, 1),
-        mean_end_turn=float(np.mean(turns)) if turns else 0.0,
-        ending_reasons=dict(reasons),
+        mean_end_turn=mean_end_turn,
+        ending_reasons=final_reasons,
     )
 
 
@@ -366,6 +402,7 @@ def evaluate_ladder_rung(
     model_obs_features: int = 0,
     cache_dir: Path = DEFAULT_CACHE_DIR,
     search_cfg: SearchConfig | None = None,
+    ddp: bool = False,
 ) -> tuple[LadderRung, EvalResult]:
     """Evaluate `model` against a named rung from `LADDER_CATALOG`."""
     if rung_id not in LADDER_CATALOG:
@@ -400,5 +437,6 @@ def evaluate_ladder_rung(
         batch_envs=batch_envs,
         greedy=greedy,
         model_obs_features=model_obs_features,
+        ddp=ddp,
     )
     return rung, res

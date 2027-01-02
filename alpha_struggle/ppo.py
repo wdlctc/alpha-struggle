@@ -54,6 +54,8 @@ class PPOConfig:
     ema_warmup_steps: int = 50
     use_bf16: bool = True
     compile_model: bool = False
+    # Zero-math-change MLSys Dynamo fix: drop trailing incomplete accum chunk for constant compiled shapes
+    drop_incomplete_accum_chunks: bool = False
 
 
 def _standardize_advantages(
@@ -158,6 +160,11 @@ class AsymmetricPPOLearner:
         use_amp = self.amp_dtype is not None and self.device.type == "cuda"
         mb_size = min(self.cfg.minibatch_size, N_sync)
         accum = max(1, int(self.cfg.grad_accum_steps))
+        group_size = mb_size * accum
+        if self.cfg.drop_incomplete_accum_chunks and N_sync >= group_size:
+            N_eff = (N_sync // group_size) * group_size
+        else:
+            N_eff = N_sync
 
         # Pre-stage entire rank rollout batch to device ONCE (~300 MiB for 19k steps) so
         # multi-epoch minibatch indexing runs at HBM bandwidth instead of repeated pageable H2D copies.
@@ -203,15 +210,15 @@ class AsymmetricPPOLearner:
         early_stopped = False
 
         for _epoch in range(self.cfg.ppo_epochs):
-            perm = torch.randperm(N, device=self.device)[:N_sync]
+            perm = torch.randperm(N, device=self.device)[:N_eff]
             self.optimizer.zero_grad(set_to_none=True)
             epoch_kl_sum = torch.zeros((), device=self.device, dtype=torch.float32)
             epoch_mbs = 0
 
-            n_chunks = (N_sync + mb_size - 1) // mb_size
+            n_chunks = (N_eff + mb_size - 1) // mb_size
             for step_idx in range(n_chunks):
                 lo = step_idx * mb_size
-                hi = min(N_sync, lo + mb_size)
+                hi = min(N_eff, lo + mb_size)
                 idx = perm[lo:hi]
 
                 obs = b_obs.index_select(0, idx)

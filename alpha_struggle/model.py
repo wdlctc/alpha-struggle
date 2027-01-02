@@ -151,6 +151,8 @@ class ModelConfig:
     use_card_belief: bool = False
     # Upgraded per-card factored opponent-hand prediction head reading [card_repr[c], glob_repr] (v7)
     use_per_card_opp_hand_head: bool = False
+    # Zero-math-change MLSys Dynamo fix: symmetric us_net & ussr_net towers prevent cache_size_limit fallback
+    use_tower_net: bool = False
 
 
 class _CandidateScorer(nn.Module):
@@ -245,6 +247,24 @@ class AlphaStruggleNet(nn.Module):
         self.cfg = cfg or ModelConfig()
         tables = tables or build_static_content_tables()
         d = self.cfg.d_model
+
+        # Optional torch.compile callable for _forward_single (set via enable_compile(); never in state_dict)
+        self._compiled_forward_single = None
+
+        # Zero-math-change Dynamo fix: lightweight symmetric router owning identical us_net and ussr_net towers
+        self._is_router = bool(self.cfg.side_split and self.cfg.use_tower_net)
+        if self._is_router:
+            single_cfg = replace(self.cfg, side_split=False, use_tower_net=False)
+            self.us_net: AlphaStruggleNet | None = AlphaStruggleNet(single_cfg, tables=tables)
+            self.ussr_net: AlphaStruggleNet | None = AlphaStruggleNet(single_cfg, tables=tables)
+            self.ussr_net.load_state_dict(self.us_net.state_dict(), strict=True)
+            if self.cfg.use_hl_gauss:
+                self.register_buffer("hl_edges", self.us_net.hl_edges.clone(), persistent=False)
+                self.register_buffer("hl_centers", self.us_net.hl_centers.clone(), persistent=False)
+                self.hl_sigma = self.us_net.hl_sigma
+            return
+
+        self.us_net = None
 
         # Register static content buffers
         self.register_buffer("country_content", torch.from_numpy(tables.country_table), persistent=False)
@@ -384,9 +404,9 @@ class AlphaStruggleNet(nn.Module):
             else:
                 self.opp_hand_head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, NUM_CARDS))
 
-        # Optional dedicated USSR twin tower (`self` handles US rows, `self.ussr_net` handles USSR rows)
+        # Legacy side_split mode (`use_tower_net=False`): `self` handles US rows, `self.ussr_net` handles USSR rows
         if self.cfg.side_split:
-            ussr_cfg = replace(self.cfg, side_split=False)
+            ussr_cfg = replace(self.cfg, side_split=False, use_tower_net=False)
             self.ussr_net: AlphaStruggleNet | None = AlphaStruggleNet(ussr_cfg, tables=tables)
             # Clone US initial weights so step-0 US and USSR are identical functions
             us_sd = {k: v for k, v in self.state_dict().items() if not k.startswith("ussr_net.")}
@@ -394,15 +414,24 @@ class AlphaStruggleNet(nn.Module):
         else:
             self.ussr_net = None
 
-        # Optional torch.compile callable for _forward_single (set via enable_compile(); never in state_dict)
-        self._compiled_forward_single = None
-
     def enable_compile(self) -> None:
         """Compile single-tower forward path(s) for training without altering state_dict keys.
 
         Keeps rollout/eval inference eager (variable small batch sizes avoid guard overhead),
         while fusing feature-engineering, Transformer, candidate scorer, and head ops in train().
         """
+        import torch._dynamo as dynamo
+
+        dynamo.config.cache_size_limit = max(dynamo.config.cache_size_limit, 64)
+        if self._is_router:
+            assert self.us_net is not None and self.ussr_net is not None
+            self.us_net._compiled_forward_single = torch.compile(
+                self.us_net._forward_single, dynamic=True
+            )
+            self.ussr_net._compiled_forward_single = torch.compile(
+                self.ussr_net._forward_single, dynamic=True
+            )
+            return
         self._compiled_forward_single = torch.compile(self._forward_single, dynamic=True)
         if self.ussr_net is not None:
             self.ussr_net._compiled_forward_single = torch.compile(
@@ -422,13 +451,62 @@ class AlphaStruggleNet(nn.Module):
         return any(key == s or key.endswith("." + s) for s in suffixes)
 
     def load_weights_from_shared(self, state_dict: dict[str, torch.Tensor]) -> bool:
-        """Load either a matching state_dict or expand a shared (`side_split=False`) checkpoint into both US & USSR towers.
+        """Load matching weights, expand shared -> side_split, or migrate legacy side_split <-> router `use_tower_net`.
 
-        Also supports function-preserving warm-start when enabling `use_card_defcon_features=True`
-        on top of an existing v1/v2/v3 checkpoint (newly added zero-init DEFCON projections stay 0).
+        Also supports function-preserving warm-start when enabling optional zero-init projections.
 
         Returns True if a shared checkpoint was expanded into both side towers, False otherwise.
         """
+        if self._is_router:
+            assert self.us_net is not None and self.ussr_net is not None
+            has_us = any(k.startswith("us_net.") for k in state_dict)
+            has_ussr = any(k.startswith("ussr_net.") for k in state_dict)
+            if has_us:
+                missing, unexpected = self.load_state_dict(state_dict, strict=False)
+                bad_missing = [k for k in missing if not self._is_optional_warm_start_key(k)]
+                if bad_missing or unexpected:
+                    raise RuntimeError(
+                        f"Router checkpoint key mismatch: missing={bad_missing}, unexpected={unexpected}"
+                    )
+                return False
+            if has_ussr:
+                # Legacy side_split (`self` = US, `ussr_net.` = USSR) -> router (`us_net.`, `ussr_net.`)
+                us_sd = {k: v for k, v in state_dict.items() if not k.startswith("ussr_net.")}
+                ussr_sd = {
+                    k[len("ussr_net."):]: v for k, v in state_dict.items() if k.startswith("ussr_net.")
+                }
+                for label, tower, sd_part in (("US", self.us_net, us_sd), ("USSR", self.ussr_net, ussr_sd)):
+                    missing, unexpected = tower.load_state_dict(sd_part, strict=False)
+                    bad_missing = [k for k in missing if not tower._is_optional_warm_start_key(k)]
+                    if bad_missing or unexpected:
+                        raise RuntimeError(
+                            f"Legacy side_split->router {label} tower mismatch: missing={bad_missing}, unexpected={unexpected}"
+                        )
+                return False
+            # Shared (`side_split=False`) -> router (`us_net.` + `ussr_net.`)
+            for label, tower in (("US", self.us_net), ("USSR", self.ussr_net)):
+                missing, unexpected = tower.load_state_dict(state_dict, strict=False)
+                bad_missing = [k for k in missing if not tower._is_optional_warm_start_key(k)]
+                if bad_missing or unexpected:
+                    raise RuntimeError(
+                        f"Shared->router {label} tower mismatch: missing={bad_missing}, unexpected={unexpected}"
+                    )
+            return True
+
+        if self.ussr_net is not None and any(k.startswith("us_net.") for k in state_dict):
+            # Router (`us_net.`, `ussr_net.`) -> legacy side_split (`self` + `ussr_net.`)
+            remapped = {
+                (k[len("us_net."):] if k.startswith("us_net.") else k): v
+                for k, v in state_dict.items()
+            }
+            missing, unexpected = self.load_state_dict(remapped, strict=False)
+            bad_missing = [k for k in missing if not self._is_optional_warm_start_key(k)]
+            if bad_missing or unexpected:
+                raise RuntimeError(
+                    f"Router->legacy side_split key mismatch: missing={bad_missing}, unexpected={unexpected}"
+                )
+            return False
+
         if self.ussr_net is not None and not any(k.startswith("ussr_net.") for k in state_dict):
             missing, unexpected = self.load_state_dict(state_dict, strict=False)
             bad_missing = [
@@ -793,13 +871,16 @@ class AlphaStruggleNet(nn.Module):
                 self, obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
             )
 
+        us_tower = self.us_net if self._is_router else self
+        assert us_tower is not None
+
         is_us = obs[:, GLOBAL_SLICE.start + 61] > 0.5
         i_us = torch.nonzero(is_us, as_tuple=False).squeeze(-1)
         i_ussr = torch.nonzero(~is_us, as_tuple=False).squeeze(-1)
 
         if i_ussr.numel() == 0:
             out = self._run_tower(
-                self, obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
+                us_tower, obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
             )
             if self.training:
                 zero_touch = sum(p.sum() for p in self.ussr_net.parameters()) * 0.0
@@ -811,9 +892,12 @@ class AlphaStruggleNet(nn.Module):
                 self.ussr_net, obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
             )
             if self.training:
-                zero_touch = sum(
-                    p.sum() for n, p in self.named_parameters() if not n.startswith("ussr_net.")
-                ) * 0.0
+                if self._is_router:
+                    zero_touch = sum(p.sum() for p in us_tower.parameters()) * 0.0
+                else:
+                    zero_touch = sum(
+                        p.sum() for n, p in self.named_parameters() if not n.startswith("ussr_net.")
+                    ) * 0.0
                 out["value_scalar"] = out["value_scalar"] + zero_touch
             return out
 
@@ -825,7 +909,7 @@ class AlphaStruggleNet(nn.Module):
         b_ussr = card_belief.index_select(0, i_ussr) if card_belief is not None else None
 
         out_us = self._run_tower(
-            self, obs.index_select(0, i_us), action_mask=m_us, opp_true_hand=p_us, card_belief=b_us
+            us_tower, obs.index_select(0, i_us), action_mask=m_us, opp_true_hand=p_us, card_belief=b_us
         )
         out_ussr = self._run_tower(
             self.ussr_net, obs.index_select(0, i_ussr), action_mask=m_ussr, opp_true_hand=p_ussr, card_belief=b_ussr

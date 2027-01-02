@@ -107,6 +107,7 @@ def main() -> None:
     eval_seed_pairs = int(train_cfg.get("eval_seed_pairs", 10))
     eval_batch_envs = int(train_cfg.get("eval_batch_envs", 50))
     eval_opponents = list(train_cfg.get("eval_opponents", ["heuristic"]))
+    eval_ddp_shard = bool(train_cfg.get("eval_ddp_shard", False))
     save_every = int(train_cfg.get("save_every", 50))
     # AlphaDefect plateau schedule: halve LR and double decisions_per_update at listed updates
     lr_halve_updates = set(int(u) for u in train_cfg.get("lr_halve_updates", []))
@@ -245,6 +246,41 @@ def main() -> None:
             with learner.ema.apply_to(learner.raw_model):
                 pool.add_checkpoint(learner.raw_model.state_dict(), update_step=u)
 
+        use_ddp_eval = bool(ddp and eval_ddp_shard and dist.is_initialized() and world_size > 1)
+        eval_metrics_row: dict[str, float] = {}
+        if eval_every > 0 and u % eval_every == 0 and (use_ddp_eval or is_main):
+            with learner.ema.apply_to(learner.raw_model):
+                for opp in eval_opponents:
+                    if opp in LADDER_CATALOG and LADDER_CATALOG[opp].kind == "hf_ladder":
+                        _rung, ev = evaluate_ladder_rung(
+                            learner.raw_model,
+                            rung_id=opp,
+                            num_seed_pairs=eval_seed_pairs,
+                            device=device,
+                            batch_envs=eval_batch_envs,
+                            greedy=True,
+                            model_obs_features=obs_features,
+                            ddp=use_ddp_eval,
+                        )
+                        if is_main:
+                            eval_metrics_row[f"eval/{opp}_wr"] = round(ev.win_rate, 4)
+                            eval_metrics_row[f"eval/{opp}_us_wr"] = round(ev.us_win_rate, 4)
+                            eval_metrics_row[f"eval/{opp}_ussr_wr"] = round(ev.ussr_win_rate, 4)
+                            print(f"[eval u={u}] {ev.format_summary()}", flush=True)
+                    elif is_main:
+                        ev = evaluate_against_opponent(
+                            learner.raw_model,
+                            opponent=opp,
+                            num_seed_pairs=eval_seed_pairs,
+                            device=device,
+                            greedy=True,
+                            obs_features=obs_features,
+                        )
+                        eval_metrics_row[f"eval/{opp}_wr"] = round(ev.win_rate, 4)
+                        eval_metrics_row[f"eval/{opp}_us_wr"] = round(ev.us_win_rate, 4)
+                        eval_metrics_row[f"eval/{opp}_ussr_wr"] = round(ev.ussr_win_rate, 4)
+                        print(f"[eval u={u}] {ev.format_summary()}", flush=True)
+
         if is_main:
             dps = (batch.stats["collected_decisions"] * world_size) / max(t_roll + t_upd, 1e-6)
             record = {
@@ -256,34 +292,8 @@ def main() -> None:
                 **upd_metrics,
                 **{f"roll/{k}": v for k, v in batch.stats.items() if k != "ending_reasons"},
                 **{f"pfsp/{k}": v for k, v in pool.summary().items()},
+                **eval_metrics_row,
             }
-
-            if eval_every > 0 and u % eval_every == 0:
-                with learner.ema.apply_to(learner.raw_model):
-                    for opp in eval_opponents:
-                        if opp in LADDER_CATALOG and LADDER_CATALOG[opp].kind == "hf_ladder":
-                            _rung, ev = evaluate_ladder_rung(
-                                learner.raw_model,
-                                rung_id=opp,
-                                num_seed_pairs=eval_seed_pairs,
-                                device=device,
-                                batch_envs=eval_batch_envs,
-                                greedy=True,
-                                model_obs_features=obs_features,
-                            )
-                        else:
-                            ev = evaluate_against_opponent(
-                                learner.raw_model,
-                                opponent=opp,
-                                num_seed_pairs=eval_seed_pairs,
-                                device=device,
-                                greedy=True,
-                                obs_features=obs_features,
-                            )
-                        record[f"eval/{opp}_wr"] = round(ev.win_rate, 4)
-                        record[f"eval/{opp}_us_wr"] = round(ev.us_win_rate, 4)
-                        record[f"eval/{opp}_ussr_wr"] = round(ev.ussr_win_rate, 4)
-                        print(f"[eval u={u}] {ev.format_summary()}", flush=True)
 
             with metrics_path.open("a", encoding="utf-8") as mf:
                 mf.write(json.dumps(record) + "\n")
