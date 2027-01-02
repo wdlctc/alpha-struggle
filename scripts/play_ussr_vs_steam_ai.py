@@ -2474,11 +2474,64 @@ def run_ussr_vs_steam_ai(
                     frame = f_al
                 last_aligned_turn_ar = t_ar_key
 
-            # Snapshot pre-Headline shadow -> step dummy US card -> query optimal USSR Headline -> restore snapshot!
+            # Snapshot pre-Headline shadow -> step real US revealed Headline (Space Box 4) or non-Scoring dummy -> query optimal USSR Headline -> restore snapshot!
             hl_ckpt = str(ROOT / "cache" / "ussr_pre_headline.json")
             _req(f"{engine_url}/save_checkpoint", {"path": hl_ckpt})
             us_legal = _req(f"{engine_url}/legal_actions")["actions"]
-            dummy_us = next((a for a in us_legal if a.get("ui_intent") == "select_card"), None)
+            ussr_hand_ids_hl = {int(c["card_id"]) for c in non_china}
+            revealed_us_hl_cid: int | None = None
+            if int(shadow.get("ussr_space") or 0) >= 4:
+                # Space Box 4 ("Opponent reveals Headline first"): read US's revealed Headline card from the
+                # top-left Headline thumbnail [0.08..0.22, 0.03..0.22] so AlphaStruggle sees US's actual Headline!
+                tl_lines = [t.strip() for t, _, _ in ocr_roi(perceptor, frame, [0.08, 0.03, 0.22, 0.22]) if t.strip()]
+                tl_cands: list[str] = []
+                if len(tl_lines) >= 2:
+                    tl_cands.append(" ".join(tl_lines))
+                    for i_tl in range(len(tl_lines) - 1):
+                        tl_cands.append(f"{tl_lines[i_tl]} {tl_lines[i_tl + 1]}")
+                tl_cands.extend(tl_lines)
+                _excl_us_hl = ussr_hand_ids_hl | _era_excluded_card_ids(cur_t)
+                for cand_tl in tl_cands:
+                    m_tl = _safe_match_card(cand_tl, min_score=0.68, excluded_ids=_excl_us_hl)
+                    if m_tl is not None:
+                        revealed_us_hl_cid = int(m_tl[0])
+                        break
+                if revealed_us_hl_cid is None:
+                    _tl_region_scoring = {
+                        "asia": 1,
+                        "europe": 2,
+                        "middleeast": 3,
+                        "centralamerica": 37,
+                        "southeastasia": 38,
+                        "africa": 79,
+                        "southamerica": 81,
+                    }
+                    for cand_tl in tl_cands:
+                        sc_tl = _tl_region_scoring.get(re.sub(r"[^a-z]", "", cand_tl.lower()))
+                        if sc_tl is not None and sc_tl not in _excl_us_hl:
+                            revealed_us_hl_cid = sc_tl
+                            break
+            dummy_us: dict[str, Any] | None = None
+            if revealed_us_hl_cid is not None:
+                ens_us = _req(f"{engine_url}/ensure_card_in_hand", {"side": "US", "card_id": revealed_us_hl_cid})
+                if ens_us.get("ok", True):
+                    us_legal = _req(f"{engine_url}/legal_actions")["actions"]
+                    dummy_us = next((a for a in us_legal if a.get("target_card_id") == revealed_us_hl_cid), None)
+                    if dummy_us is not None:
+                        print(
+                            f"[vs_ai_ussr] Space Box 4: using revealed US Headline #{revealed_us_hl_cid} ({CARDS_BY_ID.get(revealed_us_hl_cid, {}).get('name', '?')}) for USSR Headline query!",
+                            flush=True,
+                        )
+            if dummy_us is None:
+                us_hl_opts = [a for a in us_legal if a.get("ui_intent") == "select_card" and a.get("target_card_id") is not None]
+                us_hl_opts.sort(
+                    key=lambda a: (
+                        1 if int(a["target_card_id"]) in SCORING_CARD_IDS else 0,
+                        int((CARDS_BY_ID.get(int(a["target_card_id"])) or {}).get("ops", 4)),
+                        int(a["target_card_id"]),
+                    )
+                )
+                dummy_us = us_hl_opts[0] if us_hl_opts else next((a for a in us_legal if a.get("ui_intent") == "select_card"), None)
             chosen_hl_prop: dict[str, Any] | None = None
             try:
                 if dummy_us is not None:
@@ -3758,7 +3811,14 @@ def run_ussr_vs_steam_ai(
                 continue
             is_opp_hand_pick = rcid == 98 or "opponenthand" in top_flat or "fromopponent" in top_flat
             # If Playdek left the DISCARD or REMOVED tab open (e.g. right after SALT Negotiations!),
-            # switch back to PLAYER HAND before reading/clicking USSR hand cards!
+            # switch back to PLAYER HAND before reading/clicking USSR hand cards! Conversely, when USSR is
+            # actively picking from the Discard Pile (rcid == 43 SALT Negotiations), open the DISCARD tab first!
+            if not is_opp_hand_pick and rcid in (43, 85) and is_player_hand_tab_active(frame):
+                print(f"[vs_ai_ussr] Discard-pile event (rcid=#{rcid}) -> opening DISCARD tab (0.276, 0.798)", flush=True)
+                _req(f"{hud_url}/api/click_norm", {"nx": 0.276, "ny": 0.798, "label": "Open Discard Tab"})
+                time.sleep(0.6)
+                waits = 0
+                continue
             if not is_opp_hand_pick and rcid not in (43, 85) and not is_player_hand_tab_active(frame):
                 print("[vs_ai_ussr] Bottom tray is on DISCARD/REMOVED tab -> switching back to PLAYER HAND (0.115, 0.798)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.115, "ny": 0.798, "label": "Switch To Player Hand Tab"})
@@ -3809,32 +3869,33 @@ def run_ussr_vs_steam_ai(
             hit = next((c for c in clean_cards if int(c["card_id"]) == want_cid), None)
             if hit is None:
                 # Discard-pile or Opponent-hand event pickers (SALT #43 / Star Wars #85 / Aldrich Ames #98):
-                # NEVER overwrite USSR hand with discard/opponent cards! Pick the best visible card instead.
+                # STRICTLY NO blind highest-Ops or blind Pass fallback!
+                # For discard-pile pickers (SALT #43), scroll horizontally to locate AlphaStruggle's chosen card;
+                # if still missing after retries, pause cleanly rather than clicking a heuristic card or Pass!
                 if rcid in (43, 85) or is_opp_hand_pick:
-                    non_sc = [c for c in clean_cards if int(c["card_id"]) not in SCORING_CARD_IDS] or clean_cards
-                    if non_sc:
-                        non_sc.sort(key=lambda c: int((CARDS_BY_ID.get(int(c["card_id"])) or {}).get("ops", 0)), reverse=True)
-                        hit = non_sc[0]
-                        want_cid = int(hit["card_id"])
-                        want_name = str(hit.get("name", f"#{want_cid}"))
+                    if rcid in (43, 85) and waits < 6:
+                        _dir_x = (0.76, 0.24) if waits % 2 == 0 else (0.24, 0.76)
                         print(
-                            f"[vs_ai_ussr] Event card picker (rcid=#{rcid}, opp={is_opp_hand_pick}): choosing visible #{want_cid} ({want_name})",
+                            f"[vs_ai_ussr] Discard-pile card #{want_cid} ({want_name}) not visible yet (attempt {waits + 1}/6) -> scrolling DISCARD tray",
                             flush=True,
                         )
-                        legal_dp = _req(f"{engine_url}/legal_actions")["actions"]
-                        dp_match = next((a for a in legal_dp if a.get("target_card_id") == want_cid), None)
-                        if dp_match is not None:
-                            prop = {**prop, "flat_action_id": dp_match["flat_action_id"], "action_name": dp_match["action_name"]}
-                    else:
-                        mx, my = find_modal_confirm_xy(frame)
-                        _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": "Confirm Empty Event Pick"})
-                        _commit_legal(engine_url, lambda a: a.get("ui_intent") == "confirm_done", "Empty Event Pass") or _req(
-                            f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]}
-                        )
-                        steps += 1
-                        waits = 0
-                        time.sleep(0.75)
+                        _drag_norm(hud_url, _dir_x[0], 0.888, _dir_x[1], 0.888, duration=0.45, label="Scroll Discard Tray")
+                        time.sleep(0.85)
+                        waits += 1
                         continue
+                    if is_opp_hand_pick and waits < 5:
+                        print(
+                            f"[vs_ai_ussr] Opponent-hand card #{want_cid} ({want_name}) not visible yet (attempt {waits + 1}/5) -> retrying scan",
+                            flush=True,
+                        )
+                        waits += 1
+                        time.sleep(0.55)
+                        continue
+                    print(
+                        f"[vs_ai_ussr] Refusing blind heuristic/Pass fallback for event picker (rcid=#{rcid}, want=#{want_cid}) -> pausing cleanly!",
+                        flush=True,
+                    )
+                    return False
                 else:
                     # Close zoomed card preview if it is occluding the hand tray before re-scanning/failing.
                     # Use safe top-right margin (0.880, 0.165) instead of (0.500, 0.450) so closing a preview
