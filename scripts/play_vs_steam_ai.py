@@ -579,7 +579,8 @@ def _sync_live_hud_scalars(
             and (abs(cur_vp) - abs(lvp) == 10 or abs(lvp) == abs(cur_vp) // 10)
         )
         is_huge_vp_jump = abs(vp_delta) >= 6
-        needed_frames = 4 if (is_single_digit_drop or is_huge_vp_jump) else (3 if abs(vp_delta) >= 3 else 1)
+        is_sign_flip = (cur_vp * lvp) < 0
+        needed_frames = 4 if (is_single_digit_drop or is_huge_vp_jump or is_sign_flip) else (3 if abs(vp_delta) >= 3 else 1)
         if needed_frames > 1:
             same_pending = (
                 _PENDING_VP_JUMP_COUNT > 0
@@ -4368,10 +4369,19 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
         top_probe_txt = " ".join(t.lower() for t, _, _ in top_probe_items)
         top_probe_flat = re.sub(r"[^a-z]", "", top_probe_txt)
         fl_ev = read_floating_event_card(perceptor, frame) if (not is_player_hand_tab_active(frame) or has_center_card_preview(frame)) else None
+        # Guard against phantom #5 Five Year Plan RNG draws in shadow (e.g. shadow randomly discarded
+        # #85 Star Wars* from USSR's hand while Steam discarded a different card!): when the last US card
+        # in shadow history was #5 (Five Year Plan), NEVER enter discard-pile pick from shadow alone —
+        # require LIVE Steam confirmation (top prompt or floating card #43/#85)!
+        _recent_five_year_plan = any(
+            rec_h.get("side") == "US" and "SelectCard #5 " in str(rec_h.get("action_name", ""))
+            for rec_h in (shadow.get("history") or [])[-4:]
+        )
         is_shadow_discard_pick = (
             shadow.get("decision_player") == "US"
             and int(shadow.get("resolving_card_id") or 0) in (43, 85)
             and shadow.get("decision_type") == "SELECT_CARD"
+            and not _recent_five_year_plan
         )
         # Note: during US SALT (#43) / Star Wars (#85), Playdek displays a bright blue "Pass" button at
         # [0.86..0.98, 0.705..0.740] (`_has_colored_continue_btn == True`!). Only suppress discard-pile pick

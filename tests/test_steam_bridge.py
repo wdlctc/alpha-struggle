@@ -9976,6 +9976,58 @@ def test_headline_align_prefers_live_screen_over_stale_preview_hint_and_rejects_
     assert pvs._read_grain_sales_stolen_card(None, np.zeros((640, 1024, 3), dtype=np.uint8)) is None
 
 
+def test_vp_sign_flip_requires_4_frames_and_five_year_plan_phantom_discard_and_ussr_parity(monkeypatch):
+    """Exact Jan 1 match 153210 audit regressions (L91 & L1277) + USSR parity:
+    1. Small sign-flipping VP animation (+2 -> -2, delta=4) MUST require 4 frames (not 3!).
+    2. US Five Year Plan (#5) phantom shadow rcid=85 MUST NOT open DISCARD tab without live Steam prompt.
+    3. USSR driver removes blind Empty Event Pass / highest-Ops fallback on SALT (#43) / Aldrich Ames (#98),
+       opens DISCARD tab for SALT (#43), and supports Space Box 4 revealed US Headline."""
+    from pathlib import Path
+    from scripts import play_vs_steam_ai as pvs
+
+    # 1. Small sign flip (+2 -> -2) must be rejected for 3 frames and only sync on the 4th!
+    pvs._PENDING_VP_JUMP = None
+    pvs._PENDING_VP_DELTA = None
+    pvs._PENDING_VP_JUMP_COUNT = 0
+    pvs._PENDING_DEFCON_JUMP = None
+    synced: list[dict] = []
+
+    def _fake_req(url: str, body=None, method="POST"):
+        if url.endswith("/sync_scalars"):
+            synced.append(dict(body))
+            return {"changed": body}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    sh = {
+        "decision_player": "US",
+        "waiting_for_die": None,
+        "resolving_card_id": 0,
+        "vp": 2,
+        "defcon": 5,
+        "turn": 1,
+        "phase": "ACTION_ROUND",
+    }
+    hud_flip = {"vp": -2, "defcon": 5, "turn": 1, "ar": 2, "active_side": "US", "is_headline": False}
+    for _ in range(3):
+        pvs._sync_live_hud_scalars("http://eng", hud_flip, sh)
+    assert synced == [], f"3-frame sign flip (+2 -> -2) must be rejected, got {synced}"
+    pvs._sync_live_hud_scalars("http://eng", hud_flip, sh)
+    assert synced == [{"vp": -2}]
+
+    # 2 & 3. Structural guards in US and USSR drivers
+    root = Path(__file__).resolve().parents[1]
+    us_src = (root / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    ussr_src = (root / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "_recent_five_year_plan =" in us_src
+    assert "and not _recent_five_year_plan" in us_src
+    assert "Empty Event Pass" not in ussr_src  # zero blind Pass fallback on USSR side too!
+    assert "Refusing blind heuristic/Pass fallback for event picker" in ussr_src
+    assert "Space Box 4: using revealed US Headline #" in ussr_src
+    assert "Discard-pile event (rcid=#{rcid}) -> opening DISCARD tab" in ussr_src
+
+
+
 
 
 
