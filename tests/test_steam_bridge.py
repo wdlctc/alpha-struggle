@@ -9890,6 +9890,93 @@ def test_space_box4_headline_scoring_thumbnail_and_gamelog_vp_sync(monkeypatch):
     assert "Game Log exact VP sync ->" in ussr_src
 
 
+def test_headline_align_prefers_live_screen_over_stale_preview_hint_and_rejects_map_labels(monkeypatch):
+    """Exact Jan 1 T5 Grain Sales stall regression (logs/steam_ai_20270101_153210.log):
+    1. A stale/misread cached preview hint (`ev_cid_hint=29` East European Unrest) MUST NOT override
+       the live revealed USSR Headline card (`#33 De-Stalinization*`) read from top-right thumbnail / dock.
+    2. `_read_grain_sales_stolen_card` MUST reject bare world-map country labels ('France' -> #17,
+       'Pakistan' -> #24) and scan the tight center preview box [0.34..0.68, 0.12..0.62] first."""
+    from scripts import play_vs_steam_ai as pvs
+
+    committed: list[int] = []
+    ensured: list[int] = []
+
+    def _fake_req(url: str, body=None, timeout=10.0):
+        if url.endswith("/ensure_card_in_hand"):
+            ensured.append(int(body["card_id"]))
+            return {"ok": True}
+        if url.endswith("/legal_actions"):
+            return {
+                "actions": [
+                    {"flat_action_id": 28, "target_card_id": 29, "action_name": "SelectCard #29 (East European Unrest)"},
+                    {"flat_action_id": 32, "target_card_id": 33, "action_name": "SelectCard #33 (De-Stalinization)"},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            committed.append(int(body["flat_action_id"]))
+            return {"record": {"action_name": "SelectCard #33 (De-Stalinization)", "vp": 2, "defcon": 3}}
+        if url.endswith("/summary"):
+            return {
+                "phase": "HEADLINE",
+                "turn": 5,
+                "ar": 0,
+                "decision_player": "US",
+                "decision_type": "SELECT_CARD",
+                "resolving_card_id": 0,
+                "vp": 2,
+                "defcon": 3,
+                "is_terminal": False,
+                "us_hand": [{"id": 67}],
+                "history": [],
+            }
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    monkeypatch.setattr(
+        pvs,
+        "ocr_roi",
+        lambda perc, frame, roi: [("DE-STALINIZATION*", 0.95, [0.85, 0.09])] if roi == [0.78, 0.03, 0.92, 0.22] else [],
+    )
+    monkeypatch.setattr(pvs, "read_floating_event_card", lambda perc, frame: None)
+    monkeypatch.setattr(pvs, "_capture_raw", lambda hud_url: None)
+
+    shadow_hl = {
+        "phase": "HEADLINE",
+        "turn": 5,
+        "ar": 0,
+        "decision_player": "USSR",
+        "decision_type": "SELECT_CARD",
+        "resolving_card_id": 0,
+        "vp": 2,
+        "defcon": 3,
+        "us_hand": [{"id": 67}],
+        "history": [],
+    }
+    ok = pvs._align_shadow_to_us_event(
+        "http://hud",
+        "http://eng",
+        None,
+        np.zeros((640, 1024, 3), dtype=np.uint8),
+        {},
+        {"ar": 0},
+        shadow_hl,
+        ev_cid_hint=29,  # stale/misread preview hint!
+    )
+    assert ok is True
+    assert ensured == [33], f"Live top-right #33 must override stale hint #29, got {ensured}"
+    assert committed == [32]
+
+    # 2. Bare map labels ('France', 'Pakistan') must be rejected by _read_grain_sales_stolen_card
+    monkeypatch.setattr(pvs, "has_center_card_preview", lambda frame: True)
+    monkeypatch.setattr(
+        pvs,
+        "ocr_roi",
+        lambda perc, frame, roi: [("France", 0.95, [0.38, 0.23]), ("Pakistan", 0.95, [0.66, 0.38])],
+    )
+    assert pvs._read_grain_sales_stolen_card(None, np.zeros((640, 1024, 3), dtype=np.uint8)) is None
+
+
+
 
 
 
