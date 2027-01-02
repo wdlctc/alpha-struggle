@@ -10151,6 +10151,70 @@ def test_cia_created_dual_ops_gamelog_picks_ussr_influence_not_us_coup(monkeypat
     assert committed_modes == ["influence"], f"CIA Created* USSR OpMode must be influence (not US's coup!), got {committed_modes}"
 
 
+def test_reshuffle_sync_demotes_phantom_known_hands_and_clears_discard_for_us_and_ussr():
+    """Exact reshuffle audit regressions (US & USSR):
+    1. `_demote_phantom_reshuffle_reveals` demotes phantom `HAND_USSR_KNOWN` / `HAND_US_KNOWN` created
+       by `ts_engine`'s `reveal_both_hands()` during TURN_CLEANUP back to `UNKNOWN`, while preserving
+       cards that were genuinely KNOWN before TURN_CLEANUP (e.g. CIA Created* / Lone Gunman).
+    2. `ensure_card_in_hand` detects deck *RESHUFFLE* when an opponent plays a card from shadow's
+       `DISCARD_PILE` (outside SALT #43 / Star Wars #85) and clears ALL remaining `DISCARD_PILE` cards.
+    3. `sync_reshuffle()` clears `DISCARD_PILE` -> `DRAW_DECK` cleanly, wired to `/sync_reshuffle`
+       and triggered by explicit `*RESHUFFLE*` Headline Game Logs in both US and USSR drivers."""
+    from pathlib import Path
+    from alpha_struggle.steam_bridge.shadow_sync import _get_ts, ShadowEngineBridge
+
+    ts = _get_ts()
+    br = object.__new__(ShadowEngineBridge)
+    br.state = ts.GameState()
+    ts.Engine.init_game(br.state, 42)
+    br.autosave_path = None
+    st = br.state
+    st.turn = 7
+    st.current_phase = ts.Phase.HEADLINE
+    st.action_round = 0
+
+    # 1. Phantom reveal_both_hands() demotion preserves pre-existing known cards (#28) and demotes new phantoms (#5, #103, #23)
+    st.set_card_location(28, ts.CardLocation.HAND_USSR_KNOWN)   # genuinely known before T7 cleanup
+    st.set_card_location(5, ts.CardLocation.HAND_USSR_KNOWN)    # phantom from reveal_both_hands()
+    st.set_card_location(103, ts.CardLocation.HAND_USSR_KNOWN)  # phantom from reveal_both_hands()
+    st.set_card_location(23, ts.CardLocation.HAND_US_KNOWN)     # phantom US known from reveal_both_hands()
+    demoted = br._demote_phantom_reshuffle_reveals(pre_known_us=set(), pre_known_ussr={28})
+    assert sorted(demoted) == [5, 23, 103], f"Expected phantom [5, 23, 103] demoted, got {demoted}"
+    assert st.get_card_location(28) == ts.CardLocation.HAND_USSR_KNOWN
+    assert st.get_card_location(5) == ts.CardLocation.HAND_USSR_UNKNOWN
+    assert st.get_card_location(103) == ts.CardLocation.HAND_USSR_UNKNOWN
+    assert st.get_card_location(23) == ts.CardLocation.HAND_US_UNKNOWN
+
+    # 2. ensure_card_in_hand detects *RESHUFFLE* when opponent plays #50 from shadow DISCARD_PILE
+    st.set_card_location(50, ts.CardLocation.DISCARD_PILE)
+    st.set_card_location(4, ts.CardLocation.DISCARD_PILE)
+    st.set_card_location(79, ts.CardLocation.DISCARD_PILE)
+    res_ens = br.ensure_card_in_hand("USSR", 50)
+    assert res_ens.get("ok") is True
+    assert st.get_card_location(50) == ts.CardLocation.HAND_USSR_UNKNOWN
+    assert st.get_card_location(4) == ts.CardLocation.DRAW_DECK
+    assert st.get_card_location(79) == ts.CardLocation.DRAW_DECK
+
+    # 3. sync_reshuffle() explicitly clears remaining DISCARD_PILE -> DRAW_DECK
+    st.set_card_location(4, ts.CardLocation.DISCARD_PILE)
+    st.set_card_location(30, ts.CardLocation.DISCARD_PILE)
+    res_shuf = br.sync_reshuffle()
+    assert res_shuf["ok"] is True
+    assert sorted(res_shuf["cleared"]) == [4, 30]
+    assert st.get_card_location(4) == ts.CardLocation.DRAW_DECK
+    assert st.get_card_location(30) == ts.CardLocation.DRAW_DECK
+
+    # 4. Structural wiring in server + both US & USSR drivers
+    root = Path(__file__).resolve().parents[1]
+    srv_src = (root / "scripts" / "shadow_engine_server.py").read_text(encoding="utf-8")
+    us_src = (root / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    ussr_src = (root / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert 'parsed.path == "/sync_reshuffle"' in srv_src
+    assert "/sync_reshuffle" in us_src
+    assert "/sync_reshuffle" in ussr_src
+
+
+
 
 
 

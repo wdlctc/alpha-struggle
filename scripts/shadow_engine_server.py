@@ -114,6 +114,9 @@ def make_handler(bridge: ShadowEngineBridge, lock: threading.Lock):
                     elif parsed.path == "/sync_grain_sales_card":
                         res = bridge.sync_grain_sales_card(int(data["card_id"]))
                         self._send_json(res)
+                    elif parsed.path == "/sync_reshuffle":
+                        res = bridge.sync_reshuffle()
+                        self._send_json(res)
                     elif parsed.path == "/cancel_unavailable_space":
                         res = bridge.cancel_unavailable_space()
                         self._send_json(res)

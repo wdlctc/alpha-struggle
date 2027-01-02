@@ -914,6 +914,13 @@ def _sync_us_from_gamelog_lines(
     joined = " ".join(lines)
     low = joined.lower()
     flat = re.sub(r"[^a-z0-9]", "", low)
+    if summary.get("phase") == "HEADLINE" and modal_card_id is None and "reshuffle" in flat:
+        try:
+            res_shuf = _req(f"{engine_url}/sync_reshuffle", {})
+            if res_shuf.get("count"):
+                print(f"[vs_ai_ussr] Headline Game Log *RESHUFFLE* -> cleared {res_shuf['count']} stale DISCARD_PILE cards", flush=True)
+        except Exception:
+            pass
 
     # Match 37 T6 AR2 regression: detect US Quagmire trap-discard modals / Game Log entries BEFORE SelectCard
     # and BEFORE mode selection! A Quagmire discard NEVER triggers the discarded card's Event (e.g. #33
