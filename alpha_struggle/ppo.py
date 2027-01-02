@@ -181,6 +181,11 @@ class AsymmetricPPOLearner:
             if batch.card_belief is not None
             else None
         )
+        b_history = (
+            batch.turn_history.to(self.device, dtype=torch.float32, non_blocking=True)
+            if batch.turn_history is not None
+            else None
+        )
 
         # Optional late-stage linear entropy coefficient annealing
         ent_scale = 1.0
@@ -230,6 +235,7 @@ class AsymmetricPPOLearner:
                 rets = b_rets.index_select(0, idx)
                 is_macro = b_is_macro.index_select(0, idx)
                 belief = b_belief.index_select(0, idx) if b_belief is not None else None
+                history = b_history.index_select(0, idx) if b_history is not None else None
 
                 is_accum_boundary = ((step_idx + 1) % accum == 0) or (step_idx + 1 == n_chunks)
                 # Suppress DDP all-reduce on intermediate accumulation steps
@@ -246,6 +252,7 @@ class AsymmetricPPOLearner:
                             action_mask=masks,
                             opp_true_hand=opp_hands if self.raw_model.cfg.use_privileged_critic else None,
                             card_belief=belief,
+                            turn_history=history,
                         )
                         logits = out["logits"].float()
                         log_probs_all = F.log_softmax(logits, dim=-1)

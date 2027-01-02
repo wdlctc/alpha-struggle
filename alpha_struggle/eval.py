@@ -22,6 +22,7 @@ from .engine_loader import ensure_deepstruggle_on_path, load_ts_engine
 from .features import BASE_ACTION_SIZE, BASE_OBS_SIZE
 from .model import AlphaStruggleNet
 from .search import InformationSetTreeSearch, SearchConfig
+from .turn_history import TurnHistoryTracker
 
 
 def wilson_ci(wins: float, n: int, z: float = 1.959963984540054) -> tuple[float, float]:
@@ -82,6 +83,7 @@ def _select_model_flat_action(
     temperature: float = 1.0,
     obs_features: int = 0,
     tracker: PublicCardBeliefTracker | None = None,
+    history_tracker: TurnHistoryTracker | None = None,
 ) -> int:
     player = state.ctx().decision_player
     obs_np = np.asarray(
@@ -98,7 +100,13 @@ def _select_model_flat_action(
     if tracker is not None and getattr(model.cfg, "use_card_belief", False):
         b_np = tracker.update_and_get(obs_np[None, :])
         belief_t = torch.from_numpy(b_np).to(device)
-    acts, _logp, _val = model.act(obs_t, mask_t, greedy=greedy, temperature=temperature, card_belief=belief_t)
+    history_t = None
+    if history_tracker is not None and getattr(model.cfg, "use_turn_history", False):
+        h_np = history_tracker.update_and_get(obs_np[None, :])
+        history_t = torch.from_numpy(h_np).to(device)
+    acts, _logp, _val = model.act(
+        obs_t, mask_t, greedy=greedy, temperature=temperature, card_belief=belief_t, turn_history=history_t
+    )
     return int(acts.item())
 
 
@@ -150,6 +158,10 @@ def _play_single_game(
         opp_net is not None and getattr(opp_net.cfg, "use_card_belief", False)
     )
     tracker = PublicCardBeliefTracker(1) if need_tracker else None
+    need_history = getattr(model.cfg, "use_turn_history", False) or (
+        opp_net is not None and getattr(opp_net.cfg, "use_turn_history", False)
+    )
+    history_tracker = TurnHistoryTracker(1) if need_history else None
 
     steps = 0
     while not ts.Engine.is_terminal(state) and steps < max_steps:
@@ -163,12 +175,28 @@ def _play_single_game(
                 flat_act = searcher.select_action(state)
             else:
                 flat_act = _select_model_flat_action(
-                    ts, model, state, device=device, greedy=greedy, temperature=temperature, obs_features=obs_features, tracker=tracker
+                    ts,
+                    model,
+                    state,
+                    device=device,
+                    greedy=greedy,
+                    temperature=temperature,
+                    obs_features=obs_features,
+                    tracker=tracker,
+                    history_tracker=history_tracker,
                 )
             ts.Engine.step_flat(state, flat_act, auto_advance=True)
         elif opp_net is not None:
             flat_act = _select_model_flat_action(
-                ts, opp_net, state, device=device, greedy=greedy, temperature=temperature, obs_features=obs_features, tracker=tracker
+                ts,
+                opp_net,
+                state,
+                device=device,
+                greedy=greedy,
+                temperature=temperature,
+                obs_features=obs_features,
+                tracker=tracker,
+                history_tracker=history_tracker,
             )
             ts.Engine.step_flat(state, flat_act, auto_advance=True)
         else:

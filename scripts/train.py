@@ -184,6 +184,7 @@ def main() -> None:
         late_war_scenario_jitter=late_war_scenario_jitter,
         use_privileged_critic=model_cfg.use_privileged_critic,
         use_card_belief=model_cfg.use_card_belief,
+        use_turn_history=model_cfg.use_turn_history,
         device=device,
         amp_dtype=learner.amp_dtype,
     )

@@ -25,6 +25,7 @@ from .eval import EvalResult, evaluate_against_opponent, wilson_ci
 from .features import BASE_ACTION_SIZE, BASE_OBS_SIZE
 from .model import AlphaStruggleNet
 from .search import SearchConfig
+from .turn_history import TurnHistoryTracker
 
 HF_BASE_URL = "https://huggingface.co/mihaild/deepstruggle/resolve/main"
 DEFAULT_CACHE_DIR = PROJECT_ROOT / "cache" / "hf_ladder"
@@ -262,6 +263,7 @@ def evaluate_vs_ladder_opponent_batched(
     slot_model_is_us = np.zeros(n_envs, dtype=bool)
     slot_steps = np.zeros(n_envs, dtype=np.int32)
     tracker = PublicCardBeliefTracker(n_envs) if getattr(model.cfg, "use_card_belief", False) else None
+    history_tracker = TurnHistoryTracker(n_envs) if getattr(model.cfg, "use_turn_history", False) else None
     next_job = 0
 
     def assign_slot(slot: int) -> None:
@@ -283,6 +285,8 @@ def evaluate_vs_ladder_opponent_batched(
         runner.reset_game(slot, int(seed))
         if tracker is not None:
             tracker.reset_env(slot)
+        if history_tracker is not None:
+            history_tracker.reset_env(slot)
 
     for i in range(n_envs):
         assign_slot(i)
@@ -313,7 +317,18 @@ def evaluate_vs_ladder_opponent_batched(
             if tracker is not None:
                 b_np = tracker.update_and_get(obs[m_idx], env_indices=m_idx)
                 belief_t = torch.from_numpy(b_np).to(dev)
-            acts_t, _lp, _v = model.act(obs_t, mask_t, greedy=greedy, temperature=temperature, card_belief=belief_t)
+            history_t = None
+            if history_tracker is not None:
+                h_np = history_tracker.update_and_get(obs[m_idx], env_indices=m_idx)
+                history_t = torch.from_numpy(h_np).to(dev)
+            acts_t, _lp, _v = model.act(
+                obs_t,
+                mask_t,
+                greedy=greedy,
+                temperature=temperature,
+                card_belief=belief_t,
+                turn_history=history_t,
+            )
             actions_all[m_idx] = acts_t.cpu().numpy()
 
         o_idx = np.flatnonzero(is_opp_turn)

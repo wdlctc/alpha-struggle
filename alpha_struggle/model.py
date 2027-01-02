@@ -68,6 +68,11 @@ from .features import (
     select_attended_cards,
     split_raw_obs,
 )
+from .turn_history import (
+    HIST_NUM_MODES,
+    TURN_HISTORY_DIM,
+    TURN_HISTORY_SLOTS,
+)
 
 # Entity kind indices
 KIND_GLOBAL = 0
@@ -153,6 +158,9 @@ class ModelConfig:
     use_per_card_opp_hand_head: bool = False
     # Zero-math-change MLSys Dynamo fix: symmetric us_net & ussr_net towers prevent cache_size_limit fallback
     use_tower_net: bool = False
+    # Strictly-public within-turn Headline + Action-Round move history tokens (v9, cleared every turn)
+    use_turn_history: bool = False
+    turn_history_slots: int = TURN_HISTORY_SLOTS
 
 
 class _CandidateScorer(nn.Module):
@@ -235,6 +243,78 @@ class _PerCardOppHandHead(nn.Module):
         return self.out(h).squeeze(-1)  # (B, 110)
 
 
+class _TurnHistoryEncoder(nn.Module):
+    """Encodes up to `n_slots` (default 18 = 2 Headline + 16 AR) strictly-public within-turn events.
+
+    Reuses the backbone's card/country/region entity tables so Transformer attention immediately
+    aligns historical cards/countries/regions with live board and card tokens.
+    """
+
+    def __init__(self, d: int, n_slots: int = TURN_HISTORY_SLOTS):
+        super().__init__()
+        self.n_slots = int(n_slots)
+        self.slot_pos_emb = nn.Embedding(self.n_slots, d)
+        self.mode_emb = nn.Embedding(HIST_NUM_MODES, d)
+        self.cont_proj = nn.Linear(7, d)
+        self.unknown_card_vec = nn.Parameter(torch.zeros(1, d))
+        self.none_country_vec = nn.Parameter(torch.zeros(1, d))
+        self.none_region_vec = nn.Parameter(torch.zeros(1, d))
+        self.card_proj = nn.Linear(d, d, bias=False)
+        self.country_proj = nn.Linear(d, d, bias=False)
+        self.region_proj = nn.Linear(d, d, bias=False)
+        self.fuse = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, d))
+        self.norm = nn.LayerNorm(d)
+
+    def forward(
+        self,
+        turn_history: torch.Tensor,   # (B, S, 11)
+        card_table: torch.Tensor,     # (110, d)
+        country_table: torch.Tensor,  # (84, d)
+        region_table: torch.Tensor,   # (6, d)
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        S = turn_history.shape[1]
+        dtype = card_table.dtype
+        h = turn_history.to(dtype=dtype)
+
+        valid = h[..., 0] > 0.5  # (B, S)
+
+        # Clamped discrete lookups (fully torch.compile dynamic=True safe)
+        card_idx = turn_history[..., 4].round().long().clamp(0, NUM_CARDS)
+        mode_idx = turn_history[..., 5].round().long().clamp(0, HIST_NUM_MODES - 1)
+        country_idx = turn_history[..., 6].round().long().clamp(0, NUM_COUNTRIES)
+        region_idx = turn_history[..., 7].round().long().clamp(0, NUM_REGIONS)
+
+        card_lut = torch.cat([card_table, self.unknown_card_vec.to(dtype)], dim=0)
+        country_lut = torch.cat([country_table, self.none_country_vec.to(dtype)], dim=0)
+        region_lut = torch.cat([region_table, self.none_region_vec.to(dtype)], dim=0)
+
+        e_card = self.card_proj(F.embedding(card_idx, card_lut))
+        e_country = self.country_proj(F.embedding(country_idx, country_lut))
+        e_region = self.region_proj(F.embedding(region_idx, region_lut))
+        e_mode = self.mode_emb(mode_idx).to(dtype)
+
+        slot_ids = torch.arange(S, device=turn_history.device, dtype=torch.long)
+        e_pos = self.slot_pos_emb(slot_ids).to(dtype).unsqueeze(0)
+
+        cont = torch.stack(
+            [
+                h[..., 0],        # valid
+                h[..., 1],        # actor_is_me
+                h[..., 2],        # is_headline
+                h[..., 3] / 8.0,  # ar_num normalized
+                h[..., 8],        # delta_vp / 10
+                h[..., 9],        # delta_defcon / 5
+                h[..., 10],       # inf_net_swing / 10
+            ],
+            dim=-1,
+        )
+        e_cont = self.cont_proj(cont)
+
+        x = e_pos + e_mode + e_cont + e_card + e_country + e_region
+        tok = self.norm(x + self.fuse(x))
+        return tok, valid
+
+
 class AlphaStruggleNet(nn.Module):
     """AlphaDefect-style Entity-Record Transformer for Twilight Struggle."""
 
@@ -315,6 +395,12 @@ class AlphaStruggleNet(nn.Module):
         if self.cfg.use_card_belief:
             self.card_belief_proj = nn.Linear(CARD_BELIEF_DIM, d, bias=False)
             nn.init.zeros_(self.card_belief_proj.weight)
+        if self.cfg.use_turn_history:
+            self.turn_history_encoder: _TurnHistoryEncoder | None = _TurnHistoryEncoder(
+                d, n_slots=self.cfg.turn_history_slots
+            )
+        else:
+            self.turn_history_encoder = None
 
         # AlphaDefect-style identity-binding MLP before card-zone pooling (residual, zero-init out)
         self.bind_pool_in = nn.Linear(d, 2 * d)
@@ -439,6 +525,10 @@ class AlphaStruggleNet(nn.Module):
             )
 
     def _is_optional_warm_start_key(self, key: str) -> bool:
+        if self.cfg.use_turn_history and (
+            key.startswith("turn_history_encoder.") or ".turn_history_encoder." in key
+        ):
+            return True
         suffixes: list[str] = []
         if self.cfg.use_card_defcon_features:
             suffixes.extend(("card_defcon_proj.weight", "priv_defcon_proj.weight"))
@@ -538,6 +628,7 @@ class AlphaStruggleNet(nn.Module):
         action_mask: torch.Tensor | None,
         recycle_delta: dict[str, torch.Tensor] | None = None,
         card_belief: torch.Tensor | None = None,
+        turn_history: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         B = obs.shape[0]
         device = obs.device
@@ -548,8 +639,11 @@ class AlphaStruggleNet(nn.Module):
 
         # 1. Country entity embeddings (B, 84, d)
         country_e = self.board_feat_proj(board) + self.kind_emb.weight[KIND_COUNTRY].view(1, 1, -1)
-        if self.cfg.use_entity_identities:
+        c_id: torch.Tensor | None = None
+        if self.cfg.use_entity_identities or self.cfg.use_turn_history:
             c_id = self.country_id_emb.weight + self.country_content_proj(self.country_content.to(dtype))
+        if self.cfg.use_entity_identities:
+            assert c_id is not None
             country_e = country_e + c_id.unsqueeze(0)
         if self.cfg.use_consequences:
             conseq = compute_country_consequences(
@@ -567,8 +661,11 @@ class AlphaStruggleNet(nn.Module):
 
         # 3. Card entity embeddings for all 110 cards (B, 110, d)
         card_e = self.card_feat_proj(cards) + self.kind_emb.weight[KIND_CARD].view(1, 1, -1)
-        if self.cfg.use_entity_identities:
+        k_id: torch.Tensor | None = None
+        if self.cfg.use_entity_identities or self.cfg.use_turn_history:
             k_id = self.card_id_emb.weight + self.card_content_proj(self.card_content.to(dtype))
+        if self.cfg.use_entity_identities:
+            assert k_id is not None
             card_e = card_e + k_id.unsqueeze(0)
         card_defcon: torch.Tensor | None = None
         if self.cfg.use_card_defcon_features:
@@ -627,13 +724,29 @@ class AlphaStruggleNet(nn.Module):
         d_model = card_e.shape[-1]
         sal_card_e = torch.gather(card_e, 1, sal_idx.unsqueeze(-1).expand(-1, -1, d_model))  # (B, M, d)
 
-        # Concatenate full entity sequence: [Global(1), Regions(6), Countries(84), Pools(5), SalientCards(M)]
-        seq = torch.cat([glob_e, region_e, country_e, pool_e, sal_card_e], dim=1)  # (B, 96+M, d)
-
-        # Build key padding mask (True = padded/ignored)
+        # Concatenate full entity sequence:
+        # [Global(1), Regions(6), Countries(84), Pools(5), SalientCards(M), (optional) TurnHistory(S)]
         fixed_len = 1 + NUM_REGIONS + NUM_COUNTRIES + NUM_CARD_POOLS
-        pad_mask = torch.zeros(B, fixed_len + self.cfg.max_attended_cards, dtype=torch.bool, device=device)
-        pad_mask[:, fixed_len:] = ~sal_valid
+        if self.cfg.use_turn_history and self.turn_history_encoder is not None:
+            S = self.cfg.turn_history_slots
+            if turn_history is not None:
+                th_t = turn_history.to(device=device, dtype=dtype)
+            else:
+                th_t = torch.zeros(B, S, TURN_HISTORY_DIM, device=device, dtype=dtype)
+            assert k_id is not None and c_id is not None
+            hist_e, hist_valid = self.turn_history_encoder(
+                th_t, k_id, c_id, self.region_id_emb.weight.to(dtype)
+            )
+            seq = torch.cat([glob_e, region_e, country_e, pool_e, sal_card_e, hist_e], dim=1)
+            pad_mask = torch.zeros(
+                B, fixed_len + self.cfg.max_attended_cards + S, dtype=torch.bool, device=device
+            )
+            pad_mask[:, fixed_len : fixed_len + self.cfg.max_attended_cards] = ~sal_valid
+            pad_mask[:, fixed_len + self.cfg.max_attended_cards :] = ~hist_valid
+        else:
+            seq = torch.cat([glob_e, region_e, country_e, pool_e, sal_card_e], dim=1)  # (B, 96+M, d)
+            pad_mask = torch.zeros(B, fixed_len + self.cfg.max_attended_cards, dtype=torch.bool, device=device)
+            pad_mask[:, fixed_len:] = ~sal_valid
 
         enc = self.out_norm(self.encoder(seq, src_key_padding_mask=pad_mask))
 
@@ -642,7 +755,7 @@ class AlphaStruggleNet(nn.Module):
         reg_repr = enc[:, 1 : 1 + NUM_REGIONS, :]                           # (B, 6, d)
         c_start = 1 + NUM_REGIONS
         country_repr = enc[:, c_start : c_start + NUM_COUNTRIES, :]         # (B, 84, d)
-        sal_card_repr = enc[:, fixed_len:, :]                               # (B, M, d)
+        sal_card_repr = enc[:, fixed_len : fixed_len + self.cfg.max_attended_cards, :]  # (B, M, d)
 
         # Scatter encoded salient card representations back into (B, 110, d) out-of-place
         # Non-salient cards retain their pre-attention embedding (never legal as actions)
@@ -753,10 +866,13 @@ class AlphaStruggleNet(nn.Module):
         action_mask: torch.Tensor | None = None,
         opp_true_hand: torch.Tensor | None = None,
         card_belief: torch.Tensor | None = None,
+        turn_history: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Single-tower forward pass (used directly when `side_split=False` or on a single side's rows)."""
         base_mask = action_mask[:, :BASE_ACTION_SIZE] if action_mask is not None else None
-        enc = self._encode_public(obs, base_mask, card_belief=card_belief)
+        enc = self._encode_public(
+            obs, base_mask, card_belief=card_belief, turn_history=turn_history
+        )
         logits = self._score_candidates(enc)
 
         # Optional AlphaDefect-style recycling pass (no grad through pass 1, policy-only feedback)
@@ -778,7 +894,9 @@ class AlphaStruggleNet(nn.Module):
                 "card": self.rcy_card_proj(card_stat),
                 "country": self.rcy_country_proj(country_stat),
             }
-            enc = self._encode_public(obs, base_mask, recycle_delta=rec, card_belief=card_belief)
+            enc = self._encode_public(
+                obs, base_mask, recycle_delta=rec, card_belief=card_belief, turn_history=turn_history
+            )
             logits = self._score_candidates(enc)
 
         if base_mask is not None:
@@ -845,13 +963,22 @@ class AlphaStruggleNet(nn.Module):
         action_mask: torch.Tensor | None,
         opp_true_hand: torch.Tensor | None,
         card_belief: torch.Tensor | None = None,
+        turn_history: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         if tower.training and tower._compiled_forward_single is not None:
             return tower._compiled_forward_single(
-                obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
+                obs,
+                action_mask=action_mask,
+                opp_true_hand=opp_true_hand,
+                card_belief=card_belief,
+                turn_history=turn_history,
             )
         return tower._forward_single(
-            obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
+            obs,
+            action_mask=action_mask,
+            opp_true_hand=opp_true_hand,
+            card_belief=card_belief,
+            turn_history=turn_history,
         )
 
     def forward(
@@ -860,6 +987,7 @@ class AlphaStruggleNet(nn.Module):
         action_mask: torch.Tensor | None = None,
         opp_true_hand: torch.Tensor | None = None,
         card_belief: torch.Tensor | None = None,
+        turn_history: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Forward pass.
 
@@ -868,7 +996,12 @@ class AlphaStruggleNet(nn.Module):
         """
         if self.ussr_net is None:
             return self._run_tower(
-                self, obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
+                self,
+                obs,
+                action_mask=action_mask,
+                opp_true_hand=opp_true_hand,
+                card_belief=card_belief,
+                turn_history=turn_history,
             )
 
         us_tower = self.us_net if self._is_router else self
@@ -880,7 +1013,12 @@ class AlphaStruggleNet(nn.Module):
 
         if i_ussr.numel() == 0:
             out = self._run_tower(
-                us_tower, obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
+                us_tower,
+                obs,
+                action_mask=action_mask,
+                opp_true_hand=opp_true_hand,
+                card_belief=card_belief,
+                turn_history=turn_history,
             )
             if self.training:
                 zero_touch = sum(p.sum() for p in self.ussr_net.parameters()) * 0.0
@@ -889,7 +1027,12 @@ class AlphaStruggleNet(nn.Module):
 
         if i_us.numel() == 0:
             out = self._run_tower(
-                self.ussr_net, obs, action_mask=action_mask, opp_true_hand=opp_true_hand, card_belief=card_belief
+                self.ussr_net,
+                obs,
+                action_mask=action_mask,
+                opp_true_hand=opp_true_hand,
+                card_belief=card_belief,
+                turn_history=turn_history,
             )
             if self.training:
                 if self._is_router:
@@ -907,12 +1050,24 @@ class AlphaStruggleNet(nn.Module):
         p_ussr = opp_true_hand.index_select(0, i_ussr) if opp_true_hand is not None else None
         b_us = card_belief.index_select(0, i_us) if card_belief is not None else None
         b_ussr = card_belief.index_select(0, i_ussr) if card_belief is not None else None
+        h_us = turn_history.index_select(0, i_us) if turn_history is not None else None
+        h_ussr = turn_history.index_select(0, i_ussr) if turn_history is not None else None
 
         out_us = self._run_tower(
-            us_tower, obs.index_select(0, i_us), action_mask=m_us, opp_true_hand=p_us, card_belief=b_us
+            us_tower,
+            obs.index_select(0, i_us),
+            action_mask=m_us,
+            opp_true_hand=p_us,
+            card_belief=b_us,
+            turn_history=h_us,
         )
         out_ussr = self._run_tower(
-            self.ussr_net, obs.index_select(0, i_ussr), action_mask=m_ussr, opp_true_hand=p_ussr, card_belief=b_ussr
+            self.ussr_net,
+            obs.index_select(0, i_ussr),
+            action_mask=m_ussr,
+            opp_true_hand=p_ussr,
+            card_belief=b_ussr,
+            turn_history=h_ussr,
         )
 
         order = torch.argsort(torch.cat([i_us, i_ussr], dim=0))
@@ -929,9 +1084,16 @@ class AlphaStruggleNet(nn.Module):
         greedy: bool = False,
         temperature: float = 1.0,
         card_belief: torch.Tensor | None = None,
+        turn_history: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Fast inference helper (strictly public observation, zero privileged info)."""
-        out = self.forward(obs, action_mask=action_mask, opp_true_hand=None, card_belief=card_belief)
+        out = self.forward(
+            obs,
+            action_mask=action_mask,
+            opp_true_hand=None,
+            card_belief=card_belief,
+            turn_history=turn_history,
+        )
         logits = out["logits"]
         if greedy:
             actions = logits.argmax(dim=-1)
