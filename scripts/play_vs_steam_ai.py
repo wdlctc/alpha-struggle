@@ -6039,9 +6039,43 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                     )
                     waits = 0
                     continue
-                if _align_shadow_to_us_event(hud_url, engine_url, perceptor, frame, countries, hud, shadow):
+                _map_ev_hint = (
+                    int(last_headline_preview_cid[1])
+                    if (last_headline_preview_cid is not None and int(last_headline_preview_cid[0]) == int(shadow.get("turn", 0)))
+                    else None
+                )
+                if _align_shadow_to_us_event(
+                    hud_url, engine_url, perceptor, frame, countries, hud, shadow, ev_cid_hint=_map_ev_hint
+                ):
                     waits = 0
                     continue
+                # Match 234105 T9 AR1 regression: when USSR plays a DEFCON-degrading card (e.g. #89 KAL-007
+                # + 4 Ops) while NORAD* (#106) is active, Steam prompts `Place 1 Influence` AFTER USSR finishes
+                # its full AR1 -> read USSR's finished AR Game Log to replay USSR's card+Ops and land on US NORAD!
+                if (
+                    shadow.get("phase") == "ACTION_ROUND"
+                    and shadow["decision_player"] == "USSR"
+                    and "NORAD_ACTIVE" in {str(e).upper() for e in (shadow.get("active_effects") or [])}
+                    and "place1influence" in top_flat
+                ):
+                    try:
+                        gl_norad = _read_latest_ussr_gamelog(
+                            hud_url, perceptor, frame, int(shadow["turn"]), int(shadow["ar"]), retries=2
+                        )
+                        if gl_norad:
+                            _sync_ussr_from_gamelog_lines(
+                                engine_url, gl_norad, shadow, live_defcon=detect_defcon_from_top_bar(frame)
+                            )
+                            sh_nr = _req(f"{engine_url}/summary")
+                            if sh_nr.get("decision_player") == "US" and sh_nr.get("decision_type") == "POINT_NODE":
+                                print(
+                                    f"[vs_ai] NORAD* end-of-USSR-AR sync succeeded via Game Log -> US POINT_NODE (rcid={sh_nr.get('resolving_card_id', 0)})!",
+                                    flush=True,
+                                )
+                                waits = 0
+                                continue
+                    except Exception as exc_nr:
+                        print(f"[vs_ai] NORAD Game Log sync note: {exc_nr}", flush=True)
                 if hud.get("active_side") == "US":
                     # First: if Steam simply dropped/swallowed our click on AlphaStruggle's exact chosen country
                     # (`retry_cid` from recent US PointNode history) and that exact country IS glowing on Steam,

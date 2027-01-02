@@ -10271,6 +10271,7 @@ def test_phasing_player_summary_and_opponent_ar_defcon1_checkmate_parity():
     assert "Post-US Scoring" in ussr_src
     assert "Auto-committed forced sole USSR CONFIRM_DONE" in us_src
     assert "Auto-committed forced sole US CONFIRM_DONE" in ussr_src
+    assert "NORAD* end-of-USSR-AR sync succeeded via Game Log" in us_src
 
 
 def test_cia_and_lone_gunman_dual_place_influence_event_first_and_ops_first(monkeypatch):
