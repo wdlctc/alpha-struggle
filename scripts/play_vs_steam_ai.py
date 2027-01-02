@@ -8496,7 +8496,7 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 ),
                 None,
             )
-            if done_hit is None and has_center_card_preview(frame) and rcid != 108:
+            if has_center_card_preview(frame) and rcid not in (67, 108):
                 print("[vs_ai] Closing zoomed card preview before Confirm Done -> (0.500, 0.450)", flush=True)
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before Confirm Done"})
                 time.sleep(0.50)

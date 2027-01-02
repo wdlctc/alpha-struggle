@@ -4999,7 +4999,7 @@ def run_ussr_vs_steam_ai(
                 ),
                 None,
             )
-            if done_hit is None and has_center_card_preview(frame) and rcid_done != 108:
+            if has_center_card_preview(frame) and rcid_done not in (67, 108):
                 _req(f"{hud_url}/api/click_norm", {"nx": 0.500, "ny": 0.450, "label": "Close Preview Before USSR Confirm Done"})
                 time.sleep(0.45)
                 f_dn = _capture_raw(hud_url)
