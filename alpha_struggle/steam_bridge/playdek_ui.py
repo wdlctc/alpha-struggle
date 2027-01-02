@@ -443,7 +443,7 @@ def read_floating_event_card(perceptor: ScreenPerceptor, frame: np.ndarray) -> t
     """
     fx, _fy = find_floating_event_card_xy(frame)
     x0 = max(0.66, fx - 0.068)
-    x1 = min(0.92, fx + 0.068)
+    x1 = min(0.92, max(fx + 0.068, 0.84))
     boxes = ocr_roi(perceptor, frame, [x0, 0.68, x1, 0.81])
     if not boxes:
         return None
