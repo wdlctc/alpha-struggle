@@ -10155,6 +10155,19 @@ def test_reshuffle_sync_demotes_phantom_known_hands_and_clears_discard_for_us_an
     assert st.get_card_location(4) == ts.CardLocation.DRAW_DECK
     assert st.get_card_location(30) == ts.CardLocation.DRAW_DECK
 
+    # 3b. sync_observed_hand(..., mark_known=True, preserve_min_size=True) must keep un-observed
+    #     placeholder cards as UNKNOWN rather than falsely marking them HAND_USSR_KNOWN!
+    br.synced_turns = {"US": 0, "USSR": 0}
+    for c in range(1, 111):
+        if c != 6 and st.get_card_location(c) in (ts.CardLocation.HAND_USSR_UNKNOWN, ts.CardLocation.HAND_USSR_KNOWN):
+            st.set_card_location(c, ts.CardLocation.DRAW_DECK)
+    for c in [11, 12, 13, 14, 15, 16]:
+        st.set_card_location(c, ts.CardLocation.HAND_USSR_UNKNOWN)
+    br.sync_observed_hand("USSR", [11, 12, 13, 14, 15], mark_known=True, preserve_min_size=True)
+    for c in [11, 12, 13, 14, 15]:
+        assert st.get_card_location(c) == ts.CardLocation.HAND_USSR_KNOWN
+    assert st.get_card_location(16) == ts.CardLocation.HAND_USSR_UNKNOWN
+
     # 4. Structural wiring in server + both US & USSR drivers
     root = Path(__file__).resolve().parents[1]
     srv_src = (root / "scripts" / "shadow_engine_server.py").read_text(encoding="utf-8")

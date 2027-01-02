@@ -890,6 +890,9 @@ class ShadowEngineBridge:
         if mark_known:
             player_enum = ts.Player.US if side == "US" else ts.Player.USSR
             ts.reveal_hand(self.state, player_enum)
+            # Never mark un-observed `preserve_min_size` placeholder cards as KNOWN (only genuinely observed cards!)
+            for cid in keep_unknown:
+                self.state.set_card_location(cid, target_loc)
 
         self.synced_turns[side] = int(self.state.turn)
         self._autosave()
