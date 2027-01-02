@@ -10076,6 +10076,155 @@ def test_vp_sign_flip_requires_4_frames_and_five_year_plan_phantom_discard_and_u
     assert "Discard-pile event (rcid=#{rcid}) -> opening DISCARD tab" in ussr_src
 
 
+def test_headline_lethal_risk_guard_blocks_wwby_duck_and_cover_and_missile_envy_and_cia_gamelog(monkeypatch):
+    """Exact Jan 1 match 142810 & 164042 regressions:
+    1. Pure ts_engine Headline lethal-risk guard detects live #50 WWBY vs #4 Duck and Cover (T7)
+       AND joint #50/#40 + #4 vs #49 Missile Envy (T5) AND Space Box 4 revealed #50 WWBY,
+       switching cleanly to v7's highest-logit safe Headline — while leaving #4/#49 untouched
+       when the lethal counters are in DISCARD_PILE / REMOVED_FROM_GAME!
+    2. `_sync_ussr_from_gamelog_lines` on #26 CIA Created* (Event First) parses USSR's own
+       `Place Influence (1 Ops)` instead of US's `Coup (1 Ops)`!"""
+    from alpha_struggle.steam_bridge.shadow_sync import _get_ts, ShadowEngineBridge
+    from scripts import play_vs_steam_ai as pvs
+
+    ts = _get_ts()
+    br = ShadowEngineBridge(
+        checkpoint_path="runs/h100_v7/v7_champion_swa_u36k_u40k_fp32.pt",
+        device="cpu",
+        use_mcts=False,
+    )
+
+    # 1a. Match 142810 T7: DEFCON=3, VP=+7, #50 WWBY LIVE -> #4 Duck and Cover has P_lethal > 10% and is avoided!
+    st = br.state
+    st.turn = 7
+    st.defcon = 3
+    st.victory_points = 7
+    st.current_phase = ts.Phase.HEADLINE
+    st.action_round = 0
+    for c in range(1, 111):
+        if c == 6:
+            continue
+        st.set_card_location(c, ts.CardLocation.DRAW_DECK if c <= 52 else ts.CardLocation.REMOVED_FROM_GAME)
+    for c in [7, 45, 81, 4, 13, 57, 66, 106, 79]:
+        st.set_card_location(c, ts.CardLocation.HAND_US_UNKNOWN)
+    for c in [5, 24, 26, 29, 30, 36, 60, 103]:
+        st.set_card_location(c, ts.CardLocation.HAND_USSR_UNKNOWN)
+    st.ctx().decision_player = ts.Player.US
+    st.ctx().decision_type = ts.DecisionType.SELECT_CARD
+
+    p_dc_live, hits_dc = br._scan_headline_lethal_risk(3)  # flat 3 == #4 Duck and Cover
+    assert p_dc_live > 0.10, f"Expected P_lethal > 10% when #50 WWBY live, got {p_dc_live}"
+    assert any("#50" in h for h in hits_dc)
+
+    legal = np.array([6, 44, 80, 3, 12, 56, 65, 105, 78], dtype=np.int64)
+    fake_logits = np.full(210, -10.0, dtype=np.float32)
+    fake_logits[3] = 5.0    # #4 Duck and Cover (#1 prior)
+    fake_logits[78] = 2.0   # #79 Africa Scoring (#2 safe US/Neutral)
+    fake_logits[6] = 3.0    # #7 Socialist Governments (USSR card -> must NOT be chosen over safe #79!)
+    fake_probs = np.zeros(210, dtype=np.float32)
+    fake_probs[3] = 0.99
+    fake_probs[78] = 0.008
+    fake_probs[6] = 0.002
+    picked = br._guard_headline_lethal_risk(legal, 3, fake_logits, fake_probs)
+    assert picked == 78, f"Expected switch from lethal #4 to safe #79 (flat 78), got flat {picked}"
+
+    # 1b. When #50 WWBY is REMOVED_FROM_GAME -> P_lethal == 0.0 -> keeps #4 Duck and Cover!
+    st.set_card_location(50, ts.CardLocation.REMOVED_FROM_GAME)
+    p_dc_safe, _ = br._scan_headline_lethal_risk(3)
+    assert p_dc_safe == 0.0
+    assert br._guard_headline_lethal_risk(legal, 3, fake_logits, fake_probs) == 3
+
+    # 1c. Match 164042 T5: DEFCON=3, #50 WWBY + #4 Duck and Cover LIVE -> #49 Missile Envy joint lethal detected!
+    st.turn = 5
+    st.defcon = 3
+    st.victory_points = -15
+    for c in range(1, 111):
+        if c == 6:
+            continue
+        st.set_card_location(c, ts.CardLocation.DRAW_DECK if c <= 55 else ts.CardLocation.REMOVED_FROM_GAME)
+    for c in [80, 52, 11, 37, 48, 65, 60, 77, 49]:
+        st.set_card_location(c, ts.CardLocation.HAND_US_UNKNOWN)
+    for c in [5, 24, 26, 29, 30, 36, 56, 103]:
+        st.set_card_location(c, ts.CardLocation.HAND_USSR_UNKNOWN)
+    st.ctx().decision_player = ts.Player.US
+    st.ctx().decision_type = ts.DecisionType.SELECT_CARD
+    p_me_live, hits_me = br._scan_headline_lethal_risk(48)  # flat 48 == #49 Missile Envy
+    assert p_me_live >= 0.03, f"Expected joint P_lethal >= 3% for #49 Missile Envy, got {p_me_live}"
+    assert any("#50+#4" in h for h in hits_me)
+    prop_t5 = br.propose_action()
+    assert prop_t5 is not None and prop_t5.target_card_id != 49, f"Must avoid lethal #49 Missile Envy, got {prop_t5}"
+
+    # 2. Match 164042 T3 AR1: #26 CIA Created* Game Log must pick USSR's Place Influence, NOT US's CIA Coup!
+    committed_modes: list[str] = []
+    cia_lines = [
+        "Turn3,USSRAR1",
+        "CIA Created*",
+        "Event:ClACreated*",
+        "Coup (1 Ops):",
+        "Target:Egypt",
+        "SUCCESS:4[+1-2x2=1]",
+        "USSR-1inEgypt[0][1]",
+        "USMilitaryOpsto1",
+        "DEFCONdegradesto2",
+        "PlaceInfluence(1 Ops):",
+        "USSR+1inSaharanStates",
+        "[0][1]",
+    ]
+    sh_cia = {
+        "turn": 3,
+        "ar": 1,
+        "phase": "ACTION_ROUND",
+        "decision_player": "USSR",
+        "decision_type": "SELECT_OP_MODE",
+        "resolving_card_id": 0,
+        "pending_op_card_id": 26,
+        "vp": -8,
+        "defcon": 2,
+        "us_hand": [],
+        "ussr_hand": [],
+        "active_effects": [],
+        "waiting_for_die": None,
+        "is_terminal": False,
+    }
+    state_ref = [dict(sh_cia)]
+
+    def _fake_req_cia(url: str, body=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return dict(state_ref[0])
+        if url.endswith("/legal_actions"):
+            if state_ref[0]["decision_type"] == "SELECT_OP_MODE":
+                return {
+                    "actions": [
+                        {"flat_action_id": 112, "semantic_button": "op_mode_influence", "action_name": "OpMode: INFLUENCE"},
+                        {"flat_action_id": 113, "semantic_button": "op_mode_coup", "action_name": "OpMode: COUP"},
+                    ]
+                }
+            return {
+                "actions": [
+                    {"flat_action_id": 166, "target_country_id": 50, "action_name": "PointNode #50 (Saharan States)"},
+                ]
+            }
+        if url.endswith("/commit_action"):
+            fid = int(body["flat_action_id"])
+            if fid == 112:
+                committed_modes.append("influence")
+                state_ref[0]["decision_type"] = "POINT_NODE"
+            elif fid == 113:
+                committed_modes.append("coup")
+                state_ref[0]["decision_type"] = "POINT_NODE"
+            elif fid == 166:
+                state_ref[0]["decision_player"] = "US"
+                state_ref[0]["decision_type"] = "SELECT_CARD"
+            return {"record": {"action_name": f"act#{fid}", "vp": -8, "defcon": 2}}
+        return {"ok": True}
+
+    monkeypatch.setattr(pvs, "_req", _fake_req_cia)
+    ok_cia = pvs._sync_ussr_from_gamelog_lines("http://eng", cia_lines, dict(sh_cia))
+    assert ok_cia is True
+    assert committed_modes == ["influence"], f"CIA Created* USSR OpMode must be influence (not US's coup!), got {committed_modes}"
+
+
+
 
 
 

@@ -1365,6 +1365,31 @@ def _sync_ussr_from_gamelog_lines(
     low_ns = low.replace(" ", "")
     mode = modal_mode
     if mode is None:
+        # Match 164042 T3 AR1 regression: when USSR plays #26 CIA Created* (Event First), Playdek's Game Log
+        # prints US's free 1-Op action (e.g. `Coup (1 Ops): Target: Egypt ... US Military Ops to 1`) BEFORE
+        # USSR's own 1-Op action (`Place Influence (1 Ops): USSR +1 in Saharan States`). Isolate USSR's own
+        # Ops section (the LAST Ops header in the log) so US's CIA Coup is never misread as USSR Mode=coup!
+        _is_cia_dual_ops = (
+            int(summary.get("pending_op_card_id") or 0) == 26
+            or "ciacreated" in low_ns
+            or "clacreated" in low_ns
+        ) and any(k in low_ns for k in ("usmilitaryops", "us+", "ussr-"))
+        if _is_cia_dual_ops:
+            for ln_cia in reversed(lines):
+                ln_cns = re.sub(r"[^a-z]", "", ln_cia.lower())
+                if "spacerace" in ln_cns:
+                    mode = "space"
+                    break
+                if "placeinfluence" in ln_cns or "einfluence" in ln_cns:
+                    mode = "influence"
+                    break
+                if "realign" in ln_cns:
+                    mode = "realign"
+                    break
+                if "coup" in ln_cns and "usmilitary" not in ln_cns:
+                    mode = "coup"
+                    break
+    if mode is None:
         if "spacerace" in low_ns and not (
             int(summary.get("pending_op_card_id") or 0) in (18, 80) and "event:" in low_ns
         ):
