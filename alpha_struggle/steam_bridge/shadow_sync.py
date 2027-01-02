@@ -1177,6 +1177,196 @@ class ShadowEngineBridge:
         player = ts.Player.US if side.upper() == "US" else ts.Player.USSR
         self.state.set_forced_deal(player, [int(c) for c in next_cards])
 
+    def _scan_headline_lethal_risk(self, us_act: int) -> tuple[float, list[str]]:
+        """Pure C++ ts_engine exact 1-card and joint 2-card Headline lethal-counter scanner.
+
+        Detects ANY live card (or pair of cards) in USSR's revealed Headline (Space Box 4),
+        known hand, or unseen draw/hand pool that causes an immediate terminal US loss
+        (e.g. DEFCON 1 suicide from Duck and Cover vs WWBY, or Missile Envy vs WWBY/CMC + Duck and Cover)
+        without hardcoding a single card ID.
+        """
+        ts = _get_ts()
+        st = self.state
+        base_snap = st.to_save_dict()
+        known_opp = [c for c in range(1, 111) if st.get_card_location(c) == ts.CardLocation.HAND_USSR_KNOWN]
+        unk_opp = [c for c in range(1, 111) if st.get_card_location(c) == ts.CardLocation.HAND_USSR_UNKNOWN]
+        unseen_pool = [
+            c
+            for c in range(1, 111)
+            if st.get_card_location(c) in (ts.CardLocation.DRAW_DECK, ts.CardLocation.HAND_USSR_UNKNOWN)
+        ]
+        n_unk = len(unk_opp)
+        n_pool = len(unseen_pool)
+
+        def _advance_det(s: Any, max_steps: int = 12) -> None:
+            for _ in range(max_steps):
+                if ts.Engine.is_terminal(s):
+                    return
+                c = s.ctx()
+                if c.decision_player == ts.Player.NONE:
+                    if c.decision_type == ts.DecisionType.ROLL_DIE:
+                        ts.Engine.step(s, ts.MicroAction(ts.DecisionType.ROLL_DIE, 3, 3, 0), auto_advance=False)
+                    else:
+                        ts.Engine.step(s, ts.MicroAction(), auto_advance=False)
+                else:
+                    return
+
+        revealed_opp = int(st.headline_ussr_card)
+        candidates_opp = [c for c in (known_opp + unseen_pool) if c != 6]
+
+        # Space Box 4: USSR's Headline card is ALREADY revealed & committed in `st`!
+        if revealed_opp > 0:
+            s = ts.state_from_save_dict(base_snap)
+            if not ts.Engine.try_step_flat(s, us_act, auto_advance=False, macro_influence=False):
+                return 0.0, []
+            _advance_det(s, 14)
+            if ts.Engine.is_terminal(s) and int(s.victory_points) <= -20:
+                return 1.0, [f"revealed #{revealed_opp} ({CARDS_BY_ID.get(revealed_opp, {}).get('name', '?')})"]
+            if int(s.defcon) == 2 and int(st.defcon) >= 3:
+                hits_sb4: list[tuple[float, str]] = []
+                for c2 in candidates_opp:
+                    if c2 == revealed_opp:
+                        continue
+                    s2 = ts.state_from_save_dict(base_snap)
+                    for cc in range(1, 111):
+                        if cc != 6 and s2.get_card_location(cc) in (
+                            ts.CardLocation.HAND_USSR_UNKNOWN,
+                            ts.CardLocation.HAND_USSR_KNOWN,
+                        ):
+                            s2.set_card_location(cc, ts.CardLocation.DRAW_DECK)
+                    s2.set_card_location(c2, ts.CardLocation.HAND_USSR_UNKNOWN)
+                    if not ts.Engine.try_step_flat(s2, us_act, auto_advance=False, macro_influence=False):
+                        continue
+                    _advance_det(s2, 14)
+                    if ts.Engine.is_terminal(s2) and int(s2.victory_points) <= -20:
+                        p2 = 1.0 if c2 in known_opp else (n_unk / max(1, n_pool))
+                        hits_sb4.append(
+                            (p2, f"revealed #{revealed_opp}+#{c2} ({CARDS_BY_ID.get(c2, {}).get('name', '?')})")
+                        )
+                surv = 1.0
+                for p, _ in hits_sb4:
+                    surv *= 1.0 - min(1.0, max(0.0, p))
+                return 1.0 - surv, [d for _, d in hits_sb4]
+            return 0.0, []
+
+        if not candidates_opp:
+            return 0.0, []
+
+        lethal_hits: list[tuple[float, str]] = []
+        defcon_droppers: list[tuple[int, bool]] = []
+
+        # Pass 1: exact 1-card lethal counters + detect cards that drop DEFCON to 2 during Headline
+        for c_opp in candidates_opp:
+            s = ts.state_from_save_dict(base_snap)
+            is_known = c_opp in known_opp
+            if not is_known:
+                if c_opp not in unk_opp and unk_opp:
+                    s.set_card_location(unk_opp[0], ts.CardLocation.DRAW_DECK)
+                s.set_card_location(c_opp, ts.CardLocation.HAND_USSR_UNKNOWN)
+            if not ts.Engine.try_step_flat(s, us_act, auto_advance=False, macro_influence=False):
+                continue
+            _advance_det(s, 6)
+            if ts.Engine.is_terminal(s):
+                continue
+            c_ctx = s.ctx()
+            if c_ctx.decision_player == ts.Player.USSR and c_ctx.decision_type == ts.DecisionType.SELECT_CARD:
+                if not ts.Engine.try_step_flat(s, c_opp - 1, auto_advance=False, macro_influence=False):
+                    continue
+            _advance_det(s, 12)
+            if ts.Engine.is_terminal(s) and int(s.victory_points) <= -20:
+                p = 1.0 if is_known else (n_unk / max(1, n_pool))
+                lethal_hits.append((p, f"1-card #{c_opp} ({CARDS_BY_ID.get(c_opp, {}).get('name', '?')})"))
+                continue
+            if int(s.defcon) == 2 and int(st.defcon) >= 3:
+                defcon_droppers.append((c_opp, is_known))
+
+        # Pass 2: joint 2-card lethal counters (e.g. Missile Envy pulling Duck and Cover after WWBY/CMC)
+        for c_opp, is_k1 in defcon_droppers:
+            for c2 in candidates_opp:
+                if c2 == c_opp:
+                    continue
+                s2 = ts.state_from_save_dict(base_snap)
+                for cc in range(1, 111):
+                    if cc != 6 and s2.get_card_location(cc) in (
+                        ts.CardLocation.HAND_USSR_UNKNOWN,
+                        ts.CardLocation.HAND_USSR_KNOWN,
+                    ):
+                        s2.set_card_location(cc, ts.CardLocation.DRAW_DECK)
+                s2.set_card_location(c_opp, ts.CardLocation.HAND_USSR_UNKNOWN)
+                s2.set_card_location(c2, ts.CardLocation.HAND_USSR_UNKNOWN)
+                if not ts.Engine.try_step_flat(s2, us_act, auto_advance=False, macro_influence=False):
+                    continue
+                _advance_det(s2, 6)
+                if not ts.Engine.is_terminal(s2):
+                    c_ctx2 = s2.ctx()
+                    if c_ctx2.decision_player == ts.Player.USSR and c_ctx2.decision_type == ts.DecisionType.SELECT_CARD:
+                        if not ts.Engine.try_step_flat(s2, c_opp - 1, auto_advance=False, macro_influence=False):
+                            continue
+                _advance_det(s2, 12)
+                if ts.Engine.is_terminal(s2) and int(s2.victory_points) <= -20:
+                    is_k2 = c2 in known_opp
+                    if is_k1 and is_k2:
+                        p2 = 1.0
+                    elif is_k1 or is_k2:
+                        p2 = n_unk / max(1, n_pool)
+                    else:
+                        p2 = (n_unk / max(1, n_pool)) * (max(0, n_unk - 1) / max(1, n_pool - 1))
+                    lethal_hits.append(
+                        (
+                            p2,
+                            f"joint #{c_opp}+#{c2} ({CARDS_BY_ID.get(c_opp, {}).get('name', '?')}+{CARDS_BY_ID.get(c2, {}).get('name', '?')})",
+                        )
+                    )
+
+        surv = 1.0
+        for p, _ in lethal_hits:
+            surv *= 1.0 - min(1.0, max(0.0, p))
+        return 1.0 - surv, [d for _, d in lethal_hits]
+
+    def _guard_headline_lethal_risk(
+        self,
+        legal: np.ndarray,
+        chosen_flat: int,
+        raw_logits: np.ndarray,
+        probs: np.ndarray,
+        min_risk_threshold: float = 0.03,
+    ) -> int:
+        """If v7's top US Headline has an engine-proven lethal counter (`P_lethal >= 3%`),
+        switch to v7's highest-logit safe (non-opponent-aligned, `P_lethal == 0%`) Headline."""
+        p_chosen, hits_chosen = self._scan_headline_lethal_risk(chosen_flat)
+        if p_chosen < min_risk_threshold:
+            return chosen_flat
+
+        safe_preferred: list[tuple[float, int]] = []
+        safe_any: list[tuple[float, int]] = []
+        for a in legal:
+            aid = int(a)
+            if aid == chosen_flat:
+                continue
+            p_a, _ = self._scan_headline_lethal_risk(aid)
+            if p_a < min(p_chosen * 0.25, min_risk_threshold):
+                cid = aid + 1
+                side = str((CARDS_BY_ID.get(cid) or {}).get("side", "")).upper()
+                logit_a = float(raw_logits[aid])
+                safe_any.append((logit_a, aid))
+                if side != "USSR" or float(probs[aid]) >= 0.05:
+                    safe_preferred.append((logit_a, aid))
+
+        pool = safe_preferred or safe_any
+        if not pool:
+            return chosen_flat
+        pool.sort(reverse=True)
+        best_safe = int(pool[0][1])
+        old_name = CARDS_BY_ID.get(chosen_flat + 1, {}).get("name", f"#{chosen_flat + 1}")
+        new_name = CARDS_BY_ID.get(best_safe + 1, {}).get("name", f"#{best_safe + 1}")
+        print(
+            f"[shadow_sync] Headline lethal-risk guard (T{int(self.state.turn)} DEFCON={int(self.state.defcon)}): "
+            f"#{chosen_flat + 1} ({old_name}) P_lethal={p_chosen * 100:.1f}% {hits_chosen[:3]} "
+            f"-> switching to v7 highest-logit safe Headline #{best_safe + 1} ({new_name})!",
+            flush=True,
+        )
+        return best_safe
+
     def propose_action(self) -> ProposedAction | None:
         """Query the configured model for the next decision in the synchronized shadow state."""
         import torch
@@ -1246,6 +1436,26 @@ class ShadowEngineBridge:
             chosen_flat = int(self._get_searcher().select_action(self.state))
         else:
             chosen_flat = int(legal[np.argmax(probs[legal])])
+            # Pure ts_engine Headline lethal-risk search (ZERO hardcoded card IDs):
+            # When playing US HEADLINE SELECT_CARD without full MCTS, verify whether `chosen_flat`
+            # has an engine-proven immediate DEFCON-1 / terminal loss counter in USSR's revealed
+            # Headline (Space Box 4) or live known/unseen pool (e.g. Duck and Cover vs live WWBY,
+            # or Missile Envy vs live WWBY/CMC + Duck and Cover). If so, re-rank safe Headlines
+            # strictly by v7's own neural logits!
+            if (
+                self.model is not None
+                and is_us
+                and len(legal) > 1
+                and self.state.current_phase == ts.Phase.HEADLINE
+                and ctx.decision_type == ts.DecisionType.SELECT_CARD
+                and int(ctx.resolving_card) == 0
+            ):
+                chosen_flat = self._guard_headline_lethal_risk(
+                    legal=legal,
+                    chosen_flat=chosen_flat,
+                    raw_logits=out["logits"].float().squeeze(0).cpu().numpy(),
+                    probs=probs,
+                )
 
         act_name = ActionEncoder.get_action_name(self.state, chosen_flat)
         top_idx = legal[np.argsort(-probs[legal])[:5]]
