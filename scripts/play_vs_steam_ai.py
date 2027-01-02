@@ -1371,6 +1371,7 @@ def _sync_ussr_from_gamelog_lines(
     # 2. Select Play Mode / Op Mode, Timing Branch, AND in-event secondary SELECT_CARD (e.g. UN Intervention #32 -> NORAD* -> Place Influence!)
     low_ns = low.replace(" ", "")
     mode = modal_mode
+    _is_cia_dual_ops = False
     if mode is None:
         # Match 164042 T3 AR1 regression: when USSR plays #26 CIA Created* (Event First), Playdek's Game Log
         # prints US's free 1-Op action (e.g. `Coup (1 Ops): Target: Egypt ... US Military Ops to 1`) BEFORE
@@ -1382,7 +1383,27 @@ def _sync_ussr_from_gamelog_lines(
             or "clacreated" in low_ns
         ) and any(k in low_ns for k in ("usmilitaryops", "us+", "ussr-"))
         if _is_cia_dual_ops:
-            for ln_cia in reversed(lines):
+            # Determine whether USSR played Event-First (`Event: CIA Created*` BEFORE Ops -> USSR's Ops is the LAST block)
+            # vs Ops-First (USSR's Ops BEFORE `Event: CIA Created*` -> USSR's Ops is the FIRST block).
+            _ev_cia_idx = next(
+                (i for i, ln in enumerate(lines) if "event:" in re.sub(r"[^a-z:]", "", ln.lower())),
+                -1,
+            )
+            _first_ops_idx = next(
+                (
+                    i
+                    for i, ln in enumerate(lines)
+                    if any(
+                        k in re.sub(r"[^a-z]", "", ln.lower())
+                        for k in ("spacerace", "placeinfluence", "einfluence", "realign", "coup")
+                    )
+                    and "usmilitary" not in re.sub(r"[^a-z]", "", ln.lower())
+                ),
+                -1,
+            )
+            _cia_ops_first = _first_ops_idx >= 0 and (_ev_cia_idx < 0 or _first_ops_idx < _ev_cia_idx)
+            _scan_cia = lines[:_ev_cia_idx] if (_cia_ops_first and _ev_cia_idx > 0) else list(reversed(lines))
+            for ln_cia in _scan_cia:
                 ln_cns = re.sub(r"[^a-z]", "", ln_cia.lower())
                 if "spacerace" in ln_cns:
                     mode = "space"
@@ -1578,14 +1599,26 @@ def _sync_ussr_from_gamelog_lines(
                 )
                 ops_lines = lines[ev_start + 1 : ev_end]
         if mode == "influence":
-            pi_idx = next(
-                (
-                    i
-                    for i, ln in enumerate(lines)
-                    if any(k in re.sub(r"[^a-z0-9\(]", "", ln.lower()) for k in ("placeinfluence", "einfluence("))
-                ),
+            _pi_indices = [
+                i
+                for i, ln in enumerate(lines)
+                if any(k in re.sub(r"[^a-z0-9\(]", "", ln.lower()) for k in ("placeinfluence", "einfluence("))
+            ]
+            # Match 185442 T1 AR6 (#26 CIA Created* Event-First) regression: Playdek prints TWO
+            # `PlaceInfluence(1Ops):` sections — first `US +1 in South Korea` (free Event Op), then
+            # `USSR +1 in North Korea` (USSR's own 1 Op). Pick the LAST PlaceInfluence header when
+            # multiple exist after `Event:` so US's free CIA placement never hijacks USSR's Ops!
+            _ev_first_pi = next(
+                (i for i, ln in enumerate(lines) if re.sub(r"[^a-z0-9:]", "", ln.lower()).startswith("event:")),
                 None,
             )
+            if _pi_indices:
+                if len(_pi_indices) >= 2 and _ev_first_pi is not None and _ev_first_pi < _pi_indices[0]:
+                    pi_idx = _pi_indices[-1]
+                else:
+                    pi_idx = _pi_indices[0]
+            else:
+                pi_idx = None
             if pi_idx is not None:
                 # Slice strictly the PlaceInfluence block (stop at any subsequent `Event:` section for OPS_FIRST cards)
                 # so automatic Event +/- lines (e.g. John Paul II `USSR-2inPoland`, `US+1inPoland`) never hijack Ops placements!
@@ -1599,14 +1632,35 @@ def _sync_ussr_from_gamelog_lines(
                 )
                 tail_on_header = [lines[pi_idx].split(":", 1)[1]] if ":" in lines[pi_idx] else []
                 ops_lines = tail_on_header + lines[pi_idx + 1 : end_idx]
+        elif mode in ("coup", "realign") and _is_cia_dual_ops:
+            # Event-First #26 CIA Created* where US used CIA for Coup/Influence and USSR followed up with Coup/Realign:
+            # isolate USSR's own LAST Ops block so US's CIA `Target:` never overrides USSR's target!
+            _ev_c_idx = next(
+                (i for i, ln in enumerate(lines) if re.sub(r"[^a-z0-9:]", "", ln.lower()).startswith("event:")),
+                None,
+            )
+            _ops_hdr_idxs = [
+                i
+                for i, ln in enumerate(lines)
+                if any(k in re.sub(r"[^a-z]", "", ln.lower()) for k in ("placeinfluence", "einfluence", "coup", "realign"))
+                and "usmilitary" not in re.sub(r"[^a-z]", "", ln.lower())
+            ]
+            if _ev_c_idx is not None and len(_ops_hdr_idxs) >= 2 and _ev_c_idx < _ops_hdr_idxs[0]:
+                ops_lines = lines[_ops_hdr_idxs[-1] :]
         explicit_targets: list[int] = []
+        _strict_ussr_inf = mode == "influence" and cur_rcid_ops == 0
         for ln in ops_lines:
             m_tgt = re.search(r"target\s*:\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*[:\(\[]|$)", ln, re.IGNORECASE)
             if m_tgt:
                 cid_t = match_country_name(m_tgt.group(1))
                 if cid_t is not None:
                     explicit_targets.append(cid_t)
-            m = re.search(r"(?:ussr|us)\s*([+\-])\s*(\d+)\s*in\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*\[|$)", ln, re.IGNORECASE)
+            _inf_pat = (
+                r"\bussr\s*([+\-])\s*(\d+)\s*in\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*\[|$)"
+                if _strict_ussr_inf
+                else r"(?:ussr|us)\s*([+\-])\s*(\d+)\s*in\s*([A-Za-z0-9\.\s/\-]+?)(?:\s*\[|$)"
+            )
+            m = re.search(_inf_pat, ln, re.IGNORECASE)
             if m:
                 sign = m.group(1)
                 cnt = int(m.group(2))
@@ -2939,7 +2993,7 @@ def _align_shadow_to_us_event(
             #    Join wrapped 2/3-line titles (e.g. ["LONE", "GUNMAN*"] -> "LONE GUNMAN*" #62, ["ABM", "TREATY"] -> #57,
             #    ["EUROPE", "SCORING"] -> #2) and also check the lower-right floating card dock (Space Box 4) before bottom bar!
             if ussr_hl_cid is None and live_ar_align == 0:
-                tr_lines = [t.strip() for t, _, _ in ocr_roi(perceptor, frame, [0.78, 0.03, 0.92, 0.22]) if t.strip()]
+                tr_lines = [t.strip() for t, _, _ in ocr_roi(perceptor, frame, [0.75, 0.03, 0.94, 0.22]) if t.strip()]
                 tr_cands: list[str] = []
                 if len(tr_lines) >= 2:
                     tr_cands.append(" ".join(tr_lines))
@@ -7000,12 +7054,35 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 time.sleep(0.55)
                 continue
             # HARD DEFCON-1 SUICIDE GUARD: if Steam is on 'Select Coup Country' and DEFCON is <= 2
-            # (live Steam OR shadow), NEVER click a battleground country (100% deterministic instant loss)
-            # UNLESS Nuclear Subs (#41, NUCLEAR_SUBS_ACTIVE) is active for US (US coups do not degrade DEFCON!).
+            # (live Steam OR shadow), NEVER click a battleground country on US's OWN phasing turn
+            # (100% deterministic instant loss), UNLESS:
+            #   1. Nuclear Subs (#41, NUCLEAR_SUBS_ACTIVE) is active for US (US coups do not degrade DEFCON!), OR
+            #   2. It is USSR's phasing turn (e.g. Match 172308 T9 AR7: USSR played #67 Grain Sales -> US stole
+            #      #85 Star Wars* -> US couping a battleground at DEFCON=2 makes phasing player USSR lose immediately!).
             _us_has_nuclear_subs = "NUCLEAR_SUBS_ACTIVE" in {str(e).upper() for e in (shadow.get("active_effects") or [])}
+            _is_ussr_phasing_turn = (
+                str(shadow.get("phasing_player") or "").upper() == "USSR"
+                or (
+                    str(shadow.get("phase") or "").upper() == "ACTION_ROUND"
+                    and str(hud.get("active_side") or "").upper() == "USSR"
+                )
+            )
             if (
                 "selectcoup" in top_flat
                 and not _us_has_nuclear_subs
+                and _is_ussr_phasing_turn
+                and COUNTRIES_BY_ID.get(int(prop["target_country_id"]), {}).get("battleground")
+                and int(shadow.get("defcon", 5)) <= 2
+            ):
+                print(
+                    f"[vs_ai] Allowing opponent-AR DEFCON-1 battleground coup checkmate #{prop['target_country_id']} "
+                    f"during USSR phasing turn (DEFCON={shadow.get('defcon')})!",
+                    flush=True,
+                )
+            if (
+                "selectcoup" in top_flat
+                and not _us_has_nuclear_subs
+                and not _is_ussr_phasing_turn
                 and COUNTRIES_BY_ID.get(int(prop["target_country_id"]), {}).get("battleground")
             ):
                 live_d_bg = detect_defcon_from_top_bar(frame)
@@ -8422,6 +8499,27 @@ def run_vs_steam_ai(hud_url: str, engine_url: str, max_steps: int = 800, profile
                 tx, ty = (0.960, 0.420)
             print(f"[vs_ai] [US T{turn} AR{prop['ar']}] Confirm Done -> ({tx:.3f},{ty:.3f}) | US win {float(prop.get('us_win_prob', 0.5))*100:.1f}%", flush=True)
             _req(f"{hud_url}/api/click_norm", {"nx": tx, "ny": ty, "label": "Confirm Done"})
+            # Match 172308 T9 AR5/AR6 regression: when US has 0 legal >=2-Op cards under Quagmire (#42),
+            # Steam requires TWO clicks on the right checkmark: 1st = Skip Trap, 2nd = 'Commit Your Decision'!
+            _is_zero_card_trap_pass = (
+                rcid == 0
+                and str(shadow.get("phase") or "").upper() == "ACTION_ROUND"
+                and str(shadow.get("decision_type") or "").upper() == "SELECT_CARD"
+                and "QUAGMIRE_ACTIVE" in {str(e).upper() for e in (shadow.get("active_effects") or [])}
+            )
+            if _is_zero_card_trap_pass:
+                time.sleep(0.55)
+                f_trap_done = _capture_raw(hud_url)
+                if f_trap_done is not None:
+                    top_td = re.sub(
+                        r"[^a-z]",
+                        "",
+                        " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_trap_done, [0.22, 0.06, 0.78, 0.14])),
+                    )
+                    if "commit" in top_td or has_modal_confirm_circle(f_trap_done) or _has_glowing_right_circle(f_trap_done):
+                        cx_td, cy_td = find_modal_confirm_xy(f_trap_done) if has_modal_confirm_circle(f_trap_done) else (0.960, 0.420)
+                        print(f"[vs_ai] Quagmire zero-card PASS follow-up 'Commit Your Decision' -> ({cx_td:.3f}, {cy_td:.3f})", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": cx_td, "ny": cy_td, "label": "Commit Quagmire Skip"})
             _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
             if rcid == 77:
                 needs_us_hand_resync = True

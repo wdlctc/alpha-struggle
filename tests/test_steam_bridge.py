@@ -9856,7 +9856,7 @@ def test_space_box4_headline_scoring_thumbnail_and_gamelog_vp_sync(monkeypatch):
         return {"ok": True}
 
     monkeypatch.setattr(pvs, "_req", _fake_req_align)
-    monkeypatch.setattr(pvs, "ocr_roi", lambda perc, frame, roi: [("EUROPE", 0.92, [0.85, 0.08])] if roi == [0.78, 0.03, 0.92, 0.22] else [])
+    monkeypatch.setattr(pvs, "ocr_roi", lambda perc, frame, roi: [("EUROPE", 0.92, [0.85, 0.08])] if roi == [0.75, 0.03, 0.94, 0.22] else [])
     monkeypatch.setattr(pvs, "read_floating_event_card", lambda perc, frame: None)
     monkeypatch.setattr(pvs, "_capture_raw", lambda hud_url: None)
 
@@ -9935,7 +9935,7 @@ def test_headline_align_prefers_live_screen_over_stale_preview_hint_and_rejects_
     monkeypatch.setattr(
         pvs,
         "ocr_roi",
-        lambda perc, frame, roi: [("DE-STALINIZATION*", 0.95, [0.85, 0.09])] if roi == [0.78, 0.03, 0.92, 0.22] else [],
+        lambda perc, frame, roi: [("DE-STALINIZATION*", 0.95, [0.85, 0.09])] if roi == [0.75, 0.03, 0.94, 0.22] else [],
     )
     monkeypatch.setattr(pvs, "read_floating_event_card", lambda perc, frame: None)
     monkeypatch.setattr(pvs, "_capture_raw", lambda hud_url: None)
@@ -10176,6 +10176,164 @@ def test_reshuffle_sync_demotes_phantom_known_hands_and_clears_discard_for_us_an
     assert 'parsed.path == "/sync_reshuffle"' in srv_src
     assert "/sync_reshuffle" in us_src
     assert "/sync_reshuffle" in ussr_src
+
+
+def test_phasing_player_summary_and_opponent_ar_defcon1_checkmate_parity():
+    """Match 172308 T9 AR7 regression (US & USSR parity):
+    1) ShadowEngineBridge.summary() must expose `phasing_player` so US/USSR distinguish own-AR suicide
+       from opponent-AR DEFCON-1 checkmate wins (e.g. Grain Sales -> Star Wars coup on USSR's AR, or
+       Lone Gunman / Missile Envy / Che coup on US's AR).
+    2) Both US & USSR Pre-Coup-Target DEFCON-1 guards must skip blocking on opponent's phasing turn.
+    3) Both US & USSR zero-card Trap PASS must click follow-up 'Commit Your Decision' on Quagmire / Bear Trap.
+    4) Both US & USSR Space Box 4 ROIs must cover both 16:10 Mac and 16:9 Windows."""
+    br = _make_test_bridge()
+    br.import_board_state(
+        {
+            "turn": 9,
+            "ar": 7,
+            "phase": "ACTION_ROUND",
+            "active_side": "USSR",
+            "decision_player": "USSR",
+            "vp": 10,
+            "defcon": 2,
+            "us_hand": [13, 32, 47, 93],
+            "ussr_hand": [67, 85],
+            "countries": {"70": [3, 5], "71": [7, 4]},
+            "preserve_existing": False,
+        }
+    )
+    assert br.summary()["phasing_player"] == "USSR"
+    br.commit_action(66)  # #67 Grain Sales to Soviets
+    ev_act = next(a for a in br.legal_actions() if "event" in str(a.get("semantic_button", "")))
+    br.commit_action(ev_act["flat_action_id"])
+    sh = br.summary()
+    assert sh["phasing_player"] == "USSR"
+    assert sh["decision_player"] == "US"
+
+    root = Path(__file__).resolve().parents[1]
+    us_src = (root / "scripts" / "play_vs_steam_ai.py").read_text(encoding="utf-8")
+    ussr_src = (root / "scripts" / "play_ussr_vs_steam_ai.py").read_text(encoding="utf-8")
+    assert "_is_ussr_phasing_turn" in us_src and "and not _is_ussr_phasing_turn" in us_src
+    assert "_is_us_phasing_turn" in ussr_src and "and not _is_us_phasing_turn" in ussr_src
+    assert "_is_zero_card_trap_pass" in us_src and "Commit Quagmire Skip" in us_src
+    assert "_is_zero_card_trap_pass_u" in ussr_src and "Commit Bear Trap Skip" in ussr_src
+    assert "[0.75, 0.03, 0.94, 0.22]" in us_src
+    assert "[0.06, 0.03, 0.25, 0.22]" in ussr_src
+    assert "Post-US Scoring" in ussr_src
+
+
+def test_cia_and_lone_gunman_dual_place_influence_event_first_and_ops_first(monkeypatch):
+    """Match 185442 T1 AR6 (#26 CIA Created* Event-First) & USSR mirror (#62 Lone Gunman Event-First):
+    1) US `_sync_ussr_from_gamelog_lines` on CIA Created* Event-First with TWO `PlaceInfluence(1Ops):`
+       blocks (`US+1inSouthKorea[2][1]` then `USSR+1inNorthKorea[O][4]`) must pick USSR's LAST block
+       and commit North Korea (#43), NOT US's South Korea (#44)!
+    2) USSR `_strip_lone_gunman_ussr_ops` must strip USSR's Event Op for BOTH Ops-First AND Event-First
+       `#62 "Lone Gunman"` Game Logs!"""
+    import scripts.play_ussr_vs_steam_ai as pvu
+    import scripts.play_vs_steam_ai as pvs
+
+    # 1. USSR mirror: _strip_lone_gunman_ussr_ops (both Event-First and Ops-First)
+    lg_event_first = [
+        "Turn 4, US AR 2",
+        '"Lone Gunman"*',
+        'Event: "Lone Gunman"*',
+        "US reveals Marshall Plan*",
+        "Coup (1 Ops):",
+        "Target: Angola",
+        "USSR Military Ops to 1",
+        "Place Influence (1 Ops):",
+        "US +1 in Zaire [1][0]",
+    ]
+    stripped_ef = pvu._strip_lone_gunman_ussr_ops(lg_event_first)
+    assert any("Zaire" in ln for ln in stripped_ef), stripped_ef
+    assert not any("Angola" in ln or "Coup" in ln for ln in stripped_ef), stripped_ef
+
+    lg_ops_first = [
+        "Turn 4, US AR 2",
+        '"Lone Gunman"*',
+        "Place Influence (1 Ops):",
+        "US +1 in Zaire [1][0]",
+        'Event: "Lone Gunman"*',
+        "US reveals Marshall Plan*",
+        "Coup (1 Ops):",
+        "Target: Angola",
+    ]
+    stripped_of = pvu._strip_lone_gunman_ussr_ops(lg_ops_first)
+    assert any("Zaire" in ln for ln in stripped_of), stripped_of
+    assert not any("Angola" in ln or "Coup" in ln for ln in stripped_of), stripped_of
+
+    # 2. US Match 185442 T1 AR6 exact log: CIA Created* Event-First with two PlaceInfluence blocks & [O][4] OCR
+    br = _make_test_bridge()
+    br.import_board_state(
+        {
+            "turn": 1,
+            "ar": 6,
+            "phase": "ACTION_ROUND",
+            "active_side": "USSR",
+            "decision_player": "USSR",
+            "vp": 1,
+            "defcon": 2,
+            "countries": {"43": [0, 3], "44": [1, 1], "45": [1, 0]},
+            "us_hand": [9, 15],
+            "ussr_hand": [26, 25],
+            "preserve_existing": False,
+        }
+    )
+    # Advance through USSR playing #26 CIA Created* Event-First + US placing 1 in South Korea (#44)
+    # so shadow is now waiting for USSR's own 1 Op (`SELECT_OP_MODE` -> `POINT_NODE`)!
+    br.commit_action(25)  # SelectCard #26 CIA Created
+    ev_first = next(a for a in br.legal_actions() if "event" in str(a.get("semantic_button", "")))
+    br.commit_action(ev_first["flat_action_id"])
+    us_inf = next(a for a in br.legal_actions() if "influence" in str(a.get("semantic_button", "")))
+    br.commit_action(us_inf["flat_action_id"])
+    sk_act = next(a for a in br.legal_actions() if a.get("target_country_id") == 44)
+    br.commit_action(sk_act["flat_action_id"])
+    assert br.summary()["decision_player"] == "USSR"
+    assert br.summary()["decision_type"] == "SELECT_OP_MODE"
+
+    def _fake_req(url: str, payload=None, timeout=10.0):
+        if url.endswith("/summary"):
+            return br.summary()
+        if url.endswith("/legal_actions"):
+            return {"actions": br.legal_actions()}
+        if url.endswith("/ensure_card_in_hand"):
+            return br.ensure_card_in_hand(
+                payload["side"], payload["card_id"], force_from_opp=bool(payload.get("force_from_opp", False))
+            )
+        if url.endswith("/commit_action"):
+            return {"record": br.commit_action(payload["flat_action_id"])}
+        if url.endswith("/sync_observed_hand"):
+            return br.sync_observed_hand(
+                payload["side"],
+                payload["card_ids"],
+                mark_known=bool(payload.get("mark_known", False)),
+                preserve_min_size=bool(payload.get("preserve_min_size", False)),
+            )
+        return {"ok": True}
+
+    def _fake_commit(_u, pred, _lbl):
+        for a in br.legal_actions():
+            if pred(a):
+                return br.commit_action(a["flat_action_id"])
+        return None
+
+    monkeypatch.setattr(pvs, "_req", _fake_req)
+    monkeypatch.setattr(pvs, "_commit_legal", _fake_commit)
+    cia_lines_185442 = [
+        "Turn1,USSRAR6",
+        "CIA Created*",
+        "Event:ClACreated*",
+        "USSRrevealsContainment*",
+        "PlaceInfluence(1Ops):",
+        "US+1inSouthKorea[2][1]",
+        "PlaceInfluence(1Ops):",
+        "USSR+1inNorthKorea[O][4]",
+    ]
+    assert pvs._sync_ussr_from_gamelog_lines("http://fake", cia_lines_185442, br.summary()) is True
+    # USSR's 1 Op must have gone to North Korea (#43 -> 0/4), NOT South Korea (#44 stays 2/0)!
+    assert br.summary()["countries"]["43"] == [0, 4]
+    assert br.summary()["countries"]["44"] == [2, 0]
+
 
 
 

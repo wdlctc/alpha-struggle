@@ -808,17 +808,46 @@ def _finish_current_us_card_substeps(engine_url: str, max_steps: int = 16) -> in
 def _strip_lone_gunman_ussr_ops(lines: list[str]) -> list[str]:
     """Strip USSR's own 1-Op Event resolution from a US `#62 "Lone Gunman"` Game Log!
 
-    When US plays `#62 "Lone Gunman"` for Ops (e.g. `PlaceInfluence(1Ops): US +1 in Zaire`) and triggers
-    USSR's event (`Event: "Lone Gunman" ... Coup(1Ops): Target: Angola`), anything from `Event: "Lone Gunman"`
-    or `US reveals` onward belongs to **USSR's** 1 Op — NEVER parse it as a US Coup/Influence/Realign!
+    Handles BOTH Playdek orderings:
+      1. Ops-First (`PlaceInfluence(1Ops): US +1 in Zaire ... Event: "Lone Gunman" ... Coup(1Ops): Target: Angola`):
+         strip everything from `Event: "Lone Gunman"` / `US reveals` onward.
+      2. Event-First (`Event: "Lone Gunman" ... US reveals ... Coup(1Ops): Target: Angola ... PlaceInfluence(1Ops): US +1 in Zaire`):
+         there are TWO Ops sections after `Event:`; the 1st belongs to USSR's free Event Op and the LAST belongs to US!
+         Keep the preamble lines (`Turn...`, `"Lone Gunman"*`) plus strictly the LAST Ops section.
     """
-    out: list[str] = []
-    for ln in lines:
-        fl = re.sub(r"[^a-z0-9]", "", ln.lower())
-        if ("event" in fl and "lonegunman" in fl) or "usreveals" in fl:
-            break
-        out.append(ln)
-    return out
+    ev_idx = next(
+        (
+            i
+            for i, ln in enumerate(lines)
+            if ("event" in re.sub(r"[^a-z0-9]", "", ln.lower()) and "lonegunman" in re.sub(r"[^a-z0-9]", "", ln.lower()))
+            or "usreveals" in re.sub(r"[^a-z0-9]", "", ln.lower())
+        ),
+        None,
+    )
+    if ev_idx is None:
+        return list(lines)
+
+    def _is_ops_hdr(ln: str) -> bool:
+        fl = re.sub(r"[^a-z]", "", ln.lower())
+        if "ussrmilitary" in fl or "usmilitary" in fl:
+            return False
+        return any(k in fl for k in ("placeinfluence", "einfluence", "coup", "realign", "spacerace"))
+
+    before_ev = lines[:ev_idx]
+    if any(_is_ops_hdr(ln) for ln in before_ev):
+        return before_ev
+    # Event-First ordering: find Ops headers after `Event: "Lone Gunman"`
+    after_hdrs = [i for i in range(ev_idx + 1, len(lines)) if _is_ops_hdr(lines[i])]
+    if len(after_hdrs) >= 2:
+        return before_ev + lines[after_hdrs[-1] :]
+    if len(after_hdrs) == 1:
+        tail = lines[after_hdrs[0] :]
+        tail_flat = re.sub(r"[^a-z0-9+]", "", " ".join(tail).lower())
+        # Single post-event block belonging to USSR (not US) -> omit so USSR's Coup isn't replayed as US!
+        if "ussrmilitaryops" in tail_flat or "ussr+" in tail_flat:
+            return before_ev
+        return before_ev + tail
+    return before_ev
 
 
 def _strip_che_ussr_event_lines(lines: list[str]) -> tuple[list[str], bool]:
@@ -2489,8 +2518,8 @@ def run_ussr_vs_steam_ai(
             revealed_us_hl_cid: int | None = None
             if int(shadow.get("ussr_space") or 0) >= 4:
                 # Space Box 4 ("Opponent reveals Headline first"): read US's revealed Headline card from the
-                # top-left Headline thumbnail [0.08..0.22, 0.03..0.22] so AlphaStruggle sees US's actual Headline!
-                tl_lines = [t.strip() for t, _, _ in ocr_roi(perceptor, frame, [0.08, 0.03, 0.22, 0.22]) if t.strip()]
+                # top-left Headline thumbnail [0.06..0.25, 0.03..0.22] (covers both 16:10 Mac & 16:9 Windows) so AlphaStruggle sees US's actual Headline!
+                tl_lines = [t.strip() for t, _, _ in ocr_roi(perceptor, frame, [0.06, 0.03, 0.25, 0.22]) if t.strip()]
                 tl_cands: list[str] = []
                 if len(tl_lines) >= 2:
                     tl_cands.append(" ".join(tl_lines))
@@ -3306,6 +3335,27 @@ def run_ussr_vs_steam_ai(
                             mx, my = find_modal_confirm_xy(frame)
                             _req(f"{hud_url}/api/click_norm", {"nx": mx, "ny": my, "label": f"Dismiss US {modal_kind}"})
                             time.sleep(0.75)
+                        if modal_kind == "scoring_result":
+                            try:
+                                f_sc_vp = _capture_raw(hud_url)
+                                if f_sc_vp is not None:
+                                    hud_sc_vp = read_top_hud(perceptor, f_sc_vp)
+                                    lvp_sc = hud_sc_vp.get("vp")
+                                    sh_sc_vp = _req(f"{engine_url}/summary")
+                                    if (
+                                        lvp_sc is not None
+                                        and -19 <= int(lvp_sc) <= 19
+                                        and int(lvp_sc) != int(sh_sc_vp.get("vp", 0))
+                                        and not sh_sc_vp.get("is_terminal")
+                                    ):
+                                        res_sc = _req(f"{engine_url}/sync_scalars", {"vp": int(lvp_sc)})
+                                        if res_sc.get("changed"):
+                                            print(
+                                                f"[vs_ai_ussr] Post-US Scoring #{modal_cid} -> immediate Top-HUD VP sync {res_sc['changed']}",
+                                                flush=True,
+                                            )
+                            except Exception:
+                                pass
                         waits = 0
                         continue
                     else:
@@ -4533,9 +4583,33 @@ def run_ussr_vs_steam_ai(
                     continue
 
             # HARD DEFCON-1 SUICIDE GUARD (mirrors US Match-20 T4 AR1 fix): never click a battleground
-            # coup target at DEFCON <= 2 (sync first; if already DEFCON <= 2, Undo + live re-import or
-            # redirect to model's top legal non-battleground target!).
-            if "selectcoup" in top_flat and COUNTRIES_BY_ID.get(int(prop["target_country_id"]), {}).get("battleground"):
+            # coup target at DEFCON <= 2 on USSR's OWN phasing turn (sync first; if already DEFCON <= 2,
+            # Undo + live re-import or redirect to model's top legal non-battleground target!).
+            # NEVER block a battleground coup on US's phasing turn (e.g. US played #62 Lone Gunman /
+            # #49 Missile Envy / #107 Che at DEFCON=2 -> USSR couping a battleground is an instant USSR win!).
+            _is_us_phasing_turn = (
+                str(shadow.get("phasing_player") or "").upper() == "US"
+                or (
+                    str(shadow.get("phase") or "").upper() == "ACTION_ROUND"
+                    and str(hud.get("active_side") or "").upper() == "US"
+                )
+            )
+            if (
+                "selectcoup" in top_flat
+                and _is_us_phasing_turn
+                and COUNTRIES_BY_ID.get(int(prop["target_country_id"]), {}).get("battleground")
+                and int(shadow.get("defcon", 5)) <= 2
+            ):
+                print(
+                    f"[vs_ai_ussr] Allowing opponent-AR DEFCON-1 battleground coup checkmate #{prop['target_country_id']} "
+                    f"during US phasing turn (DEFCON={shadow.get('defcon')})!",
+                    flush=True,
+                )
+            if (
+                "selectcoup" in top_flat
+                and not _is_us_phasing_turn
+                and COUNTRIES_BY_ID.get(int(prop["target_country_id"]), {}).get("battleground")
+            ):
                 live_d = detect_defcon_from_top_bar(frame)
                 eff_d = int(live_d) if live_d is not None else int(shadow.get("defcon", 5))
                 if live_d is not None and int(live_d) <= 2 and int(shadow.get("defcon", 5)) > 2:
@@ -4968,6 +5042,27 @@ def run_ussr_vs_steam_ai(
                 tx, ty = (0.960, 0.420)
             print(f"[vs_ai_ussr] [USSR T{prop['turn']} AR{prop['ar']}] Confirm Done -> ({tx:.3f},{ty:.3f})", flush=True)
             _req(f"{hud_url}/api/click_norm", {"nx": tx, "ny": ty, "label": "USSR Confirm Done"})
+            # Mirror US Match 172308 T9 AR5/AR6 fix: when USSR has 0 legal >=2-Op cards under Bear Trap (#44),
+            # Steam requires TWO clicks on the right checkmark: 1st = Skip Trap, 2nd = 'Commit Your Decision'!
+            _is_zero_card_trap_pass_u = (
+                rcid_done == 0
+                and str(shadow.get("phase") or "").upper() == "ACTION_ROUND"
+                and str(shadow.get("decision_type") or "").upper() == "SELECT_CARD"
+                and "BEAR_TRAP_ACTIVE" in {str(e).upper() for e in (shadow.get("active_effects") or [])}
+            )
+            if _is_zero_card_trap_pass_u:
+                time.sleep(0.55)
+                f_trap_u = _capture_raw(hud_url)
+                if f_trap_u is not None:
+                    top_tu = re.sub(
+                        r"[^a-z]",
+                        "",
+                        " ".join(t.lower() for t, _, _ in ocr_roi(perceptor, f_trap_u, [0.22, 0.06, 0.78, 0.14])),
+                    )
+                    if "commit" in top_tu or has_modal_confirm_circle(f_trap_u) or _has_glowing_right_circle(f_trap_u):
+                        cx_tu, cy_tu = find_modal_confirm_xy(f_trap_u) if has_modal_confirm_circle(f_trap_u) else (0.960, 0.420)
+                        print(f"[vs_ai_ussr] Bear Trap zero-card PASS follow-up 'Commit Your Decision' -> ({cx_tu:.3f}, {cy_tu:.3f})", flush=True)
+                        _req(f"{hud_url}/api/click_norm", {"nx": cx_tu, "ny": cy_tu, "label": "Commit Bear Trap Skip"})
             _req(f"{engine_url}/commit_action", {"flat_action_id": prop["flat_action_id"]})
             steps += 1
             waits = 0
