@@ -1011,6 +1011,29 @@ class ShadowEngineBridge:
             if opp_repl is not None:
                 self.state.set_card_location(opp_repl, opp_target_loc)
             pulled_from_opp = True
+        # Deck *RESHUFFLE* detector on opponent play: if an observed card played by `side` (outside
+        # SALT #43 / Star Wars #85 discard-pile recovery) was still sitting in shadow's DISCARD_PILE
+        # on Turn >= 2, Steam definitely reshuffled the discard pile back into the draw deck! Clear
+        # ALL remaining shadow DISCARD_PILE cards back to DRAW_DECK so no stale discards linger.
+        cur_rcid_ens = int(self.state.ctx().resolving_card)
+        if (
+            int(self.state.turn) >= 2
+            and cur_rcid_ens not in (43, 85)
+            and self.state.get_card_location(cid) == ts.CardLocation.DISCARD_PILE
+        ):
+            reshuf_cnt = 0
+            for cid_d in range(1, 111):
+                if cid_d == 6:
+                    continue
+                if self.state.get_card_location(cid_d) == ts.CardLocation.DISCARD_PILE:
+                    self.state.set_card_location(cid_d, ts.CardLocation.DRAW_DECK)
+                    reshuf_cnt += 1
+            print(
+                f"[shadow_sync] Detected deck *RESHUFFLE* on T{int(self.state.turn)} via {side} card #{cid} "
+                f"from DISCARD_PILE -> cleared {reshuf_cnt} DISCARD_PILE cards back to DRAW_DECK!",
+                flush=True,
+            )
+
         # Swap out one card from `side`'s hand back to DRAW_DECK so hand count stays exact;
         # prefer UNKNOWN cards first (and scoring cards when playing a non-scoring card), falling back to KNOWN
         # (e.g. when CIA Created revealed shadow's un-synced random USSR hand) so hand size never bloats.
@@ -1286,6 +1309,60 @@ class ShadowEngineBridge:
             click_count=int(decoded.get("click_count", 1)),
         )
 
+    def _snapshot_known_hands(self) -> tuple[set[int], set[int]]:
+        """Capture genuinely known US/USSR hand cards BEFORE a turn-cleanup deal runs."""
+        ts = _get_ts()
+        known_us = {c for c in range(1, 111) if self.state.get_card_location(c) == ts.CardLocation.HAND_US_KNOWN}
+        known_ussr = {c for c in range(1, 111) if self.state.get_card_location(c) == ts.CardLocation.HAND_USSR_KNOWN}
+        return known_us, known_ussr
+
+    def _demote_phantom_reshuffle_reveals(self, pre_known_us: set[int], pre_known_ussr: set[int]) -> list[int]:
+        """Demote phantom HAND_*_KNOWN cards created by `ts_engine`'s `reveal_both_hands()` during
+        `TURN_CLEANUP` (`deal_cards_to_hands`).
+
+        In live Steam play, `ts_engine` runs `deal_cards_to_hands` with its own PRNG rather than
+        Steam's true pre-reshuffle cards. Leaving those randomly guessed cards marked `HAND_*_KNOWN`
+        feeds false `KNOWN_OPPONENT_HAND = 1.0` intelligence (e.g. phantom #5/#103 on T7) into the
+        neural network! Only genuinely revealed cards held from before TURN_CLEANUP stay KNOWN.
+        """
+        ts = _get_ts()
+        demoted: list[int] = []
+        for cid in range(1, 111):
+            if cid == 6:
+                continue
+            loc = self.state.get_card_location(cid)
+            if loc == ts.CardLocation.HAND_USSR_KNOWN and cid not in pre_known_ussr:
+                self.state.set_card_location(cid, ts.CardLocation.HAND_USSR_UNKNOWN)
+                demoted.append(cid)
+            elif loc == ts.CardLocation.HAND_US_KNOWN and cid not in pre_known_us:
+                self.state.set_card_location(cid, ts.CardLocation.HAND_US_UNKNOWN)
+                demoted.append(cid)
+        if demoted:
+            print(
+                f"[shadow_sync] Turn {int(self.state.turn)} reshuffle deal: demoted {len(demoted)} phantom "
+                f"reveal_both_hands() KNOWN card(s) back to UNKNOWN ({demoted})",
+                flush=True,
+            )
+        return demoted
+
+    def sync_reshuffle(self) -> dict[str, Any]:
+        """Explicitly mirror a Playdek `*RESHUFFLE*` event by moving all DISCARD_PILE cards back to DRAW_DECK."""
+        ts = _get_ts()
+        cleared: list[int] = []
+        for cid in range(1, 111):
+            if cid == 6:
+                continue
+            if self.state.get_card_location(cid) == ts.CardLocation.DISCARD_PILE:
+                self.state.set_card_location(cid, ts.CardLocation.DRAW_DECK)
+                cleared.append(cid)
+        if cleared:
+            self._autosave()
+            print(
+                f"[shadow_sync] Game Log *RESHUFFLE* sync on T{int(self.state.turn)} -> cleared {len(cleared)} DISCARD_PILE cards back to DRAW_DECK!",
+                flush=True,
+            )
+        return {"ok": True, "cleared": cleared, "count": len(cleared)}
+
     def commit_action(self, flat_action_id: int) -> dict[str, Any]:
         """Commit an executed action into the shadow engine, stopping before any die roll."""
         ts = _get_ts()
@@ -1293,6 +1370,7 @@ class ShadowEngineBridge:
         ctx = self.state.ctx()
         side = "US" if ctx.decision_player == ts.Player.US else "USSR"
         turn_before = int(self.state.turn)
+        pre_known_us, pre_known_ussr = self._snapshot_known_hands()
         act_name = ActionEncoder.get_action_name(self.state, int(flat_action_id))
         # Snapshot uncommitted ACTION_ROUND SelectCard (US or USSR) so we can cleanly roll back & mark Space exhausted
         # if Steam's right-side action menu reveals Space Race is unavailable for the selected card!
@@ -1310,6 +1388,8 @@ class ShadowEngineBridge:
             self._pre_select_card_id = None
         ts.Engine.step_flat(self.state, int(flat_action_id), auto_advance=False, macro_influence=self.macro_influence)
         self.advance_deterministic()
+        if int(self.state.turn) > turn_before:
+            self._demote_phantom_reshuffle_reveals(pre_known_us, pre_known_ussr)
         sp_map = getattr(self, "_space_attempts_by_turn", None)
         if sp_map is None:
             sp_map = {}
@@ -1387,9 +1467,13 @@ class ShadowEngineBridge:
         if roll_info["needs_two_dice"] and not (1 <= b <= 6):
             raise ValueError(f"opp_die must be in 1..6 for {roll_info['roll_type']}, got {b}")
 
+        turn_before = int(self.state.turn)
+        pre_known_us, pre_known_ussr = self._snapshot_known_hands()
         ma = ts.MicroAction(ts.DecisionType.ROLL_DIE, a, b, 0)
         ts.Engine.step(self.state, ma, auto_advance=False)
         self.advance_deterministic()
+        if int(self.state.turn) > turn_before:
+            self._demote_phantom_reshuffle_reveals(pre_known_us, pre_known_ussr)
         rec = {
             "step": self.step_count,
             "turn": int(self.state.turn),

@@ -1141,6 +1141,13 @@ def _sync_ussr_from_gamelog_lines(
     phase = shadow["phase"]
     joined = "\n".join(lines)
     low = joined.lower()
+    if phase == "HEADLINE" and modal_card_id is None and "reshuffle" in re.sub(r"[^a-z]", "", low):
+        try:
+            res_shuf = _req(f"{engine_url}/sync_reshuffle", {})
+            if res_shuf.get("count"):
+                print(f"[vs_ai] Headline Game Log *RESHUFFLE* -> cleared {res_shuf['count']} stale DISCARD_PILE cards", flush=True)
+        except Exception:
+            pass
     us_hand_ids = {int(c["id"]) for c in shadow.get("us_hand", [])}
     had_nato_before = "NATO_ACTIVE" in {str(e).upper() for e in (shadow.get("active_effects") or [])}
 
