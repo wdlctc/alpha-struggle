@@ -36,7 +36,7 @@
   <a href="https://github.com/wdlctc/alpha-struggle/raw/main/assets/alphastruggle_v7_highlights.mp4">
     <img src="assets/alphastruggle_v7_highlights_poster.jpg" alt="Watch AlphaStruggle v7 Unified Live Steam Highlights (2m09s · US & USSR)" width="100%" />
   </a>
-  <p><em>Click to play/download the 32-second zero-stutter 720p HD highlight reel (7.1 MB) — live Steam self-play (AlphaStruggle v7 US vs USSR): Turn 1 De-Stalinization, Turn 4 Brush War Natural 6 flipping Italy to 0/18, Southeast Asia Scoring + OPEC 12-VP swing, first-roll Bear Trap escape, Star Wars defense, and Turn 9 <strong>Wargames*</strong> checkmate (zero search, zero debug overlays).</em></p>
+  <p><em>Click to play/download the 49-second zero-stutter 720p HD highlight reel (7.5 MB) — live Steam self-play (AlphaStruggle v7 US vs USSR): emergent grandmaster <strong>Empty West Germany + Turn-1 Headline Blockade*</strong> zero-loss neutralization, Turn 1 De-Stalinization, Turn 4 Brush War Natural 6 flipping Italy to 0/18, Southeast Asia Scoring + OPEC 12-VP swing, first-roll Bear Trap escape, Star Wars defense, and Turn 9 <strong>Wargames*</strong> checkmate (zero search).</em></p>
 </div>
 
 ---
@@ -64,6 +64,25 @@
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`v6 Mega SWA`** vs **`v3 Mega SWA`** | **57.75%** *(231/400)* | — | — | **`+54.3 Elo`** | Core DEFCON suicide flags + Card Event prereq/cancelled status + zero-loss MLSys 2.1× speedup |
 | **`v7 Champion SWA`** vs **`v6 Mega SWA`** | **57.50%** *(230/400)* | 49.0% *(98–102)* | **66.0%** *(132–68)* | **`+52.5 Elo`** | 2.7× parameter scale (`41.4M`) + Public Bayesian Card Counting + Per-Card Opp-Hand Head + Anti-Plateau Schedule |
+| **`v8 Best SWA (u24k–36k)`** vs **`v7 Champion SWA`** | **47.2%** *(283/600)* | 45.7% | 48.6% | **`-20.0 Elo`** *(worse than v7)* | **Negative result:** `1.47×` faster (`Dyn=0`) & lower `hl_loss`, but underperformed `v7` across all 5 SWA windows (pooled `46.2%` / `-26 Elo` over 3,000 games) |
+
+### 3. AlphaStruggle `v8` Research Branch (Archived Negative Result — Underperformed `v7`)
+
+We completed a full `v8` research cycle on the [`v8-research`](https://github.com/wdlctc/alpha-struggle/tree/v8-research) branch (`42.0M` params, `6× H100`, `36,000` updates / `4.67B` decisions, [`v8_champion_6gpu_d384.yaml`](configs/v8_champion_6gpu_d384.yaml)), incorporating 33 codebase bugfixes, zero-recompile `torch.compile` (`Dyn=0`, `1.47×` per-GPU speedup), `feature_version=2` (`obs_features=63494`), `priv_dropout=0.25`, `pub_critic_distill_coef=0.25`, and a `u=14k` hot-upgrade (`ema_decay=0.9999`, aggressive `0.7×` LR decays down to `1.41e-5`).
+
+**Verdict: `v8` is weaker than `v7 Champion SWA (1,860.7 Elo)` — keep using `v7`!** Across **6,000 unseen blind games** (5 SWA windows × 800 games on `seed_offset=888000` + 400 games direct H2H vs `v7` on `seed_offset=999000`), every `v8` SWA window trailed `v7`:
+
+| `v8` SWA Window | `888k` BT-MLE Elo | vs `Ames` (20B) | `888k` vs `v7` (200g) | `999k` vs `v7` (400g) | Combined 600g vs `v7` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`u24k–36k` (13 ckpts, best `v8`)** | `1,817.8` | `74.2%` | `45.2%` | `48.1%` *(47.0 / 49.2)* | **`47.2%` (`-20 Elo`)** |
+| `u31k–36k` (6 ckpts) | `1,800.4` | `70.5%` | `44.8%` | `48.2%` *(51.7 / 44.8)* | `47.1%` (`-20 Elo`) |
+| `u28k–36k` (9 ckpts) | `1,803.2` | `72.5%` | `44.8%` | `46.5%` *(49.2 / 43.8)* | `45.9%` (`-28 Elo`) |
+| `u33k–36k` (4 ckpts) | `1,818.4` | `73.8%` | `46.2%` | `45.2%` *(39.5 / 51.0)* | `45.5%` (`-31 Elo`) |
+| `u20k–36k` (17 ckpts) | `1,803.2` | `71.5%` | `46.2%` | `45.1%` *(47.5 / 42.8)* | `45.5%` (`-32 Elo`) |
+| *Reference: **`v7 Champion SWA`*** | **`1,860.7`** | **`79.0%`** | — | — | *Baseline (`50.0%`)* |
+
+- **Why `v8` lost despite lower `hl_loss` (`2.605` vs `2.634`) and higher `explained_var` (`0.943` vs `0.935`):** (1) Recipes tuned on short `105M`-step ablations over-indexed on value calibration (`priv_dropout=0.25` + `pub_critic_distill_coef=0.25`), leaving `v8` already behind matched-step `v7` on `Ames` by `1.5B` steps (`59.2%` vs `67.5%`); (2) pulling LR decay forward at `u=14k` alongside `ema_decay=0.9999` froze late-stage policy updates (`kl ≈ 0.002`), capping SWA gains to `~+12 Elo` vs `v7`'s `+34 Elo`.
+- **Full engineering & postmortem archive:** See branch [`v8-research`](https://github.com/wdlctc/alpha-struggle/tree/v8-research) and [`docs/v8_optimization_report.md`](docs/v8_optimization_report.md).
 
 ---
 
@@ -89,6 +108,7 @@ All weights and training archives are hosted openly at **[huggingface.co/wdlctc/
 | Release | Status | Architecture | Params | Training Steps | Pure Greedy Elo | FP32 Weight | Compact FP16 Weight | Config |
 | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **`v7 Champion`** | **Recommended** | 8L `d=384` Side-Split + Bayesian Card Counting | **41.4M** (`20.7M×2`) | 5.06B (scratch) | **`1,860.7`** | [`fp32` (166 MB)](https://huggingface.co/wdlctc/alpha-struggle/resolve/main/v7/v7_champion_swa_u36k_u40k_fp32.pt) | [`fp16` (83 MB)](https://huggingface.co/wdlctc/alpha-struggle/resolve/main/v7/v7_champion_swa_u36k_u40k_fp16.pt) | [`cluster_7gpu_v7_scaled.yaml`](configs/cluster_7gpu_v7_scaled.yaml) |
+| **`v8 Research`** | *Archived (Worse than `v7`)* | 8L `d=384` Side-Split + `v8` CE Recipe (`v8-research` branch) | 42.0M (`21.0M×2`) | 4.67B | `1,817.8` *(-20 Elo H2H vs `v7`)* | *Not released (use `v7`)* | *See [`v8-research`](https://github.com/wdlctc/alpha-struggle/tree/v8-research)* | [`v8_champion_6gpu_d384.yaml`](configs/v8_champion_6gpu_d384.yaml) |
 | **`v6 Mega SWA`** | Fast / Compact | 6L `d=256` Side-Split + DEFCON/Event Status | 15.4M (`7.7M×2`) | 5.26B | **`1,825.9`** | [`fp32` (62 MB)](https://huggingface.co/wdlctc/alpha-struggle/resolve/main/v6/v6_mega_swa_u16k_u40k_fp32.pt) | [`fp16` (31 MB)](https://huggingface.co/wdlctc/alpha-struggle/resolve/main/v6/v6_mega_swa_u16k_u40k_fp16.pt) | [`cluster_7gpu_v6.yaml`](configs/cluster_7gpu_v6.yaml) |
 | **`v3 Mega SWA`** | Milestone | 6L `d=256` Side-Split + 71-ckpt Plateau SWA | 15.4M (`7.7M×2`) | 4.96B | **`1,778.3`** | [`fp32` (62 MB)](https://huggingface.co/wdlctc/alpha-struggle/resolve/main/models/alpha_struggle_v3_mega_swa_u24000_u38000_fp32.pt) | [`fp16` (31 MB)](https://huggingface.co/wdlctc/alpha-struggle/resolve/main/models/alpha_struggle_v3_mega_swa_u24000_u38000_fp16.pt) | [`cluster_8gpu_v3.yaml`](configs/cluster_8gpu_v3.yaml) |
 

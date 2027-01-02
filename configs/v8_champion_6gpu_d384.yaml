@@ -1,0 +1,127 @@
+# AlphaStruggle v8 Champion Full Run (6x H100 80GB | d=384, 8L, 42.0M | Complete Empirically Proven CE Recipe)
+# Two-Phase CE-Maxing Architecture (all ingredients verified across 12 controlled H100 ablations):
+#   Phase 1 (u=1..1600, 105.6M dec, 11.8 GPU-h): R4-C (Base+Y, 32 opt steps/upd on 4k batch,
+#     exact muP-KL initial LR 1.4e-4/2.1e-4, fast ema=0.999 -> hl=2.684, ev=+0.92, +83 Elo vs R2-C!).
+#   Phase 2 (this run, u=1601..36000, ~4.33B dec, GPUs 0-5; GPUs 6-7 STRICTLY IDLE):
+#     - Winning Base+Y (X=0, Y=1): feature_version=2, obs_features=63494, 40 attended cards,
+#       use_tower_net=True, ar_slack_globals, public_critic_head, priv_dropout=0.25, muon_exclude_glob_proj,
+#       per_side_adv_norm, per_side_grad_clip, smdp_ar_aligned, practice_v2, pfsp_per_game_pin=False.
+#     - 6-GPU Exact Constant Batch (ZERO Dynamo recompiles):
+#       131,072 dec/upd / 6 = 21,845/rank -> N_eff = 20,480 = 10 * (1024 * 2) -> 20 opt steps/upd, 12,288 global batch.
+#     - Phase-2B Hot-Upgrade at u=14,000 (empirically validated by 800-game blind 888k SWA A/B:
+#       ckpt_u014000 = 1,741.1 Elo -> 5-pt SWA u10k..u14k = 1,753.8 Elo, Ames +7.4pp to 67.2%, US +5.0pp):
+#       * Smooth EMA raised 0.9994 (84-upd) -> 0.9999 (0.9999^20=0.998 -> 500-upd online SWA window,
+#         feeding cleaner weights to both eval & PFSP pool).
+#       * 3rd 0.7x LR decay pulled forward to u=14,000 (4.12e-5 / 6.18e-5) to drop clip_frac from 0.034 -> ~0.022
+#         (matching v7's 1,780->1,850 precision climb regime), followed by 0.7x decays at [20000, 26000, 31000]
+#         -> final 1.41e-5 / 2.12e-5 + dedicated stationary SWA tail u=31000..36000!
+#     - Unbiased 200g/rung DDP-sharded BT-MLE eval (100 fixed + 100 rotating) vs Harding, Allende, Ames & frozen v7 Champion!
+seed: 2088
+device: cuda
+
+model:
+  d_model: 384
+  n_layers: 8
+  n_heads: 6
+  ff_mult: 4
+  max_attended_cards: 40
+  separate_macro_micro: true
+  use_consequences: true
+  use_entity_identities: true
+  use_privileged_critic: true
+  priv_dropout: 0.25
+  use_hl_gauss: true
+  hl_bins: 128
+  hl_min: -1.5
+  hl_max: 1.5
+  hl_detach_trunk: false
+  use_opp_hand_aux: true
+  recycle: false
+  side_split: true
+  use_card_defcon_features: true
+  use_card_event_status: true
+  use_card_belief: true
+  use_per_card_opp_hand_head: true
+  feature_version: 2
+  obs_features: 63494
+  use_tower_net: true
+  use_graph_attn_bias: false
+  use_ar_slack_globals: true
+  use_unattended_card_norm: false
+  use_public_critic_head: true
+  use_belief_recycling: false
+
+ppo:
+  clip_eps: 0.2
+  ppo_epochs: 2
+  minibatch_size: 1024
+  grad_accum_steps: 2
+  target_kl: 0.03
+  value_loss_coef: 0.5
+  hl_value_loss_coef: 0.25
+  opp_hand_aux_coef: 0.25
+  pub_critic_distill_coef: 0.25
+  ent_coef_macro: 0.025
+  ent_coef_micro: 0.008
+  ent_anneal_start_update: 12000
+  ent_anneal_end_update: 30000
+  ent_min_scale: 0.40
+  max_grad_norm: 1.0
+  separate_adv_norm: true
+  per_side_adv_norm: true
+  per_side_grad_clip: true
+  adam_lr: 4.12e-5
+  muon_lr: 6.18e-5
+  use_muon: true
+  muon_exclude_glob_proj: true
+  weight_decay: 1.0e-4
+  ema_decay: 0.9999
+  ema_warmup_steps: 100
+  ema_per_opt_step: true
+  ema_smooth_warmup: true
+  drop_incomplete_accum_chunks: true
+  use_bf16: true
+  compile_model: true
+
+train:
+  total_updates: 36000
+  decisions_per_update: 131072
+  num_envs_per_rank: 512
+  self_play_ratio: 0.70
+  pfsp_uniform_mix: 0.05
+  pfsp_seat_aware: false
+  pfsp_per_game_pin: false
+  pfsp_active_slots: 2
+  pfsp_opp_temp: 1.0
+  pfsp_seed_dir: runs/v8_champion_6gpu_d384/checkpoints
+  obs_features: 63494
+  gamma: 1.0
+  gae_lambda: 0.95
+  two_timescale_gae: true
+  macro_lambda: 0.95
+  cut_micro_at_macro: true
+  smdp_ar_aligned: true
+  practice_ratio: 0.25
+  practice_capacity: 512
+  practice_v2: true
+  late_war_scenario_ratio: 0.0
+  pool_add_every: 120
+  pool_max_size: 64
+  eval_every: 400
+  eval_seed_pairs: 100
+  eval_batch_envs: 50
+  eval_seed_offset: 700000
+  eval_rotate_stride: 50
+  eval_ddp_shard: true
+  eval_opponents: ["e8_13b_1539", "e81_b6_1573", "e9_20b_1636"]
+  eval_extra_anchors:
+    - label: v7_champion_swa
+      path: runs/h100_v7/v7_champion_swa_u36k_u40k_fp32.pt
+      ref_elo: 1861.0
+      obs_features: 4
+  save_every: 1000
+  lr_halve_updates: [20000, 26000, 31000]
+  lr_decay_factor: 0.7
+  override_ema_decay_on_resume: true
+  override_lr_on_resume: true
+  max_decisions_per_update: 131072
